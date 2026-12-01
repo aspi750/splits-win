@@ -94,7 +94,8 @@ fn make_gps_fit_track(
     hr_bpm: Option<f64>,
     cadence_spm: Option<f64>,
 ) -> FitTrackAnalysis {
-    let n = steps.max(15);
+    let min_steps_for_active = (total_sec / 14.0).ceil().max(1.0) as usize;
+    let n = steps.max(15).max(min_steps_for_active);
     let spd = total_dist_m / total_sec.max(1.0);
     let pts: Vec<FitTrackPoint> = (0..=n)
         .map(|k| {
@@ -4356,4 +4357,163 @@ fn test_prescription_distance_clamped_to_today_max_and_scales_duration() {
     });
     assert!(no_session_out.readiness_state.prescription_summary.distance_km <= no_session_out.readiness_state.gatekeeper.effective_today_max_km);
     assert!((no_session_out.readiness_state.prescription_summary.distance_km - 3.9).abs() < 0.001);
+}
+
+#[test]
+fn v0_2_7_records_active_time_clump_tolerance_and_hyrox_precision() {
+    let dir = make_temp_dir("records-parity-027");
+    let db = Database::open(&dir.join("splits.sqlite")).unwrap();
+
+    let make_run = |id: i64, name: &str, start_iso: &str, dist_m: f64, dur_s: f64, moving_s: f64, cad_spm: f64| ActivityRecord {
+        garmin_id: id,
+        name: name.to_string(),
+        type_key: "running".to_string(),
+        start_iso: start_iso.to_string(),
+        distance_m: dist_m,
+        duration_sec: dur_s,
+        moving_duration_sec: moving_s,
+        elevation_gain_m: 15.0,
+        average_hr: Some(170.0),
+        max_hr: Some(184.0),
+        cadence_spm: Some(cad_spm),
+        training_load: Some(100.0),
+        shoe_name: None,
+        is_hyrox: Some(false),
+        post_run_context: None,
+        fit_temp_source: None,
+        garmin_notes: None,
+        is_pr: None,
+        start_latitude: Some(41.27),
+        start_longitude: Some(1.97),
+    };
+
+    // 1. Paused interval 1K (219s active across 120s+ pauses with 1m resume drift) must report ~219s
+    db.upsert_activity(&make_run(9701, "Paused 1K Interval PR", "2023-09-16T08:00:00Z", 1_016.0, 699.0, 219.0, 194.0)).unwrap();
+    let mut pts_1k = Vec::new();
+    let mut d1k = 0.0_f64;
+    let mut w1k = 0.0_f64;
+    for rep in 0..5 {
+        for step in 0..=44 {
+            if step > 0 {
+                w1k += 1.0;
+                d1k += 1000.0 / 219.0;
+            }
+            pts_1k.push(make_gps_fit_point(w1k, d1k, 1000.0 / 219.0, Some(174.0), Some(194.0), Some(12.0)));
+        }
+        if rep < 4 {
+            w1k += 120.0;
+            d1k += 1.0;
+        }
+    }
+    db.upsert_fit_track(9701, &analyze_fit_points(9701, pts_1k, &AthleteConfig::default())).unwrap();
+
+    // 2. Paused interval 5K (1315s active across pauses) + 30s pause with >25m teleport rejected
+    db.upsert_activity(&make_run(9702, "Paused 5K Interval PR", "2023-12-20T08:00:00Z", 5_012.0, 2_035.0, 1_315.0, 198.0)).unwrap();
+    let mut pts_5k = Vec::new();
+    let mut d5k = 0.0_f64;
+    let mut w5k = 0.0_f64;
+    for rep in 0..5 {
+        for step in 0..=263 {
+            if step > 0 {
+                w5k += 1.0;
+                d5k += 5000.0 / 1315.0;
+            }
+            pts_5k.push(make_gps_fit_point(w5k, d5k, 5000.0 / 1315.0, Some(172.0), Some(198.0), Some(12.0)));
+        }
+        if rep < 4 {
+            w5k += 180.0;
+            d5k += 1.0;
+        }
+    }
+    db.upsert_fit_track(9702, &analyze_fit_points(9702, pts_5k, &AthleteConfig::default())).unwrap();
+
+    // 30s pause with +100m teleport jump (> 25m pause threshold -> 1K budget 25m exceeded -> rejected)
+    db.upsert_activity(&make_run(9703, "Paused Teleport Run", "2023-05-01T08:00:00Z", 1_000.0, 230.0, 200.0, 176.0)).unwrap();
+    let mut teleport_pts = Vec::new();
+    for s in 0..100 {
+        teleport_pts.push(make_gps_fit_point(s as f64, (s as f64) * 4.5, 4.5, Some(170.0), Some(176.0), Some(10.0)));
+    }
+    for s in 0..=100 {
+        teleport_pts.push(make_gps_fit_point((130 + s) as f64, 550.0 + (s as f64) * 4.5, 4.5, Some(170.0), Some(176.0), Some(10.0)));
+    }
+    db.upsert_fit_track(9703, &analyze_fit_points(9703, teleport_pts, &AthleteConfig::default())).unwrap();
+
+    // 3. 1 Hz 2-tick Garmin FIT distance clumping (0m then 8.2m steps x 15) + stale cached hyrox_dissection
+    //    on a normal Easy Run with warmup/cooldown laps must BOTH qualify cleanly.
+    db.upsert_activity(&make_run(9704, "Easy Run Clumped", "2023-05-21T08:00:00Z", 10_221.0, 3_000.0, 3_000.0, 178.0)).unwrap();
+    let mut clumped_pts = Vec::with_capacity(3001);
+    let mut cd = 0.0_f64;
+    for s in 0..=3000 {
+        if s > 0 {
+            match s % 200 {
+                100 => cd += 0.0,
+                101 => cd += 8.2,
+                _ => cd += 3.40,
+            }
+        }
+        clumped_pts.push(make_gps_fit_point(s as f64, cd, 3.40, Some(168.0), Some(178.0), Some(12.0)));
+    }
+    let mut easy_laps = vec![FitLap { elapsed_sec: 113.5, moving_sec: 113.5, distance_m: 235.6, avg_hr_bpm: Some(132.0) }];
+    for _ in 0..6 {
+        easy_laps.push(FitLap { elapsed_sec: 330.0, moving_sec: 330.0, distance_m: 1_000.0, avg_hr_bpm: Some(144.0) });
+    }
+    easy_laps.push(FitLap { elapsed_sec: 300.0, moving_sec: 300.0, distance_m: 385.0, avg_hr_bpm: Some(138.0) });
+    assert!(dissect_hyrox_laps(&easy_laps, false).is_none());
+
+    let mut clumped_track = analyze_fit_points(9704, clumped_pts, &AthleteConfig::default());
+    clumped_track.laps = easy_laps;
+    // Simulate legacy stale hyrox_dissection stored in SQLite fit_tracks cache
+    clumped_track.hyrox_dissection = Some(HyroxDissection {
+        is_hyrox_sim: true,
+        run_splits: Vec::new(),
+        station_splits: Vec::new(),
+        roxzone_transitions: Vec::new(),
+        clean_run_pace_sec_per_km: None,
+        clean_aerobic_efficiency: None,
+        compromised_pace_decay_sec: None,
+        station_hr_recovery_sec: None,
+    });
+    db.upsert_fit_track(9704, &clumped_track).unwrap();
+
+    // 4. Slow >10:00/km km laps and 10x800m with walk recoveries must NOT auto-detect as HYROX
+    let slow_km_laps: Vec<FitLap> = (0..6)
+        .map(|idx| FitLap {
+            elapsed_sec: if idx % 2 == 0 { 350.0 } else { 620.0 },
+            moving_sec: if idx % 2 == 0 { 350.0 } else { 620.0 },
+            distance_m: 1_000.0,
+            avg_hr_bpm: Some(148.0),
+        })
+        .collect();
+    assert!(dissect_hyrox_laps(&slow_km_laps, false).is_none());
+
+    let mut workout_800_laps = Vec::new();
+    for _ in 0..10 {
+        workout_800_laps.push(FitLap { elapsed_sec: 205.0, moving_sec: 205.0, distance_m: 800.0, avg_hr_bpm: Some(175.0) });
+        workout_800_laps.push(FitLap { elapsed_sec: 90.0, moving_sec: 90.0, distance_m: 120.0, avg_hr_bpm: Some(145.0) });
+    }
+    assert!(dissect_hyrox_laps(&workout_800_laps, false).is_none());
+
+    let mut half_hyrox_laps = Vec::new();
+    for _ in 0..4 {
+        half_hyrox_laps.push(FitLap { elapsed_sec: 255.0, moving_sec: 255.0, distance_m: 1_000.0, avg_hr_bpm: Some(168.0) });
+        half_hyrox_laps.push(FitLap { elapsed_sec: 150.0, moving_sec: 150.0, distance_m: 0.0, avg_hr_bpm: Some(172.0) });
+    }
+    assert_eq!(dissect_hyrox_laps(&half_hyrox_laps, false).map(|d| d.is_hyrox_sim), Some(true));
+
+    let records = db.compute_personal_records().unwrap();
+    let by_label: std::collections::HashMap<&str, &DistanceRecordEntry> = records
+        .distance_records
+        .iter()
+        .map(|r| (r.label.as_str(), r))
+        .collect();
+
+    assert_eq!(by_label["1K"].activity_id, 9701);
+    assert!((by_label["1K"].time_sec - 219.0).abs() < 2.0);
+    assert_eq!(by_label["5K"].activity_id, 9702);
+    assert!((by_label["5K"].time_sec - 1315.0).abs() < 2.5);
+    // 9704 had stale hyrox_dissection=true in cache, but non-empty non-HYROX laps override it to qualify for 10K!
+    assert_eq!(by_label["10K"].activity_id, 9704);
+    assert!(records.progression.iter().flat_map(|s| s.points.iter()).all(|p| p.activity_id != 9703));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

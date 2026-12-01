@@ -1681,7 +1681,8 @@ pub fn dissect_hyrox_laps(laps: &[FitLap], force_hyrox: bool) -> Option<HyroxDis
     let mut run_splits = Vec::new();
     let mut station_splits = Vec::new();
     let mut roxzone_transitions = Vec::new();
-    let mut seq_kinds = Vec::new();
+    let mut stationary_station_count = 0usize;
+    let mut core_kinds = Vec::new();
 
     for (idx, lap) in laps.iter().enumerate() {
         let moving = if lap.moving_sec > 0.0 {
@@ -1721,26 +1722,32 @@ pub fn dissect_hyrox_laps(laps: &[FitLap], force_hyrox: bool) -> Option<HyroxDis
             avg_hr_bpm: lap.avg_hr_bpm,
         };
 
-        seq_kinds.push(kind);
         match kind {
-            LapKind::Run => run_splits.push(classified),
-            LapKind::Station => station_splits.push(classified),
+            LapKind::Run => {
+                run_splits.push(classified);
+                core_kinds.push(LapKind::Run);
+            }
+            LapKind::Station => {
+                station_splits.push(classified);
+                let speed_mps = lap.distance_m / moving;
+                if lap.distance_m <= 80.0 && moving >= 60.0 && speed_mps <= 0.65 {
+                    stationary_station_count += 1;
+                    core_kinds.push(LapKind::Station);
+                }
+            }
             LapKind::Roxzone => roxzone_transitions.push(classified),
         }
     }
 
-    let mut run_nonrun_transitions = 0usize;
-    for i in 1..seq_kinds.len() {
-        let a_run = seq_kinds[i - 1] == LapKind::Run;
-        let b_run = seq_kinds[i] == LapKind::Run;
-        if a_run != b_run {
-            run_nonrun_transitions += 1;
+    let mut run_station_transitions = 0usize;
+    for i in 1..core_kinds.len() {
+        if core_kinds[i - 1] != core_kinds[i] {
+            run_station_transitions += 1;
         }
     }
 
-    let non_run_count = station_splits.len() + roxzone_transitions.len();
-    let auto_detected = (run_splits.len() >= 2 && non_run_count >= 2 && run_nonrun_transitions >= 3)
-        || (run_splits.len() >= 4 && station_splits.len() >= 2);
+    let auto_detected =
+        run_splits.len() >= 4 && stationary_station_count >= 4 && run_station_transitions >= 5;
     let is_hyrox_sim = force_hyrox || auto_detected;
 
     if !is_hyrox_sim {

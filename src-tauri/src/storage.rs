@@ -1601,14 +1601,17 @@ impl Database {
                 None
             };
 
-            let mut resolved_dissection = cached_fit.as_ref().and_then(|m| m.hyrox_dissection.clone());
-            if resolved_dissection.is_none() && a.is_hyrox == Some(true) {
-                if let Some(ref fit) = cached_fit {
-                    if !fit.laps.is_empty() {
-                        resolved_dissection = crate::garmin::dissect_hyrox_laps(&fit.laps, true);
-                    }
+            let resolved_dissection = if let Some(ref fit) = cached_fit {
+                if !fit.laps.is_empty() {
+                    crate::garmin::dissect_hyrox_laps(&fit.laps, a.is_hyrox == Some(true))
+                } else if a.is_hyrox == Some(true) {
+                    fit.hyrox_dissection.clone()
+                } else {
+                    None
                 }
-            }
+            } else {
+                None
+            };
             let is_hyrox_session = a.is_hyrox == Some(true)
                 || resolved_dissection.as_ref().map_or(false, |d| d.is_hyrox_sim);
 
@@ -1628,14 +1631,14 @@ impl Database {
                 a.name.clone()
             };
 
-            // Use elapsed time for best-stretch / PR windows so race times match Garmin Connect.
-            let elapsed_sec = if a.duration_sec > 0.0 {
-                a.duration_sec
-            } else {
+            // Use active/timer time for best-stretch / PR windows so paused workouts match Garmin Connect.
+            let active_sec = if a.moving_duration_sec > 0.0 {
                 a.moving_duration_sec
+            } else {
+                a.duration_sec
             };
-            let activity_avg_speed_mps = if elapsed_sec > 0.0 && a.distance_m > 0.0 {
-                Some(a.distance_m / elapsed_sec)
+            let activity_avg_speed_mps = if active_sec > 0.0 && a.distance_m > 0.0 {
+                Some(a.distance_m / active_sec)
             } else {
                 None
             };
@@ -1657,28 +1660,32 @@ impl Database {
                     .zip(points.first())
                     .map(|(last, first)| last.distance_m - first.distance_m)
                     .unwrap_or(0.0);
-                for &(label, target_m) in &STANDARD_DISTANCES {
-                    if track_span >= target_m {
-                        if let Some((best_sec, seg_hr)) = fastest_stretch_in_points(
-                            &points,
-                            target_m,
-                            activity_avg_speed_mps,
-                            a.cadence_spm,
-                            a.average_hr,
-                        ) {
-                            let effective_hr = seg_hr.or(a.average_hr);
-                            if plausible_run_effort(target_m, best_sec, effective_hr) {
-                                efforts.push(DistanceRecordEntry {
-                                    label: label.to_string(),
-                                    distance_m: target_m,
-                                    time_sec: best_sec,
-                                    pace_sec_per_km: best_sec / (target_m / 1000.0),
-                                    date: date_str.clone(),
-                                    activity_id: a.garmin_id,
-                                    activity_name: display_name.clone(),
-                                    average_hr: effective_hr,
-                                    source: "fit_best_stretch".to_string(),
-                                });
+                let whole_run_plausible = !activity_avg_speed_mps
+                    .map_or(false, |spd| spd >= max_plausible_speed_mps(a.distance_m));
+                if whole_run_plausible {
+                    for &(label, target_m) in &STANDARD_DISTANCES {
+                        if track_span >= target_m {
+                            if let Some((best_sec, seg_hr)) = fastest_stretch_in_points(
+                                &points,
+                                target_m,
+                                activity_avg_speed_mps,
+                                a.cadence_spm,
+                                a.average_hr,
+                            ) {
+                                let effective_hr = seg_hr.or(a.average_hr);
+                                if plausible_run_effort(target_m, best_sec, effective_hr) {
+                                    efforts.push(DistanceRecordEntry {
+                                        label: label.to_string(),
+                                        distance_m: target_m,
+                                        time_sec: best_sec,
+                                        pace_sec_per_km: best_sec / (target_m / 1000.0),
+                                        date: date_str.clone(),
+                                        activity_id: a.garmin_id,
+                                        activity_name: display_name.clone(),
+                                        average_hr: effective_hr,
+                                        source: "fit_best_stretch".to_string(),
+                                    });
+                                }
                             }
                         }
                     }
@@ -2346,10 +2353,13 @@ pub fn gps_glitch_step_meters(dd: f64, dt: f64) -> f64 {
     if dd <= 0.0 {
         return 0.0;
     }
-    if dt <= 0.0 {
-        return if dd > 7.5 { dd } else { 0.0 };
+    if dt > 15.0 {
+        return if dd > 25.0 { dd } else { 0.0 };
     }
-    if (dd / dt) > 7.5 {
+    if dt <= 0.0 {
+        return if dd > 10.5 { dd } else { 0.0 };
+    }
+    if (dd / dt) > 10.5 {
         dd
     } else {
         0.0
@@ -2447,6 +2457,7 @@ fn fastest_stretch_in_points(
         return None;
     }
     let n = points.len();
+    let mut active_time = vec![0.0_f64; n];
     let mut has_gps = vec![false; n];
     let mut glitch_prefix = vec![0.0_f64; n];
     let mut gps_count_prefix = vec![0usize; n + 1];
@@ -2462,15 +2473,22 @@ fn fastest_stretch_in_points(
         gps_count_prefix[idx + 1] = gps_count_prefix[idx] + usize::from(has_gps[idx]);
         if idx > 0 {
             let dd = points[idx].distance_m - points[idx - 1].distance_m;
-            let dt = points[idx].timestamp_sec - points[idx - 1].timestamp_sec;
-            glitch_prefix[idx] = glitch_prefix[idx - 1] + gps_glitch_step_meters(dd, dt);
+            let dt_elapsed = points[idx].timestamp_sec - points[idx - 1].timestamp_sec;
+            active_time[idx] = active_time[idx - 1]
+                + if dt_elapsed > 0.0 && dt_elapsed <= 15.0 {
+                    dt_elapsed
+                } else {
+                    0.0
+                };
+            glitch_prefix[idx] = glitch_prefix[idx - 1] + gps_glitch_step_meters(dd, dt_elapsed);
             let step_gps_dist = if has_gps[idx] && has_gps[idx - 1] && dd.is_finite() && dd > 0.0 {
                 dd
             } else {
                 0.0
             };
             gps_dist_prefix[idx] = gps_dist_prefix[idx - 1] + step_gps_dist;
-            sparse_gap_prefix[idx] = sparse_gap_prefix[idx - 1] + usize::from(dt > 4.0);
+            sparse_gap_prefix[idx] =
+                sparse_gap_prefix[idx - 1] + usize::from(dt_elapsed > 4.0 && dt_elapsed <= 15.0);
         }
         let hr = points[idx].heart_rate_bpm.filter(|v| v.is_finite() && *v > 0.0);
         hr_sum[idx + 1] = hr_sum[idx] + hr.unwrap_or(0.0);
@@ -2487,7 +2505,13 @@ fn fastest_stretch_in_points(
 
     let resolved_avg_speed = activity_avg_speed_mps.filter(|v| v.is_finite() && *v > 0.0).or_else(|| {
         let total_d = points.last()?.distance_m - points.first()?.distance_m;
-        let total_t = points.last()?.timestamp_sec - points.first()?.timestamp_sec;
+        let total_active = active_time[n - 1] - active_time[0];
+        let total_elapsed = points.last()?.timestamp_sec - points.first()?.timestamp_sec;
+        let total_t = if total_active > 0.0 {
+            total_active
+        } else {
+            total_elapsed
+        };
         if total_d > 0.0 && total_t > 0.0 {
             Some(total_d / total_t)
         } else {
@@ -2531,14 +2555,13 @@ fn fastest_stretch_in_points(
             let seg_d = points[j].distance_m - points[j - 1].distance_m;
             if seg_d > 0.0 && target_m >= prev_d {
                 let frac = ((target_m - prev_d) / seg_d).clamp(0.0, 1.0);
-                let interp_ts = points[j - 1].timestamp_sec
-                    + frac * (points[j].timestamp_sec - points[j - 1].timestamp_sec);
-                interp_ts - points[i].timestamp_sec
+                let interp_ts = active_time[j - 1] + frac * (active_time[j] - active_time[j - 1]);
+                interp_ts - active_time[i]
             } else {
-                points[j].timestamp_sec - points[i].timestamp_sec
+                active_time[j] - active_time[i]
             }
         } else {
-            points[j].timestamp_sec - points[i].timestamp_sec
+            active_time[j] - active_time[i]
         };
 
         if !dt.is_finite() || dt <= 0.0 || best_sec.map_or(false, |b| dt >= b) {
@@ -2555,16 +2578,23 @@ fn fastest_stretch_in_points(
             } else {
                 let mut gaps = Vec::with_capacity(steps);
                 for k in (i + 1)..=j {
-                    gaps.push(points[k].timestamp_sec - points[k - 1].timestamp_sec);
+                    let gap = points[k].timestamp_sec - points[k - 1].timestamp_sec;
+                    if gap <= 15.0 {
+                        gaps.push(gap);
+                    }
                 }
-                gaps.sort_by(|a, b| a.total_cmp(b));
-                let mid = gaps.len() / 2;
-                let med = if gaps.len() % 2 == 1 {
-                    gaps[mid]
+                if gaps.is_empty() {
+                    None
                 } else {
-                    0.5 * (gaps[mid - 1] + gaps[mid])
-                };
-                Some(med)
+                    gaps.sort_by(|a, b| a.total_cmp(b));
+                    let mid = gaps.len() / 2;
+                    let med = if gaps.len() % 2 == 1 {
+                        gaps[mid]
+                    } else {
+                        0.5 * (gaps[mid - 1] + gaps[mid])
+                    };
+                    Some(med)
+                }
             }
         } else {
             None
