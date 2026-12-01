@@ -988,6 +988,9 @@ async fn send_coach_message(
     app: AppHandle,
     state: State<'_, AppState>,
     prompt: String,
+    history: Option<Vec<CoachChatTurn>>,
+    planning_mode: Option<bool>,
+    prior_thread_prompt_tokens: Option<i32>,
 ) -> Result<serde_json::Value, String> {
     let store = state.load_store()?;
     let db = state.open_db()?;
@@ -1000,14 +1003,22 @@ async fn send_coach_message(
 
     if let Some(api_key) = CredentialStore::read_gemini_key() {
         let user_profile = db.get_user_profile().ok();
-        let sys = coach::build_static_system_instruction_with_weights(
+        let readiness: Option<ReadinessState> = store.read_json("readiness_state.json").ok().flatten();
+        let static_sys = coach::build_static_system_instruction(
+            &store,
+            &config,
+            user_profile.as_ref(),
+        );
+        let volatile_ctx = coach::build_volatile_turn_context(
             &store,
             &config,
             &activities,
+            &days,
             &weights,
-            user_profile.as_ref(),
+            readiness.as_ref(),
             Some(&first_use_state),
-            Utc::now().timestamp(),
+            planning_mode.unwrap_or(false),
+            Utc::now(),
         );
         let intake_slice = if matches!(
             first_use_state.stage,
@@ -1017,10 +1028,13 @@ async fn send_coach_message(
         } else {
             &[]
         };
-        let (text, proposals) = coach::run_gemini_coach_turn(
+        let history_vec = history.unwrap_or_default();
+        let turn_result = coach::run_gemini_coach_turn(
             Some(&app),
             &api_key,
-            &sys,
+            &static_sys,
+            Some(&volatile_ctx),
+            &history_vec,
             &prompt,
             &store,
             Some(&db),
@@ -1030,10 +1044,15 @@ async fn send_coach_message(
             intake_slice,
         )
         .await?;
+        let thread_total =
+            prior_thread_prompt_tokens.unwrap_or(0) + turn_result.last_turn_prompt_tokens;
         Ok(serde_json::json!({
             "mode": "gemini_api",
-            "text": text,
-            "proposals": proposals,
+            "text": turn_result.text,
+            "proposals": turn_result.proposals,
+            "last_turn_prompt_tokens": turn_result.last_turn_prompt_tokens,
+            "last_turn_cached_tokens": turn_result.last_turn_cached_tokens,
+            "thread_prompt_tokens": thread_total,
         }))
     } else {
         let gear: Option<GearInventoryFile> = store.read_json("gear_inventory.json").map_err(|e| e.to_string())?;

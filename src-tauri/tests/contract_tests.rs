@@ -1,12 +1,14 @@
-use chrono::{Duration, NaiveDate, TimeZone, Utc};
+use chrono::{Datelike, Duration, NaiveDate, TimeZone, Utc};
 use splits_win_lib::coach::{
-    analyze_training_history, append_forensic_section, append_training_ledger_entry,
-    apply_coach_proposal, apply_post_run_context_tool_update, build_activity_detail_tool_payload,
-    build_daily_briefing_facts, build_daily_briefing_facts_with_weights,
-    build_readiness_and_plan_tool_payload, build_static_system_instruction_with_weights,
-    build_wellness_history_tool_payload, compact_history_markdown, fetch_1hz_window_from_track,
-    format_user_profile_context, hydrate_profile_from_proposal_with_weight_guard,
-    replacing_section, slice_fit_track_by_km, starter_coach_profile_markdown, starter_plan_file,
+    analyze_crosstraining_block_impact, analyze_training_history, append_forensic_section,
+    append_training_ledger_entry, apply_coach_proposal, apply_post_run_context_tool_update,
+    build_activity_detail_tool_payload, build_daily_briefing_facts,
+    build_daily_briefing_facts_with_weights, build_gemini_contents_with_volatile_prefix,
+    build_readiness_and_plan_tool_payload, build_static_system_instruction,
+    build_volatile_turn_context, build_wellness_history_tool_payload, compact_history_markdown,
+    compute_activity_compliance, fetch_1hz_window_from_track, format_user_profile_context,
+    hydrate_profile_from_proposal_with_weight_guard, parse_usage_metadata, replacing_section,
+    slice_fit_track_by_km, starter_coach_profile_markdown, starter_plan_file,
     starter_training_plan_markdown, without_dashes, CoachPacketBuilder,
 };
 use splits_win_lib::reconcile_scale_weights_and_config;
@@ -1207,16 +1209,21 @@ fn test_v0_2_2_first_use_state_machine_and_proposal_consolidation() {
     store.save_first_use_state(&flow).unwrap();
     assert_eq!(store.load_first_use_state().unwrap().stage, FirstUseStage::ProfileApproval);
 
-    let sys = splits_win_lib::coach::build_static_system_instruction(
+    let sys = build_static_system_instruction(&store, &AthleteConfig::default(), None);
+    let volatile = build_volatile_turn_context(
         &store,
         &AthleteConfig::default(),
         &[],
+        &[],
+        &[],
         None,
         Some(&flow),
+        false,
+        Utc::now(),
     );
     assert!(sys.contains("HR-First Governor"));
     assert!(sys.contains("Hard Pace Floor"));
-    assert!(sys.contains("ONE consolidated `COACH_PROFILE.md` proposal"));
+    assert!(volatile.contains("ONE consolidated `COACH_PROFILE.md` proposal"));
 
     flow.stage = flow.stage.next();
     assert_eq!(flow.stage, FirstUseStage::HistorySync);
@@ -3691,30 +3698,36 @@ fn test_garmin_weight_authority_recency_guard_and_blank_shoe_filter() {
     );
     assert_eq!(readiness_payload["latest_garmin_weight"]["weight_kg"].as_f64(), Some(109.4));
 
-    // 4. System instruction, packet builder & briefing facts surface authoritative weight + (stale: >14d)
-    let sys_fresh = build_static_system_instruction_with_weights(
+    // 4. Volatile context, packet builder & briefing facts surface authoritative weight + (stale: >14d)
+    let sys_static = build_static_system_instruction(&store, &updated_cfg, None);
+    assert!(!sys_static.contains("=== GARMIN CONNECT WEIGHT (AUTHORITATIVE) ==="));
+    let vol_fresh = build_volatile_turn_context(
         &store,
         &updated_cfg,
         &activities,
+        &days,
         &weights,
         None,
         None,
-        eval_now,
+        false,
+        Utc.timestamp_opt(eval_now, 0).unwrap(),
     );
-    assert!(sys_fresh.contains("=== GARMIN CONNECT WEIGHT (AUTHORITATIVE) ==="));
-    assert!(sys_fresh.contains("109.4 kg"));
-    assert!(!sys_fresh.contains("(stale: >14d)"));
+    assert!(vol_fresh.contains("=== GARMIN CONNECT WEIGHT (AUTHORITATIVE) ==="));
+    assert!(vol_fresh.contains("109.4 kg"));
+    assert!(!vol_fresh.contains("(stale: >14d)"));
 
-    let sys_stale = build_static_system_instruction_with_weights(
+    let vol_stale = build_volatile_turn_context(
         &store,
         &updated_cfg,
         &activities,
+        &days,
         &weights,
         None,
         None,
-        stale_now,
+        false,
+        Utc.timestamp_opt(stale_now, 0).unwrap(),
     );
-    assert!(sys_stale.contains("(stale: >14d)"));
+    assert!(vol_stale.contains("(stale: >14d)"));
 
     let packet_stale = CoachPacketBuilder::build_markdown_with_weights(
         &updated_cfg,
@@ -4002,6 +4015,9 @@ fn test_deterministic_plan_auto_rollover_and_shoe_parity() {
                 hr_cap_bpm: 133,
                 shoe_constraints: vec!["Superblast 3".to_string(), "Vomero 18".to_string()],
                 alternatives: vec!["Walk 30 min on flat soft surface (HR <= 120 bpm)".to_string()],
+                modality: None,
+                purpose: None,
+                rpe_cap: None,
             },
             PlanSession {
                 id: "2026-11-21-rw-4".to_string(),
@@ -4014,6 +4030,9 @@ fn test_deterministic_plan_auto_rollover_and_shoe_parity() {
                 hr_cap_bpm: 133,
                 shoe_constraints: vec!["Superblast 3".to_string()],
                 alternatives: vec!["Core 15 min".to_string()],
+                modality: None,
+                purpose: None,
+                rpe_cap: None,
             },
         ],
     };
@@ -4162,6 +4181,9 @@ fn test_deterministic_plan_auto_rollover_and_shoe_parity() {
             hr_cap_bpm: 135,
             shoe_constraints: constraints.into_iter().map(String::from).collect(),
             alternatives: Vec::new(),
+            modality: None,
+            purpose: None,
+            rpe_cap: None,
         }],
     };
 
@@ -4280,6 +4302,9 @@ fn test_prescription_distance_clamped_to_today_max_and_scales_duration() {
                     hr_cap_bpm: 135,
                     shoe_constraints: vec!["Superblast 3".to_string()],
                     alternatives: Vec::new(),
+                    modality: None,
+                    purpose: None,
+                    rpe_cap: None,
                 }]
             })
             .unwrap_or_default(),
@@ -4516,4 +4541,627 @@ fn v0_2_7_records_active_time_clump_tolerance_and_hyrox_precision() {
     assert!(records.progression.iter().flat_map(|s| s.points.iter()).all(|p| p.activity_id != 9703));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_static_volatile_prompt_separation_and_cached_tokens() {
+    let dir = make_temp_dir("stage33-prompt-cache");
+    let store = SharedStore::new(Some(dir.clone())).unwrap();
+
+    let mut cfg = AthleteConfig::default();
+    cfg.specs.display_name = "Elena".to_string();
+    cfg.specs.weight_kg = Some(62.5);
+    cfg.specs.max_hr = Some(190);
+    cfg.specs.vt1_ceiling_bpm = Some(145);
+    cfg.specs.timezone_identifier = "Europe/Madrid".to_string();
+    cfg.medical.enforce_easy_hr_ceiling = true;
+    cfg.medical.easy_hr_ceiling_bpm = Some(145);
+    cfg.medical.enforce_pace_floor = true;
+    cfg.medical.min_pace_sec_per_km = Some(360);
+    cfg.medical.min_rest_hours_between_runs = Some(36);
+    cfg.objective.goal_type = GoalType::Race;
+    cfg.objective.race_name = Some("Spring Half".to_string());
+    cfg.objective.race_distance_km = Some(21.1);
+    cfg.objective.race_date = Some("2027-01-15T08:00:00Z".to_string());
+    store.save_athlete_config(&cfg).unwrap();
+
+    store
+        .write_text_atomic(
+            "COACH_PROFILE.md",
+            "# COACH_PROFILE.md\n## Athlete Identity\n- Name: Elena\n\n## AVAILABILITY & CONTEXT\n| key | value | valid_from | valid_until | source | last_confirmed |\n| --- | --- | --- | --- | --- | --- |\n| travel_hold | No gym | 2026-11-01 | 2026-11-20 | athlete | 2026-11-01 |\n",
+        )
+        .unwrap();
+    store
+        .write_text_atomic(
+            "TRAINING_PLAN.md",
+            "# TRAINING_PLAN.md\n## Current Phase & Baseline\n- Base\n",
+        )
+        .unwrap();
+    store
+        .write_text_atomic("ASPI_Training_Log.txt", "2026-11-30: Felt strong on easy 5k.")
+        .unwrap();
+
+    let make_readiness = |updated_at: &str, hours: f64| ReadinessState {
+        version: 1,
+        updated_at: updated_at.to_string(),
+        updated_by: "splits-win-engine".to_string(),
+        date: "2026-12-01".to_string(),
+        gatekeeper: ReadinessGatekeeper {
+            run_permitted: true,
+            hard_blocks: Vec::new(),
+            caution_flags: Vec::new(),
+            hours_since_last_run: hours,
+            rolling_7d_km: 10.0,
+            rolling_7d_runs: 2,
+            remaining_weekly_budget_km: 10.0,
+            effective_today_max_km: 8.0,
+            rolling_7d_xt_mins: Some(45.0),
+            rolling_7d_systemic_load: Some(90.0),
+            hours_since_last_heavy_xt: None,
+        },
+        plan_context: ReadinessPlanContext {
+            source: "self_contained_config".to_string(),
+            revision: 1,
+            mesocycle_phase: "base".to_string(),
+            walk_hr_cap_bpm: 110,
+            today_planned_session: None,
+        },
+        shoe_eligibility: ReadinessShoeEligibility {
+            source: Some("synced_activities".to_string()),
+            revision: None,
+            eligible_run_shoes: vec!["Superblast 3".to_string()],
+            gated_shoes: Vec::new(),
+            blocked_shoes: Vec::new(),
+            non_run_footwear: Vec::new(),
+            plan_shoe_constraints: Vec::new(),
+        },
+        telemetry_provenance: TelemetryProvenance {
+            source: "garmin".to_string(),
+            date: "2026-12-01".to_string(),
+            rhr_baseline_bpm: Some(52),
+            rhr_baseline_source: Some("rolling_30d_median".to_string()),
+        },
+        prescription_summary: PrescriptionSummary {
+            decision: "RUN".to_string(),
+            distance_km: 6.0,
+            duration_mins: 36,
+            shoe_platform: "Superblast 3".to_string(),
+            hr_ceiling_bpm: 145,
+        },
+    };
+
+    let day1 = Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap();
+    let day2 = day1 + Duration::days(1);
+    let act = ActivityRecord {
+        garmin_id: 101,
+        name: "Morning Easy".to_string(),
+        type_key: "running".to_string(),
+        start_iso: "2026-11-30T08:00:00Z".to_string(),
+        distance_m: 5000.0,
+        duration_sec: 1800.0,
+        moving_duration_sec: 1800.0,
+        elevation_gain_m: 20.0,
+        average_hr: Some(136.0),
+        max_hr: Some(145.0),
+        cadence_spm: Some(174.0),
+        training_load: Some(45.0),
+        shoe_name: None,
+        is_hyrox: None,
+        post_run_context: None,
+        fit_temp_source: None,
+        garmin_notes: None,
+        is_pr: None,
+        start_latitude: None,
+        start_longitude: None,
+    };
+    let wellness_day = DayRecord {
+        date: "2026-12-01".to_string(),
+        resting_hr: Some(52),
+        sleep_seconds: Some(27_000),
+        sleep_score: Some(85),
+        hrv_last_night: Some(58),
+        hrv_status: Some("BALANCED".to_string()),
+        ..Default::default()
+    };
+
+    let static1 = build_static_system_instruction(&store, &cfg, None);
+    let static2 = build_static_system_instruction(&store, &cfg, None);
+    assert_eq!(static1, static2);
+    assert!(static1.contains("get_crosstraining_block_impact"));
+    assert!(!static1.contains("days out"));
+    assert!(!static1.contains("2026-12-01T08:00:00+01:00"));
+
+    let r1 = make_readiness("2026-12-01T08:00:00+01:00", 40.0);
+    let r2 = make_readiness("2026-12-02T09:15:30+01:00", 65.3);
+    let vol1 = build_volatile_turn_context(
+        &store,
+        &cfg,
+        std::slice::from_ref(&act),
+        std::slice::from_ref(&wellness_day),
+        &[],
+        Some(&r1),
+        None,
+        false,
+        day1,
+    );
+    let vol2 = build_volatile_turn_context(
+        &store,
+        &cfg,
+        std::slice::from_ref(&act),
+        std::slice::from_ref(&wellness_day),
+        &[],
+        Some(&r2),
+        None,
+        true,
+        day2,
+    );
+    assert_ne!(vol1, vol2);
+    assert!(vol1.contains("Race countdown: 45 days out"));
+    assert!(vol2.contains("Race countdown: 44 days out"));
+    assert!(vol1.contains("2026-12-01T08:00:00+01:00"));
+    assert!(vol2.contains("2026-12-02T09:15:30+01:00"));
+    assert!(vol1.contains("=== RECENT SYNCED ACTIVITIES (LAST 5) ==="));
+    assert!(vol1.contains("=== 7-DAY WELLNESS AVERAGES ==="));
+    assert!(vol1.contains("ASPI_Training_Log.txt"));
+    assert!(vol1.contains("travel_hold"));
+    assert!(vol2.contains("PLANNING MODE ACTIVE"));
+    assert!(vol2.contains("trail_run"));
+    assert!(vol2.contains("cross_train_aerobic"));
+
+    // Volatile prefix prepended on wire without mutating stored history
+    let history = vec![
+        CoachChatTurn {
+            role: "user".to_string(),
+            text: "How did Monday go?".to_string(),
+        },
+        CoachChatTurn {
+            role: "assistant".to_string(),
+            text: "Controlled aerobic run.".to_string(),
+        },
+    ];
+    let contents = build_gemini_contents_with_volatile_prefix(
+        &history,
+        "How should I train today?",
+        Some(&vol1),
+        Vec::new(),
+    );
+    assert_eq!(contents.len(), 3);
+    assert_eq!(contents[0]["parts"][0]["text"].as_str(), Some("How did Monday go?"));
+    assert_eq!(contents[1]["role"].as_str(), Some("model"));
+    let last_parts = contents[2]["parts"].as_array().unwrap();
+    assert_eq!(last_parts.len(), 2);
+    assert!(last_parts[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("=== RUNTIME SESSION CONTEXT ==="));
+    assert_eq!(last_parts[1]["text"].as_str(), Some("How should I train today?"));
+
+    // UsageMetadata cachedContentTokenCount parsing & coach_usage.log + legacy decoding
+    let usage_json = serde_json::json!({
+        "promptTokenCount": 12400,
+        "candidatesTokenCount": 150,
+        "thoughtsTokenCount": 320,
+        "totalTokenCount": 12870,
+        "cachedContentTokenCount": 9424
+    });
+    let entry = parse_usage_metadata(&usage_json, "COACH", "gemini-4-hydrogen", "STOP");
+    assert_eq!(entry.prompt_tokens, 12_400);
+    assert_eq!(entry.cached_tokens, Some(9_424));
+    store.append_usage_log(&entry).unwrap();
+    let log_text = store.read_text("coach_usage.log").unwrap().unwrap();
+    let decoded_entry: CoachUsageEntry =
+        serde_json::from_str(log_text.lines().next().unwrap()).unwrap();
+    assert_eq!(decoded_entry.cached_tokens, Some(9_424));
+
+    let legacy_json = r#"{"timestamp":"2026-11-15T08:00:00+01:00","profile":"CHAT","model":"gemini-4-hydrogen","prompt_tokens":500,"candidates_tokens":100,"thoughts_tokens":50,"total_tokens":650,"finish_reason":"STOP"}"#;
+    let legacy_entry: CoachUsageEntry = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy_entry.cached_tokens, None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_fetch_1hz_window_adaptive_striding() {
+    let points: Vec<FitTrackPoint> = (0..=1000)
+        .map(|s| make_fit_point(s as f64, s as f64 * 3.0, 3.0, Some(135.0), Some(176.0), Some(10.0)))
+        .collect();
+    let analysis = analyze_fit_points(77_701, points, &AthleteConfig::default());
+    let win = fetch_1hz_window_from_track(&analysis, 0.0, 1000.0, 1);
+
+    let row_count = win["row_count"].as_u64().unwrap();
+    assert!(row_count <= 240 && row_count >= 200);
+    assert_eq!(win["step_seconds"].as_u64(), Some(1));
+    assert_eq!(win["effective_step_seconds"].as_u64(), Some(5));
+    assert_eq!(win["strided"].as_bool(), Some(true));
+    let rows = win["rows"].as_array().unwrap();
+    assert_eq!(rows.last().unwrap()["second"].as_f64(), Some(1000.0));
+}
+
+#[test]
+fn test_cross_training_profile_backward_compat_and_round_trip() {
+    let legacy_json = r#"{
+      "availability": {
+        "availableDays": [2, 4, 6, 7],
+        "crossTrainingNotes": "Indoor cycling on Wednesday",
+        "maxWeekdayMinutes": 55,
+        "preferredLongRunDay": 7
+      },
+      "medical": {
+        "conditionsAndNotes": "",
+        "enforceEasyHRCeiling": false,
+        "enforcePaceFloor": false
+      },
+      "objective": { "goalType": "base_building" },
+      "specs": { "displayName": "Aspi", "timezoneIdentifier": "Europe/Madrid" },
+      "updatedAt": "2026-11-16T10:30:00Z"
+    }"#;
+    let mut cfg: AthleteConfig = serde_json::from_str(legacy_json).unwrap();
+    assert!(cfg.availability.cross_training_profile.is_empty());
+    assert_eq!(
+        cfg.availability.cross_training_notes,
+        "Indoor cycling on Wednesday"
+    );
+
+    let mut slot = CrossTrainingSlot::new(CrossTrainingModality::CyclingIndoor);
+    slot.available_days = vec![1, 3, 5];
+    slot.max_sessions_per_week = 3;
+    slot.max_minutes_per_session = 50;
+    slot.hr_offset_bpm = Some(-8);
+    slot.impact_level = CrossTrainingImpactLevel::Zero;
+    slot.equipment_notes = "Wahoo Kickr".to_string();
+    cfg.availability.cross_training_profile = vec![slot];
+
+    let encoded = serde_json::to_string(&cfg).unwrap();
+    let round_tripped: AthleteConfig = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(
+        round_tripped.availability.cross_training_profile,
+        cfg.availability.cross_training_profile
+    );
+    assert!(round_tripped
+        .static_prompt_summary()
+        .contains("Indoor Cycling"));
+}
+
+#[test]
+fn test_readiness_cross_train_substitution_and_autonomic_override() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap();
+    let iso_weekday = now.weekday().number_from_monday() as i32;
+    let today_str = now.format("%Y-%m-%d").to_string();
+
+    let mut cfg = AthleteConfig::default();
+    cfg.specs.display_name = "Aspi".to_string();
+    cfg.specs.max_hr = Some(186);
+    cfg.specs.resting_hr_baseline = Some(54);
+    cfg.specs.vt1_ceiling_bpm = Some(135);
+    cfg.medical.enforce_easy_hr_ceiling = true;
+    cfg.medical.easy_hr_ceiling_bpm = Some(133);
+    cfg.medical.min_rest_hours_between_runs = Some(36);
+    let mut slot = CrossTrainingSlot::new(CrossTrainingModality::CyclingIndoor);
+    slot.available_days = vec![iso_weekday];
+    slot.max_sessions_per_week = 3;
+    slot.max_minutes_per_session = 50;
+    slot.hr_offset_bpm = Some(-8);
+    slot.impact_level = CrossTrainingImpactLevel::Zero;
+    cfg.availability.cross_training_profile = vec![slot];
+
+    let recent_run = ActivityRecord {
+        garmin_id: 1001,
+        name: "Yesterday Easy Run".to_string(),
+        type_key: "running".to_string(),
+        start_iso: (now - Duration::hours(18)).to_rfc3339(),
+        distance_m: 5000.0,
+        duration_sec: 1900.0,
+        moving_duration_sec: 1900.0,
+        elevation_gain_m: 45.0,
+        average_hr: Some(130.0),
+        max_hr: Some(138.0),
+        cadence_spm: Some(174.0),
+        training_load: Some(45.0),
+        shoe_name: None,
+        is_hyrox: None,
+        post_run_context: None,
+        fit_temp_source: None,
+        garmin_notes: None,
+        is_pr: None,
+        start_latitude: None,
+        start_longitude: None,
+    };
+
+    let clear_day = DayRecord {
+        date: today_str.clone(),
+        resting_hr: Some(54),
+        sleep_seconds: Some(7 * 3600 + 1800),
+        sleep_score: Some(82),
+        hrv_last_night: Some(55),
+        hrv_status: Some("BALANCED".to_string()),
+        ..Default::default()
+    };
+
+    // Impact-only block (18h < 36h) + autonomic clear + zero-impact slot available today -> CROSS_TRAIN
+    let xt_out = ReadinessEngine::evaluate(ReadinessInput {
+        now,
+        athlete_config: &cfg,
+        activities: std::slice::from_ref(&recent_run),
+        days: &[clear_day],
+        plan: None,
+        gear_inventory: None,
+    });
+    assert!(!xt_out.readiness_state.gatekeeper.run_permitted);
+    assert_eq!(xt_out.readiness_state.prescription_summary.decision, "CROSS_TRAIN");
+    assert_eq!(
+        xt_out
+            .authoritative_target
+            .prescription
+            .as_ref()
+            .and_then(|p| p.status_badge.as_deref()),
+        Some("🔵 BLUE - LOW-IMPACT CROSS-TRAINING")
+    );
+    assert_eq!(xt_out.readiness_state.prescription_summary.distance_km, 0.0);
+    assert_eq!(xt_out.readiness_state.prescription_summary.duration_mins, 45);
+    assert_eq!(xt_out.readiness_state.prescription_summary.hr_ceiling_bpm, 125);
+    assert_eq!(
+        xt_out.readiness_state.prescription_summary.shoe_platform,
+        "Cross-Training (Indoor Cycling)"
+    );
+
+    // Autonomic hard block (elevated RHR + poor sleep) overrides XT -> REST_DECOMPRESSION
+    let sick_day = DayRecord {
+        date: today_str,
+        resting_hr: Some(61),
+        sleep_seconds: Some(5 * 3600),
+        sleep_score: Some(48),
+        hrv_last_night: Some(30),
+        hrv_status: Some("LOW".to_string()),
+        ..Default::default()
+    };
+    let rest_out = ReadinessEngine::evaluate(ReadinessInput {
+        now,
+        athlete_config: &cfg,
+        activities: &[recent_run],
+        days: &[sick_day],
+        plan: None,
+        gear_inventory: None,
+    });
+    assert_eq!(
+        rest_out.readiness_state.prescription_summary.decision,
+        "REST_DECOMPRESSION"
+    );
+    assert_eq!(
+        rest_out
+            .authoritative_target
+            .prescription
+            .as_ref()
+            .and_then(|p| p.status_badge.as_deref()),
+        Some("🔴 RED - REST & DECOMPRESSION")
+    );
+    assert_eq!(rest_out.readiness_state.prescription_summary.hr_ceiling_bpm, 105);
+
+    // Non-running RunTypology sessions must not inflate max_runs_7d beyond running count (min 3)
+    assert!(!RunTypology::CrossTrainAerobic.is_running_session());
+    assert!(!RunTypology::Strength.is_running_session());
+    assert!(!RunTypology::MobilityRecovery.is_running_session());
+    assert!(RunTypology::TrailRun.is_running_session());
+}
+
+#[test]
+fn test_readiness_high_systemic_xt_and_vertical_descent_flags() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap();
+    let today_str = now.format("%Y-%m-%d").to_string();
+
+    let mut cfg = AthleteConfig::default();
+    cfg.specs.resting_hr_baseline = Some(54);
+    cfg.specs.vt1_ceiling_bpm = Some(140);
+    cfg.medical.min_rest_hours_between_runs = Some(24);
+
+    let day = DayRecord {
+        date: today_str,
+        resting_hr: Some(54),
+        sleep_seconds: Some(8 * 3600),
+        sleep_score: Some(85),
+        hrv_status: Some("BALANCED".to_string()),
+        ..Default::default()
+    };
+
+    let trail_run = ActivityRecord {
+        garmin_id: 2001,
+        name: "Mountain Trail".to_string(),
+        type_key: "trail_running".to_string(),
+        start_iso: (now - Duration::hours(30)).to_rfc3339(),
+        distance_m: 10_000.0,
+        duration_sec: 4200.0,
+        moving_duration_sec: 4200.0,
+        elevation_gain_m: 520.0,
+        average_hr: Some(138.0),
+        max_hr: Some(152.0),
+        cadence_spm: Some(172.0),
+        training_load: Some(95.0),
+        shoe_name: None,
+        is_hyrox: None,
+        post_run_context: None,
+        fit_temp_source: None,
+        garmin_notes: None,
+        is_pr: None,
+        start_latitude: None,
+        start_longitude: None,
+    };
+    let heavy_ride = ActivityRecord {
+        garmin_id: 2002,
+        name: "Threshold Bike".to_string(),
+        type_key: "indoor_cycling".to_string(),
+        start_iso: (now - Duration::hours(12)).to_rfc3339(),
+        distance_m: 35_000.0,
+        duration_sec: 5400.0,
+        moving_duration_sec: 5400.0,
+        elevation_gain_m: 0.0,
+        average_hr: Some(142.0),
+        max_hr: Some(165.0),
+        cadence_spm: None,
+        training_load: Some(110.0),
+        shoe_name: None,
+        is_hyrox: None,
+        post_run_context: None,
+        fit_temp_source: None,
+        garmin_notes: None,
+        is_pr: None,
+        start_latitude: None,
+        start_longitude: None,
+    };
+    // Casual walk should be excluded from XT minutes & systemic load
+    let casual_walk = ActivityRecord {
+        garmin_id: 2003,
+        name: "Evening Walk".to_string(),
+        type_key: "walking".to_string(),
+        start_iso: (now - Duration::hours(6)).to_rfc3339(),
+        distance_m: 3_000.0,
+        duration_sec: 2400.0,
+        moving_duration_sec: 2400.0,
+        elevation_gain_m: 10.0,
+        average_hr: Some(95.0),
+        max_hr: Some(105.0),
+        cadence_spm: None,
+        training_load: Some(18.0),
+        shoe_name: None,
+        is_hyrox: None,
+        post_run_context: None,
+        fit_temp_source: None,
+        garmin_notes: None,
+        is_pr: None,
+        start_latitude: None,
+        start_longitude: None,
+    };
+
+    let out = ReadinessEngine::evaluate(ReadinessInput {
+        now,
+        athlete_config: &cfg,
+        activities: &[trail_run, heavy_ride, casual_walk],
+        days: &[day],
+        plan: None,
+        gear_inventory: None,
+    });
+    assert!(out.readiness_state.gatekeeper.run_permitted);
+    assert!(out
+        .readiness_state
+        .gatekeeper
+        .caution_flags
+        .iter()
+        .any(|f| f.starts_with("HIGH_SYSTEMIC_XT_LOAD")));
+    assert!(out
+        .readiness_state
+        .gatekeeper
+        .caution_flags
+        .iter()
+        .any(|f| f.starts_with("HIGH_VERTICAL_DESCENT_LOAD")));
+    assert_eq!(out.readiness_state.gatekeeper.rolling_7d_xt_mins, Some(90.0));
+    assert_eq!(
+        out.readiness_state.gatekeeper.rolling_7d_systemic_load,
+        Some(205.0)
+    );
+    assert_eq!(
+        out.readiness_state.gatekeeper.hours_since_last_heavy_xt,
+        Some(12.0)
+    );
+}
+
+#[test]
+fn test_crosstraining_block_impact_and_trail_pace_floor_exemption() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap();
+    let mut cfg = AthleteConfig::default();
+    cfg.specs.resting_hr_baseline = Some(54);
+    cfg.medical.enforce_pace_floor = true;
+    cfg.medical.min_pace_sec_per_km = Some(390);
+    cfg.medical.enforce_easy_hr_ceiling = true;
+    cfg.medical.easy_hr_ceiling_bpm = Some(135);
+
+    let make_act = |id: i64, name: &str, type_key: &str, days_ago: i64, dist_m: f64, dur_s: f64, elev_m: f64, hr: f64| ActivityRecord {
+        garmin_id: id,
+        name: name.to_string(),
+        type_key: type_key.to_string(),
+        start_iso: (now - Duration::days(days_ago)).to_rfc3339(),
+        distance_m: dist_m,
+        duration_sec: dur_s,
+        moving_duration_sec: dur_s,
+        elevation_gain_m: elev_m,
+        average_hr: Some(hr),
+        max_hr: Some(hr + 10.0),
+        cadence_spm: Some(172.0),
+        training_load: Some(50.0),
+        shoe_name: None,
+        is_hyrox: None,
+        post_run_context: None,
+        fit_temp_source: None,
+        garmin_notes: None,
+        is_pr: None,
+        start_latitude: None,
+        start_longitude: None,
+    };
+
+    // Block 1 (~80d..52d ago): run_plus_aerobic_xt + 1 trail run excluded from flat-road EF
+    let b1_run1 = make_act(1, "Flat 1", "running", 80, 6000.0, 2400.0, 20.0, 135.0);
+    let b1_trail = make_act(2, "Trail", "trail_running", 78, 8000.0, 4200.0, 350.0, 140.0);
+    let b1_run2 = make_act(3, "Flat 2", "running", 73, 6000.0, 2250.0, 15.0, 133.0);
+    let b1_bike = make_act(4, "Spin", "indoor_cycling", 77, 20000.0, 2700.0, 0.0, 122.0);
+
+    // Block 2 (~45d..17d ago): xt_dominant_rehab (1 run, 3 XT)
+    let b2_run = make_act(5, "Reentry", "running", 45, 4000.0, 1600.0, 10.0, 132.0);
+    let b2_xt1 = make_act(6, "Pool 1", "lap_swimming", 42, 1500.0, 2400.0, 0.0, 120.0);
+    let b2_xt2 = make_act(7, "Row", "indoor_rowing", 39, 5000.0, 1800.0, 0.0, 125.0);
+    let b2_str = make_act(8, "Gym", "strength_training", 36, 0.0, 2400.0, 0.0, 110.0);
+
+    let impact = analyze_crosstraining_block_impact(
+        &[b1_run1, b1_trail.clone(), b1_run2, b1_bike, b2_run, b2_xt1, b2_xt2, b2_str],
+        &[],
+        &cfg,
+        now,
+        90,
+    );
+    assert!(impact.blocks_analyzed >= 2);
+    assert!(impact.blocks.iter().any(|b| {
+        b.block_type == "run_plus_aerobic_xt"
+            && b.excluded_trail_hilly_runs == 1
+            && b.flat_road_run_count == 2
+    }));
+    assert!(impact.blocks.iter().any(|b| b.block_type == "xt_dominant_rehab"));
+
+    // Trail / hilly (>= 15 m/km) pace-floor exemption in compute_activity_compliance
+    let trail_splits = vec![
+        FitSplit {
+            km_index: 1,
+            distance_m: 1000.0,
+            duration_sec: 350.0,
+            pace_sec_per_km: Some(350.0), // 5:50/km < 6:30 floor
+            avg_hr_bpm: Some(132.0),
+            avg_cadence_spm: Some(170.0),
+            elevation_gain_m: 30.0,
+        },
+        FitSplit {
+            km_index: 2,
+            distance_m: 1000.0,
+            duration_sec: 340.0,
+            pace_sec_per_km: Some(340.0),
+            avg_hr_bpm: Some(131.0),
+            avg_cadence_spm: Some(170.0),
+            elevation_gain_m: 25.0,
+        },
+    ];
+    let trail_act = make_act(9001, "Ridge Trail", "trail_running", 1, 2000.0, 690.0, 55.0, 132.0);
+    let trail_comp = compute_activity_compliance(&trail_act, Some(&trail_splits), &cfg);
+    assert_eq!(trail_comp["is_trail_or_hilly"].as_bool(), Some(true));
+    assert_eq!(trail_comp["vert_m_per_km"].as_f64(), Some(27.5));
+    assert_eq!(trail_comp["pace_floor_violations_count"].as_u64(), Some(0));
+    assert_eq!(
+        trail_comp["pace_floor_exempt_reason"].as_str(),
+        Some("trail_or_hilly_elevation_profile")
+    );
+
+    // Hilly road run (>= 15 m/km) is also exempt from flat-road pace floor
+    let hilly_road = make_act(9002, "Hilly Road", "running", 1, 2000.0, 690.0, 40.0, 132.0);
+    let hilly_comp = compute_activity_compliance(&hilly_road, Some(&trail_splits), &cfg);
+    assert_eq!(hilly_comp["is_trail_or_hilly"].as_bool(), Some(true));
+    assert_eq!(hilly_comp["pace_floor_violations_count"].as_u64(), Some(0));
+
+    // Flat road run (< 15 m/km) still enforces flat pace floor
+    let flat_road = make_act(9003, "Flat Fast", "running", 1, 2000.0, 690.0, 5.0, 132.0);
+    let flat_comp = compute_activity_compliance(&flat_road, Some(&trail_splits), &cfg);
+    assert!(flat_comp.get("is_trail_or_hilly").is_none());
+    assert_eq!(flat_comp["pace_floor_violations_count"].as_u64(), Some(2));
 }

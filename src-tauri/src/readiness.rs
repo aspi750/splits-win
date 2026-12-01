@@ -1,6 +1,6 @@
 use crate::models::*;
 use crate::storage::{SharedStore, StorageError};
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -74,6 +74,8 @@ impl ReadinessEngine {
         });
 
         let seven_days_ago = now - Duration::days(7);
+        let twenty_eight_days_ago = now - Duration::days(28);
+        let thirty_six_hours_ago = now - Duration::hours(36);
         let hybrid_sessions_7d_count = high_strain_sessions
             .iter()
             .filter(|a| {
@@ -90,6 +92,65 @@ impl ReadinessEngine {
         let rolling_7d_km = round2(runs_7d.iter().map(|a| a.distance_km()).sum());
         let rolling_7d_runs = runs_7d.len() as i32;
 
+        // Dual-load systemic non-running metrics (excluding casual walking)
+        let non_walking_7d: Vec<&ActivityRecord> = input
+            .activities
+            .iter()
+            .filter(|a| {
+                !is_casual_walking(&a.type_key)
+                    && parse_iso_utc(&a.start_iso).map_or(false, |dt| dt >= seven_days_ago && dt <= now)
+            })
+            .collect();
+        let rolling_7d_xt_mins = round2(
+            non_walking_7d
+                .iter()
+                .filter(|a| !is_running_type(&a.type_key))
+                .map(|a| active_seconds(a) / 60.0)
+                .sum(),
+        );
+        let rolling_7d_systemic_load = round2(
+            non_walking_7d
+                .iter()
+                .filter_map(|a| a.training_load)
+                .sum(),
+        );
+
+        let chronic_28d_weekly_systemic_load = round2(
+            input
+                .activities
+                .iter()
+                .filter(|a| {
+                    !is_casual_walking(&a.type_key)
+                        && parse_iso_utc(&a.start_iso)
+                            .map_or(false, |dt| dt >= twenty_eight_days_ago && dt <= now)
+                })
+                .filter_map(|a| a.training_load)
+                .sum::<f64>()
+                / 4.0,
+        );
+
+        let mut prior_heavy_xt: Vec<(&ActivityRecord, DateTime<Utc>)> = input
+            .activities
+            .iter()
+            .filter_map(|a| {
+                if is_running_type(&a.type_key) || is_casual_walking(&a.type_key) {
+                    return None;
+                }
+                let dt = parse_iso_utc(&a.start_iso).filter(|dt| *dt <= now)?;
+                let is_heavy = a.training_load.unwrap_or(0.0) >= 80.0
+                    || (active_seconds(a) / 60.0) >= 60.0;
+                if is_heavy {
+                    Some((a, dt))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        prior_heavy_xt.sort_by(|a, b| b.1.cmp(&a.1));
+        let hours_since_last_heavy_xt = prior_heavy_xt
+            .first()
+            .map(|(_, dt)| round2(((now - *dt).num_seconds() as f64 / 3600.0).max(0.0)));
+
         let effective_plan_owned = input
             .plan
             .and_then(|p| rollover_plan_if_expired(p, &today_str, &updated_at_str));
@@ -97,7 +158,13 @@ impl ReadinessEngine {
 
         let weekly_volume_cap_km = resolve_weekly_volume_cap_km(effective_plan, input.athlete_config);
         let remaining_7d_budget_km = round2((weekly_volume_cap_km - rolling_7d_km).max(0.0));
-        let max_runs_7d = effective_plan.map_or(4, |p| (p.sessions.len() as i32).max(3));
+        let max_runs_7d = effective_plan.map_or(4, |p| {
+            (p.sessions
+                .iter()
+                .filter(|s| s.session_type.is_running_session())
+                .count() as i32)
+                .max(3)
+        });
 
         // 2. Today's recovery telemetry & 30d RHR baseline
         let today_day = input.days.iter().find(|d| d.date == today_str);
@@ -114,15 +181,16 @@ impl ReadinessEngine {
         let resolved_rhr = input.athlete_config.resolved_resting_hr_baseline(&rhr_samples, now);
         let baseline_rhr = resolved_rhr.map(|r| r.bpm);
 
-        // 3. Hard Blocks (`CONTRACT.md §3.2`)
-        let mut hard_blocks = Vec::new();
+        // 3. Hard Blocks (`CONTRACT.md §3.2`, split into impact vs. autonomic blocks)
+        let mut impact_hard_blocks = Vec::new();
+        let mut autonomic_hard_blocks = Vec::new();
         let default_spacing = if is_reentry_or_c25k { 48 } else { 36 };
         let min_spacing_hours = input.athlete_config.medical.min_rest_hours_between_runs.unwrap_or(default_spacing) as f64;
         let spacing_ref_hours = if is_hybrid { hours_since_last_high_strain } else { hours_since_last_run };
         let spacing_label = if is_hybrid { "high-strain session" } else { "run" };
         if let Some(hrs) = spacing_ref_hours {
             if hrs < min_spacing_hours {
-                hard_blocks.push(format!(
+                impact_hard_blocks.push(format!(
                     "STRUCTURAL_SPACING_VIOLATION: {hrs:.1}h since last {spacing_label} (min required: {}h).",
                     min_spacing_hours as i32
                 ));
@@ -130,20 +198,20 @@ impl ReadinessEngine {
         }
 
         if rolling_7d_runs >= max_runs_7d {
-            hard_blocks.push(format!(
+            impact_hard_blocks.push(format!(
                 "FREQUENCY_CAP_REACHED: {rolling_7d_runs} runs already completed in rolling 7 days (cap: {max_runs_7d})."
             ));
         }
 
         if remaining_7d_budget_km < 2.0 {
-            hard_blocks.push(format!(
+            impact_hard_blocks.push(format!(
                 "VOLUME_CAP_REACHED: Rolling 7-day volume is {rolling_7d_km:.1} km against {weekly_volume_cap_km:.1} km cap."
             ));
         }
 
         if let Some(score) = today_day.and_then(|d| d.sleep_score) {
             if score < 55 {
-                hard_blocks.push(format!(
+                autonomic_hard_blocks.push(format!(
                     "CRITICAL_SLEEP_DEFICIT: Sleep score is {score} (minimum threshold: 55)."
                 ));
             }
@@ -152,7 +220,7 @@ impl ReadinessEngine {
         if let Some(sleep_sec) = today_day.and_then(|d| d.sleep_seconds) {
             let sleep_hours = round2(sleep_sec as f64 / 3600.0);
             if sleep_hours < 5.5 {
-                hard_blocks.push(format!(
+                autonomic_hard_blocks.push(format!(
                     "CRITICAL_SLEEP_DURATION: Total sleep is {sleep_hours:.1}h (minimum threshold: 5.5h)."
                 ));
             }
@@ -161,7 +229,7 @@ impl ReadinessEngine {
         if let (Some(rhr), Some(base)) = (today_day.and_then(|d| d.resting_hr), baseline_rhr) {
             let delta = rhr - base;
             if delta >= 5 {
-                hard_blocks.push(format!(
+                autonomic_hard_blocks.push(format!(
                     "ELEVATED_RHR: Resting HR is {rhr} bpm (+{delta} bpm over {base} bpm baseline)."
                 ));
             }
@@ -170,14 +238,21 @@ impl ReadinessEngine {
         if let Some(plan) = effective_plan {
             if plan.envelope.max_weekly_km > 0.0 {
                 let plan_remaining = round2((plan.envelope.max_weekly_km - rolling_7d_km).max(0.0));
-                if plan_remaining < 2.0 && !hard_blocks.iter().any(|b| b.starts_with("VOLUME_CAP_REACHED")) {
-                    hard_blocks.push(format!(
+                if plan_remaining < 2.0
+                    && !impact_hard_blocks
+                        .iter()
+                        .any(|b| b.starts_with("VOLUME_CAP_REACHED"))
+                {
+                    impact_hard_blocks.push(format!(
                         "WEEKLY_ENVELOPE_EXHAUSTED: Rolling 7d volume is {rolling_7d_km:.1} km against weekly envelope {:.1} km.",
                         plan.envelope.max_weekly_km
                     ));
                 }
             }
         }
+
+        let mut hard_blocks = impact_hard_blocks;
+        hard_blocks.extend(autonomic_hard_blocks.iter().cloned());
 
         // 4. Caution Flags (`CONTRACT.md §3.3`)
         let mut caution_flags = Vec::new();
@@ -201,6 +276,36 @@ impl ReadinessEngine {
         if cadence_breaches > 0 {
             caution_flags.push(format!(
                 "CADENCE_DRIFT_WARNING: {cadence_breaches} recent run(s) averaged < 170 spm."
+            ));
+        }
+
+        let recent_heavy_xt = hours_since_last_heavy_xt.map_or(false, |h| h < 24.0);
+        let systemic_spike = rolling_7d_xt_mins > 0.0
+            && chronic_28d_weekly_systemic_load > 0.0
+            && rolling_7d_systemic_load > (chronic_28d_weekly_systemic_load * 1.35);
+        if recent_heavy_xt || systemic_spike {
+            let mut parts = Vec::new();
+            if let Some(hrs) = hours_since_last_heavy_xt.filter(|&h| h < 24.0) {
+                parts.push(format!("heavy XT {hrs:.1}h ago"));
+            }
+            if systemic_spike {
+                parts.push(format!(
+                    "7d systemic load {rolling_7d_systemic_load:.0} vs 28d avg {chronic_28d_weekly_systemic_load:.0}"
+                ));
+            }
+            caution_flags.push(format!(
+                "HIGH_SYSTEMIC_XT_LOAD: {}.",
+                parts.join("; ")
+            ));
+        }
+
+        if let Some(high_vert_run) = prior_runs.iter().find(|a| {
+            a.elevation_gain_m >= 400.0
+                && parse_iso_utc(&a.start_iso).map_or(false, |dt| dt >= thirty_six_hours_ago)
+        }) {
+            caution_flags.push(format!(
+                "HIGH_VERTICAL_DESCENT_LOAD: Recent run had {} m elevation gain within 36h.",
+                high_vert_run.elevation_gain_m.round() as i32
             ));
         }
 
@@ -240,19 +345,85 @@ impl ReadinessEngine {
         let effective_today_max_km = round2(single_run_cap_km.min(remaining_7d_budget_km).max(0.0));
 
         // 6. Deterministic Prescription & Guardrail Clamping (`CONTRACT.md §3.4`)
+        let today_iso_weekday = now.weekday().number_from_monday() as i32;
+        let eligible_low_impact_slot = {
+            let mut candidates: Vec<&CrossTrainingSlot> = input
+                .athlete_config
+                .availability
+                .cross_training_profile
+                .iter()
+                .filter(|slot| {
+                    matches!(
+                        slot.impact_level,
+                        CrossTrainingImpactLevel::Zero | CrossTrainingImpactLevel::Low
+                    ) && (slot.available_days.is_empty()
+                        || slot.available_days.contains(&today_iso_weekday))
+                        && slot.max_sessions_per_week > 0
+                        && slot.max_minutes_per_session > 0
+                })
+                .collect();
+            candidates.sort_by(|lhs, rhs| {
+                let lhs_zero = lhs.impact_level == CrossTrainingImpactLevel::Zero;
+                let rhs_zero = rhs.impact_level == CrossTrainingImpactLevel::Zero;
+                rhs_zero
+                    .cmp(&lhs_zero)
+                    .then_with(|| rhs.max_minutes_per_session.cmp(&lhs.max_minutes_per_session))
+            });
+            candidates.first().copied()
+        };
+        let effective_easy_hr_cap = input
+            .athlete_config
+            .medical
+            .easy_hr_ceiling_bpm
+            .or(input.athlete_config.specs.vt1_ceiling_bpm);
+
         let (status_badge, decision, prescribed_title, distance_km, duration_mins, shoe_platform, hr_ceiling_bpm, cadence_target_spm, execution_structure) =
             if !run_permitted {
-                (
-                    "🔴 RED - REST & DECOMPRESSION",
-                    "REST_DECOMPRESSION",
-                    "Rest from running".to_string(),
-                    0.0,
-                    0,
-                    "N/A - Rest".to_string(),
-                    105,
-                    "N/A",
-                    "No running session prescribed due to active gatekeeper hard block(s).".to_string(),
-                )
+                if autonomic_hard_blocks.is_empty() {
+                    if let Some(slot) = eligible_low_impact_slot {
+                        let dur = slot.max_minutes_per_session.min(45);
+                        let hr_cap = effective_easy_hr_cap.unwrap_or(133) + slot.hr_offset_bpm.unwrap_or(-8);
+                        let mod_name = slot.modality.display_name();
+                        (
+                            "🔵 BLUE - LOW-IMPACT CROSS-TRAINING",
+                            "CROSS_TRAIN",
+                            format!("{mod_name} (Low-Impact Substitution)"),
+                            0.0,
+                            dur,
+                            format!("Cross-Training ({mod_name})"),
+                            hr_cap,
+                            "N/A",
+                            format!(
+                                "{dur} min low-impact {} within HR <= {hr_cap} bpm.",
+                                mod_name.to_lowercase()
+                            ),
+                        )
+                    } else {
+                        (
+                            "🔴 RED - REST & DECOMPRESSION",
+                            "REST_DECOMPRESSION",
+                            "Rest from running".to_string(),
+                            0.0,
+                            0,
+                            "N/A - Rest".to_string(),
+                            105,
+                            "N/A",
+                            "No running session prescribed due to active gatekeeper hard block(s).".to_string(),
+                        )
+                    }
+                } else {
+                    (
+                        "🔴 RED - REST & DECOMPRESSION",
+                        "REST_DECOMPRESSION",
+                        "Rest from running".to_string(),
+                        0.0,
+                        0,
+                        "N/A - Rest".to_string(),
+                        105,
+                        "N/A",
+                        "No running session prescribed due to active gatekeeper hard block(s).".to_string(),
+                    )
+                }
             } else if !caution_flags.is_empty() {
                 let raw_dist = today_session.and_then(|s| s.target.distance_km.first().copied()).unwrap_or(5.0);
                 let dist = clamp_distance_to_today_max(raw_dist, effective_today_max_km);
@@ -343,6 +514,14 @@ impl ReadinessEngine {
             if !eligible_shoes.is_empty() {
                 checklist.push(format!("Eligible footwear: {}.", eligible_shoes.join(", ")));
             }
+        } else if decision == "CROSS_TRAIN" {
+            checklist.push(
+                "Adhere to impact running prohibition; substitute zero/low-impact aerobic work only."
+                    .to_string(),
+            );
+            checklist.push(format!(
+                "Maintain cross-training HR <= {hr_ceiling_bpm} bpm for {duration_mins} min."
+            ));
         } else {
             checklist.push("Adhere to gatekeeper running prohibition.".to_string());
             let walk_cap = effective_plan.and_then(|p| p.envelope.walk_hr_cap_bpm).unwrap_or(110);
@@ -376,6 +555,9 @@ impl ReadinessEngine {
             hr_cap_bpm: s.hr_cap_bpm,
             shoe_constraints: s.shoe_constraints.clone(),
             alternatives: s.alternatives.clone(),
+            modality: s.modality.clone(),
+            purpose: s.purpose.clone(),
+            rpe_cap: s.rpe_cap,
         });
 
         let readiness_state = ReadinessState {
@@ -392,6 +574,9 @@ impl ReadinessEngine {
                 rolling_7d_runs,
                 remaining_weekly_budget_km: remaining_7d_budget_km,
                 effective_today_max_km,
+                rolling_7d_xt_mins: Some(rolling_7d_xt_mins),
+                rolling_7d_systemic_load: Some(rolling_7d_systemic_load),
+                hours_since_last_heavy_xt,
             },
             plan_context: ReadinessPlanContext {
                 source: if effective_plan.is_some() {
@@ -454,6 +639,9 @@ impl ReadinessEngine {
                 caution_flags,
                 rhr_baseline_bpm: resolved_rhr.map(|r| r.bpm),
                 rhr_baseline_source: resolved_rhr.map(|r| r.source.to_string()),
+                rolling_7d_xt_mins: Some(rolling_7d_xt_mins),
+                rolling_7d_systemic_load: Some(rolling_7d_systemic_load),
+                hours_since_last_heavy_xt,
             }),
             prescription: Some(Prescription {
                 status_badge: Some(status_badge.to_string()),
@@ -481,6 +669,19 @@ impl ReadinessEngine {
 fn is_running_type(type_key: &str) -> bool {
     let lower = type_key.to_lowercase();
     lower.contains("run") || lower == "trail_running" || lower == "treadmill_running"
+}
+
+fn is_casual_walking(type_key: &str) -> bool {
+    let lower = type_key.to_lowercase();
+    lower == "walking" || lower == "casual_walking" || (lower.contains("walk") && !lower.contains("run"))
+}
+
+fn active_seconds(a: &ActivityRecord) -> f64 {
+    if a.moving_duration_sec > 0.0 {
+        a.moving_duration_sec
+    } else {
+        a.duration_sec
+    }
 }
 
 pub fn is_high_strain_session(activity: &ActivityRecord) -> bool {

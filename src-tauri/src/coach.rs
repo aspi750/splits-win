@@ -576,6 +576,19 @@ pub fn gemini_tool_declarations() -> Value {
             "parameters": { "type": "OBJECT", "properties": {} }
         },
         {
+            "name": "get_crosstraining_block_impact",
+            "description": "Analyze 4-week rolling training blocks (run_only, run_plus_aerobic_xt, run_plus_strength, xt_dominant_rehab) to compare flat-road aerobic efficiency trends, autonomic stability (RHR/HRV/sleep), layoff risk, and post-layoff return transfer.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "lookback_days": {
+                        "type": "INTEGER",
+                        "description": "Lookback window in days (default 730)."
+                    }
+                }
+            }
+        },
+        {
             "name": "fetch_1hz_window",
             "description": "Fetch raw 1 Hz second-by-second FIT telemetry rows (HR, pace, power, cadence, GCT, vertical oscillation, stride length, left stance balance %, temperature) between start_second and end_second.",
             "parameters": {
@@ -674,6 +687,7 @@ fn tool_status_label(name: &str) -> &'static str {
         "get_training_load_and_records" => "Computing training load & records…",
         "get_readiness_and_plan" => "Checking readiness gatekeeper & plan…",
         "get_lifetime_and_yearly_history" => "Auditing lifetime & 365-day training history…",
+        "get_crosstraining_block_impact" => "Analyzing cross-training block impact…",
         "propose_coach_update" => "Drafting profile/plan update…",
         "query_run_slice" => "Inspecting run kilometer slice…",
         "fetch_1hz_window" => "Fetching 1Hz second-by-second window…",
@@ -683,10 +697,73 @@ fn tool_status_label(name: &str) -> &'static str {
     }
 }
 
+pub fn parse_usage_metadata(
+    usage: &Value,
+    profile: &str,
+    model: &str,
+    finish_reason: &str,
+) -> CoachUsageEntry {
+    CoachUsageEntry {
+        timestamp: Utc::now().to_rfc3339(),
+        profile: profile.to_string(),
+        model: model.to_string(),
+        prompt_tokens: usage["promptTokenCount"].as_i64().unwrap_or(0) as i32,
+        candidates_tokens: usage["candidatesTokenCount"].as_i64().unwrap_or(0) as i32,
+        thoughts_tokens: usage["thoughtsTokenCount"].as_i64().unwrap_or(0) as i32,
+        total_tokens: usage["totalTokenCount"].as_i64().unwrap_or(0) as i32,
+        cached_tokens: usage["cachedContentTokenCount"].as_i64().map(|v| v as i32),
+        finish_reason: finish_reason.to_string(),
+    }
+}
+
+pub fn build_gemini_contents_with_volatile_prefix(
+    history: &[CoachChatTurn],
+    user_prompt: &str,
+    volatile_context: Option<&str>,
+    intake_parts: Vec<Value>,
+) -> Vec<Value> {
+    let mut contents: Vec<Value> = history
+        .iter()
+        .filter_map(|turn| {
+            let trimmed = turn.text.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let role = if turn.role == "assistant" || turn.role == "model" {
+                "model"
+            } else {
+                "user"
+            };
+            Some(json!({
+                "role": role,
+                "parts": [{ "text": trimmed }]
+            }))
+        })
+        .collect();
+
+    let mut current_parts: Vec<Value> = Vec::new();
+    if let Some(volatile) = volatile_context.map(str::trim).filter(|s| !s.is_empty()) {
+        current_parts.push(json!({
+            "text": format!("{volatile}\n\n=== ATHLETE MESSAGE ===")
+        }));
+    }
+    current_parts.push(json!({ "text": user_prompt }));
+    current_parts.extend(intake_parts);
+
+    contents.push(json!({
+        "role": "user",
+        "parts": current_parts
+    }));
+    contents
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn run_gemini_coach_turn(
     app: Option<&AppHandle>,
     api_key: &str,
     system_instruction: &str,
+    volatile_turn_context: Option<&str>,
+    history: &[CoachChatTurn],
     user_prompt: &str,
     store: &SharedStore,
     db: Option<&Database>,
@@ -694,7 +771,7 @@ pub async fn run_gemini_coach_turn(
     days: &[DayRecord],
     model_settings: &ModelSettings,
     intake_files: &[IntakeQueuedFile],
-) -> Result<(String, Vec<CoachUpdateProposal>), String> {
+) -> Result<CoachTurnResult, String> {
     let resolved = resolve_model(ModelScope::Coach, model_settings);
     let client = Client::new();
     let endpoint = format!(
@@ -703,7 +780,7 @@ pub async fn run_gemini_coach_turn(
     );
 
     let canon_root = std::fs::canonicalize(store.root()).ok();
-    let mut initial_parts: Vec<Value> = vec![json!({ "text": user_prompt })];
+    let mut intake_parts: Vec<Value> = Vec::new();
     for f in intake_files {
         let rel = f.relative_path.trim().trim_start_matches(['/', '\\']);
         if rel.is_empty() || rel.contains("..") {
@@ -725,14 +802,14 @@ pub async fn run_gemini_coach_turn(
         if lower_name.ends_with(".pdf") || f.mime_type == "application/pdf" {
             if let Ok(bytes) = std::fs::read(&full_path) {
                 if bytes.len() <= 15 * 1024 * 1024 {
-                    initial_parts.push(json!({
+                    intake_parts.push(json!({
                         "inlineData": {
                             "mimeType": "application/pdf",
                             "data": base64_encode(&bytes)
                         }
                     }));
                 } else {
-                    initial_parts.push(json!({
+                    intake_parts.push(json!({
                         "text": format!("Note: Uploaded PDF '{}' exceeds 15 MB inline limit.", f.file_name)
                     }));
                 }
@@ -742,23 +819,27 @@ pub async fn run_gemini_coach_turn(
                 Ok(s) => s,
                 Err(e) => format!("Failed to parse {}: {e}", f.file_name),
             };
-            initial_parts.push(json!({
+            intake_parts.push(json!({
                 "text": format!("=== Uploaded Garmin FIT Intake ({}) ===\n{summary}", f.file_name)
             }));
         } else if let Ok(raw) = std::fs::read_to_string(&full_path) {
             let snippet: String = raw.chars().take(16_000).collect();
-            initial_parts.push(json!({
+            intake_parts.push(json!({
                 "text": format!("=== Uploaded Intake Notes ({}) ===\n{snippet}", f.file_name)
             }));
         }
     }
 
-    let mut contents = vec![json!({
-        "role": "user",
-        "parts": initial_parts
-    })];
+    let mut contents = build_gemini_contents_with_volatile_prefix(
+        history,
+        user_prompt,
+        volatile_turn_context,
+        intake_parts,
+    );
     let mut proposals = Vec::new();
     let mut final_text = String::new();
+    let mut last_prompt_tokens = 0_i32;
+    let mut last_cached_tokens = 0_i32;
 
     for _round in 0..8 {
         let body = json!({
@@ -860,21 +941,19 @@ pub async fn run_gemini_coach_turn(
                 }
 
                 if let Some(usage) = obj.get("usageMetadata") {
-                    usage_entry = Some(CoachUsageEntry {
-                        timestamp: Utc::now().to_rfc3339(),
-                        profile: "COACH".to_string(),
-                        model: resolved.model_id.clone(),
-                        prompt_tokens: usage["promptTokenCount"].as_i64().unwrap_or(0) as i32,
-                        candidates_tokens: usage["candidatesTokenCount"].as_i64().unwrap_or(0) as i32,
-                        thoughts_tokens: usage["thoughtsTokenCount"].as_i64().unwrap_or(0) as i32,
-                        total_tokens: usage["totalTokenCount"].as_i64().unwrap_or(0) as i32,
-                        finish_reason: finish_reason.clone(),
-                    });
+                    usage_entry = Some(parse_usage_metadata(
+                        usage,
+                        "COACH",
+                        &resolved.model_id,
+                        &finish_reason,
+                    ));
                 }
             }
         }
 
         if let Some(entry) = usage_entry {
+            last_prompt_tokens = entry.prompt_tokens;
+            last_cached_tokens = entry.cached_tokens.unwrap_or(0);
             let _ = store.append_usage_log(&entry);
         }
 
@@ -911,7 +990,147 @@ pub async fn run_gemini_coach_turn(
     }
 
     let consolidated = consolidate_proposals(proposals);
-    Ok((final_text, consolidated))
+    Ok(CoachTurnResult {
+        text: final_text,
+        proposals: consolidated,
+        last_turn_prompt_tokens: last_prompt_tokens,
+        last_turn_cached_tokens: last_cached_tokens,
+    })
+}
+
+pub fn is_trail_or_hilly(type_key: &str, elevation_gain_m: f64, distance_km: f64) -> bool {
+    let lower = type_key.to_lowercase();
+    if lower == "trail_running" || lower.contains("trail") {
+        return true;
+    }
+    distance_km > 0.0 && (elevation_gain_m / distance_km.max(0.1)) >= 15.0
+}
+
+pub fn compute_activity_compliance(
+    act: &ActivityRecord,
+    splits: Option<&[FitSplit]>,
+    config: &AthleteConfig,
+) -> Value {
+    let pace_floor = if config.medical.enforce_pace_floor {
+        config.medical.min_pace_sec_per_km.map(|v| v as f64)
+    } else {
+        None
+    };
+    let vt1_ceiling = if config.medical.enforce_easy_hr_ceiling {
+        config
+            .medical
+            .easy_hr_ceiling_bpm
+            .or(config.specs.vt1_ceiling_bpm)
+    } else {
+        config.specs.vt1_ceiling_bpm
+    };
+
+    let dist_km = act.distance_km();
+    let vert_m_per_km: Option<f64> = if dist_km > 0.0 {
+        Some(act.elevation_gain_m / dist_km.max(0.1))
+    } else if let Some(sp) = splits {
+        let total_km = sp.iter().map(|s| s.distance_m).sum::<f64>() / 1000.0;
+        let total_climb = sp.iter().map(|s| s.elevation_gain_m.max(0.0)).sum::<f64>();
+        if total_km > 0.0 && total_climb > 0.0 {
+            Some(total_climb / total_km.max(0.1))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let lower_type = act.type_key.to_lowercase();
+    let trail_or_hilly = lower_type == "trail_running"
+        || lower_type.contains("trail")
+        || vert_m_per_km.unwrap_or(0.0) >= 15.0;
+
+    let mut result = serde_json::Map::new();
+    if trail_or_hilly {
+        result.insert("is_trail_or_hilly".to_string(), json!(true));
+    }
+    if let Some(v) = vert_m_per_km {
+        result.insert("vert_m_per_km".to_string(), json!(round1(v)));
+    }
+
+    if let Some(sp) = splits.filter(|s| !s.is_empty()) {
+        let mut pace_violations = Vec::new();
+        let mut vt1_violations = Vec::new();
+        for s in sp {
+            if s.distance_m < 200.0 {
+                continue;
+            }
+            let pace_sec = s.pace_sec_per_km.unwrap_or_else(|| s.duration_sec / (s.distance_m / 1000.0));
+            if !trail_or_hilly {
+                if let Some(pf) = pace_floor {
+                    if pace_sec < pf {
+                        pace_violations.push(json!({
+                            "km_index": s.km_index,
+                            "pace_min_per_km": AthleteConfig::format_pace(pace_sec.round() as i32),
+                        }));
+                    }
+                }
+            }
+            if let (Some(ceil), Some(avg_hr)) = (vt1_ceiling, s.avg_hr_bpm) {
+                if avg_hr > ceil as f64 {
+                    vt1_violations.push(json!({
+                        "km_index": s.km_index,
+                        "avg_hr_bpm": avg_hr.round() as i32,
+                    }));
+                }
+            }
+        }
+        if let Some(pf) = pace_floor {
+            result.insert(
+                "pace_floor_min_per_km".to_string(),
+                json!(AthleteConfig::format_pace(pf.round() as i32)),
+            );
+            result.insert(
+                "pace_floor_violations_count".to_string(),
+                json!(if trail_or_hilly { 0 } else { pace_violations.len() }),
+            );
+            result.insert(
+                "pace_floor_violations".to_string(),
+                if trail_or_hilly { json!([]) } else { json!(pace_violations) },
+            );
+            if trail_or_hilly {
+                result.insert(
+                    "pace_floor_exempt_reason".to_string(),
+                    json!("trail_or_hilly_elevation_profile"),
+                );
+            }
+        }
+        if let Some(ceil) = vt1_ceiling {
+            result.insert("vt1_ceiling_bpm".to_string(), json!(ceil));
+            result.insert("vt1_violations_count".to_string(), json!(vt1_violations.len()));
+            result.insert("vt1_violations".to_string(), json!(vt1_violations));
+        }
+    } else {
+        if let Some(pf) = pace_floor {
+            result.insert(
+                "pace_floor_min_per_km".to_string(),
+                json!(AthleteConfig::format_pace(pf.round() as i32)),
+            );
+            if trail_or_hilly {
+                result.insert("avg_pace_below_floor".to_string(), json!(false));
+                result.insert(
+                    "pace_floor_exempt_reason".to_string(),
+                    json!("trail_or_hilly_elevation_profile"),
+                );
+            } else if dist_km > 0.1 && act.moving_duration_sec > 0.0 {
+                let avg_pace = act.moving_duration_sec / dist_km;
+                result.insert("avg_pace_below_floor".to_string(), json!(avg_pace < pf));
+            }
+        }
+        if let Some(ceil) = vt1_ceiling {
+            result.insert("vt1_ceiling_bpm".to_string(), json!(ceil));
+            if let Some(avg_hr) = act.average_hr {
+                result.insert("avg_hr_above_vt1".to_string(), json!(avg_hr > ceil as f64));
+            }
+        }
+    }
+
+    Value::Object(result)
 }
 
 pub fn build_activity_detail_tool_payload(
@@ -956,8 +1175,29 @@ pub fn build_activity_detail_tool_payload(
         f.temp_source = effective_temp_source.clone();
         f.garmin_notes = notes.clone();
     }
+    let compliance = compute_activity_compliance(
+        act,
+        track.as_ref().map(|t| t.splits.as_slice()),
+        &cfg,
+    );
+    let trail_or_hilly = is_trail_or_hilly(&act.type_key, act.elevation_gain_m, act.distance_km());
+    let reconciled_audit = track.as_ref().map(|t| {
+        let mut a = t.audit.clone();
+        if trail_or_hilly {
+            a.is_trail_or_hilly = true;
+            if a.vert_m_per_km.is_none() && act.distance_km() > 0.0 {
+                a.vert_m_per_km = Some(round1(act.elevation_gain_m / act.distance_km().max(0.1)));
+            }
+            a.pace_floor_violations = 0;
+            a.compliant = a.hr_ceiling_violations == 0;
+            if a.pace_floor_sec_per_km.is_some() {
+                a.pace_floor_exempt_reason = Some("trail_or_hilly_elevation_profile".to_string());
+            }
+        }
+        a
+    });
 
-    json!({
+    let mut payload = json!({
         "activity": act,
         "garmin_notes": notes,
         "is_hyrox": act.is_hyrox,
@@ -979,8 +1219,12 @@ pub fn build_activity_detail_tool_payload(
         "hyrox_dissection": track.as_ref().and_then(|t| t.hyrox_dissection.as_ref()),
         "forensic_telemetry": forensic,
         "decoupling_pct": track.as_ref().and_then(|t| t.decoupling_pct),
-        "guardrail_audit": track.as_ref().map(|t| &t.audit),
-    })
+        "guardrail_audit": reconciled_audit,
+    });
+    if !compliance.as_object().map_or(true, |m| m.is_empty()) {
+        payload["stage_d_compliance"] = compliance;
+    }
+    payload
 }
 
 pub fn build_garmin_weight_json(entry: &WeightEntry, now_epoch: i64) -> Value {
@@ -1236,6 +1480,18 @@ fn execute_tool(
                 "summary": summary,
                 "compact_markdown": compact_history_markdown(&summary)
             })
+        }
+        "get_crosstraining_block_impact" => {
+            let lookback_days = args["lookback_days"].as_i64().unwrap_or(730);
+            let config = store.load_athlete_config().ok().flatten().unwrap_or_default();
+            let impact = analyze_crosstraining_block_impact(
+                activities,
+                days,
+                &config,
+                Utc::now(),
+                lookback_days,
+            );
+            serde_json::to_value(impact).unwrap_or_else(|_| json!({}))
         }
         "fetch_1hz_window" => {
             let raw_id = args["activity_id"]
@@ -1815,6 +2071,9 @@ pub fn starter_plan_file(config: &AthleteConfig, summary: &TrainingHistorySummar
             hr_cap_bpm: hr_cap,
             shoe_constraints: Vec::new(),
             alternatives: vec!["30 min easy walk or mobility".to_string()],
+            modality: None,
+            purpose: None,
+            rpe_cap: None,
         });
         last_offset = Some(offset);
         if sessions.len() >= 3 {
@@ -1876,6 +2135,466 @@ pub fn auto_calibrate_thresholds_from_history(
     }
 
     changed
+}
+
+/// Stage 3.3 Cross-Training Block Impact Analysis (`CONTRACT.md §5.2`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CrossTrainingBlockEntry {
+    pub block_start: String,
+    pub block_end: String,
+    pub block_type: String,
+    pub run_sessions: usize,
+    pub run_km: f64,
+    pub aerobic_xt_sessions: usize,
+    pub aerobic_xt_minutes: f64,
+    pub strength_sessions: usize,
+    pub strength_minutes: f64,
+    pub flat_road_run_count: usize,
+    pub excluded_trail_hilly_runs: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_aerobic_efficiency: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aerobic_efficiency_trend_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_rhr_delta_bpm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hrv_balanced_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_sleep_score: Option<f64>,
+    pub followed_by_layoff: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CrossTrainingTypeAggregate {
+    pub block_count: usize,
+    pub avg_run_km: f64,
+    pub avg_aerobic_xt_minutes: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_efficiency_trend_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_rhr_delta_bpm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_hrv_balanced_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_sleep_score: Option<f64>,
+    pub layoff_rate_pct: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PostLayoffReturnTransfer {
+    pub total_layoffs: usize,
+    pub with_xt_count: usize,
+    pub without_xt_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_ef_retention_with_xt_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_ef_retention_without_xt_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CrossTrainingBlockImpact {
+    pub lookback_days: i64,
+    pub blocks_analyzed: usize,
+    pub blocks: Vec<CrossTrainingBlockEntry>,
+    pub by_block_type: BTreeMap<String, CrossTrainingTypeAggregate>,
+    pub post_layoff_return_transfer: PostLayoffReturnTransfer,
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn act_active_seconds(act: &ActivityRecord) -> f64 {
+    if act.moving_duration_sec > 0.0 {
+        act.moving_duration_sec
+    } else {
+        act.duration_sec
+    }
+}
+
+fn is_aerobic_cross_training(act: &ActivityRecord) -> bool {
+    if is_run_type(&act.type_key) {
+        return false;
+    }
+    let lower = act.type_key.to_lowercase();
+    const AEROBIC_KEYS: [&str; 10] = [
+        "cycling",
+        "bike",
+        "biking",
+        "swim",
+        "elliptical",
+        "rowing",
+        "indoor_rowing",
+        "cardio",
+        "hiit",
+        "ski",
+    ];
+    AEROBIC_KEYS.iter().any(|k| lower.contains(k))
+}
+
+fn is_strength_session(act: &ActivityRecord) -> bool {
+    let lower = act.type_key.to_lowercase();
+    lower.contains("strength")
+        || lower.contains("weight")
+        || lower.contains("mobility")
+        || lower.contains("yoga")
+}
+
+fn aerobic_efficiency(act: &ActivityRecord) -> Option<f64> {
+    let km = act.distance_km();
+    let moving = act_active_seconds(act);
+    let hr = act.average_hr?;
+    if km <= 0.2 || moving <= 60.0 || hr <= 40.0 {
+        return None;
+    }
+    let speed_m_per_min = (km * 1000.0) / (moving / 60.0);
+    Some(speed_m_per_min / hr)
+}
+
+fn has_run_layoff_after_block(
+    runs: &[(&ActivityRecord, DateTime<Utc>)],
+    block_start: DateTime<Utc>,
+    block_end: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
+    let post_search_limit = block_end + Duration::days(21);
+    for pair in runs.windows(2) {
+        let prev = pair[0].1;
+        let next = pair[1].1;
+        let gap_days = (next - prev).num_seconds() as f64 / 86_400.0;
+        if gap_days >= 14.0 && prev >= block_start && prev <= post_search_limit && next > block_end {
+            return true;
+        }
+    }
+    if let Some((_, last_dt)) = runs
+        .iter()
+        .rev()
+        .find(|(_, dt)| *dt >= block_start && *dt <= post_search_limit)
+    {
+        let trailing_gap = (now - *last_dt).num_seconds() as f64 / 86_400.0;
+        let has_later_run = runs.iter().any(|(_, dt)| *dt > *last_dt);
+        if !has_later_run && trailing_gap >= 14.0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn compute_post_layoff_return_transfer(
+    runs: &[(&ActivityRecord, DateTime<Utc>)],
+    all_activities: &[(&ActivityRecord, DateTime<Utc>)],
+    window_start: DateTime<Utc>,
+) -> PostLayoffReturnTransfer {
+    let mut with_xt_retentions = Vec::new();
+    let mut without_xt_retentions = Vec::new();
+    let mut total_layoffs = 0usize;
+    let mut with_xt_count = 0usize;
+
+    for pair in runs.windows(2) {
+        let gap_start = pair[0].1;
+        let gap_end = pair[1].1;
+        if gap_start < window_start {
+            continue;
+        }
+        let gap_days = (gap_end - gap_start).num_seconds() as f64 / 86_400.0;
+        if gap_days < 14.0 {
+            continue;
+        }
+
+        total_layoffs += 1;
+        let has_xt = all_activities.iter().any(|(act, dt)| {
+            *dt > gap_start && *dt < gap_end && is_aerobic_cross_training(act)
+        });
+        if has_xt {
+            with_xt_count += 1;
+        }
+
+        let pre_efs: Vec<f64> = runs
+            .iter()
+            .filter(|(act, dt)| {
+                !is_trail_or_hilly(&act.type_key, act.elevation_gain_m, act.distance_km())
+                    && *dt >= gap_start - Duration::days(28)
+                    && *dt <= gap_start
+            })
+            .filter_map(|(act, _)| aerobic_efficiency(act))
+            .collect();
+        let post_efs: Vec<f64> = runs
+            .iter()
+            .filter(|(act, dt)| {
+                !is_trail_or_hilly(&act.type_key, act.elevation_gain_m, act.distance_km())
+                    && *dt >= gap_end
+                    && *dt <= gap_end + Duration::days(28)
+            })
+            .filter_map(|(act, _)| aerobic_efficiency(act))
+            .collect();
+
+        if !pre_efs.is_empty() && !post_efs.is_empty() {
+            let pre_avg = pre_efs.iter().sum::<f64>() / pre_efs.len() as f64;
+            let post_avg = post_efs.iter().sum::<f64>() / post_efs.len() as f64;
+            if pre_avg > 0.0 {
+                let retention_pct = round1((post_avg / pre_avg) * 100.0);
+                if has_xt {
+                    with_xt_retentions.push(retention_pct);
+                } else {
+                    without_xt_retentions.push(retention_pct);
+                }
+            }
+        }
+    }
+
+    PostLayoffReturnTransfer {
+        total_layoffs,
+        with_xt_count,
+        without_xt_count: total_layoffs.saturating_sub(with_xt_count),
+        avg_ef_retention_with_xt_pct: mean_f64(&with_xt_retentions).map(round1),
+        avg_ef_retention_without_xt_pct: mean_f64(&without_xt_retentions).map(round1),
+    }
+}
+
+pub fn analyze_crosstraining_block_impact(
+    activities: &[ActivityRecord],
+    days: &[DayRecord],
+    config: &AthleteConfig,
+    now: DateTime<Utc>,
+    lookback_days: i64,
+) -> CrossTrainingBlockImpact {
+    let clamped_lookback = lookback_days.clamp(28, 3650);
+    let window_start = now - Duration::days(clamped_lookback);
+
+    let mut sorted_activities: Vec<(&ActivityRecord, DateTime<Utc>)> = activities
+        .iter()
+        .filter_map(|a| {
+            parse_iso(&a.start_iso)
+                .filter(|dt| *dt >= window_start && *dt <= now)
+                .map(|dt| (a, dt))
+        })
+        .collect();
+    sorted_activities.sort_by_key(|(_, dt)| *dt);
+
+    let mut all_sorted_runs: Vec<(&ActivityRecord, DateTime<Utc>)> = activities
+        .iter()
+        .filter(|a| is_run_type(&a.type_key))
+        .filter_map(|a| parse_iso(&a.start_iso).filter(|dt| *dt <= now).map(|dt| (a, dt)))
+        .collect();
+    all_sorted_runs.sort_by_key(|(_, dt)| *dt);
+
+    let rhr_samples: Vec<(DateTime<Utc>, Option<i32>)> = days
+        .iter()
+        .filter_map(|d| {
+            NaiveDate::parse_from_str(&d.date, "%Y-%m-%d")
+                .ok()
+                .and_then(|nd| nd.and_hms_opt(12, 0, 0))
+                .map(|ndt| (DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc), d.resting_hr))
+        })
+        .collect();
+    let baseline_rhr = config
+        .effective_resting_hr_baseline(&rhr_samples, now)
+        .or_else(|| {
+            let mut valid: Vec<i32> = days.iter().filter_map(|d| d.resting_hr).filter(|&v| v > 0).collect();
+            if valid.is_empty() {
+                None
+            } else {
+                valid.sort_unstable();
+                Some(valid[valid.len() / 2])
+            }
+        });
+
+    let block_duration = Duration::days(28);
+    let earliest = sorted_activities
+        .first()
+        .map(|(_, dt)| *dt)
+        .unwrap_or(window_start);
+    let mut cursor = earliest
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .map(|ndt| DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
+        .unwrap_or(earliest);
+    let mut blocks = Vec::new();
+
+    while cursor < now {
+        let block_end = (cursor + block_duration).min(now);
+        let block_acts: Vec<(&ActivityRecord, DateTime<Utc>)> = sorted_activities
+            .iter()
+            .copied()
+            .filter(|(_, dt)| *dt >= cursor && *dt < block_end)
+            .collect();
+
+        if !block_acts.is_empty() {
+            let runs: Vec<&ActivityRecord> = block_acts
+                .iter()
+                .filter(|(a, _)| is_run_type(&a.type_key))
+                .map(|(a, _)| *a)
+                .collect();
+            let aerobic_xt: Vec<&ActivityRecord> = block_acts
+                .iter()
+                .filter(|(a, _)| is_aerobic_cross_training(a))
+                .map(|(a, _)| *a)
+                .collect();
+            let strength_acts: Vec<&ActivityRecord> = block_acts
+                .iter()
+                .filter(|(a, _)| is_strength_session(a))
+                .map(|(a, _)| *a)
+                .collect();
+
+            let run_km = round1(runs.iter().map(|a| a.distance_km()).sum());
+            let aerobic_xt_minutes = round1(
+                aerobic_xt
+                    .iter()
+                    .map(|a| act_active_seconds(a) / 60.0)
+                    .sum(),
+            );
+            let strength_minutes = round1(
+                strength_acts
+                    .iter()
+                    .map(|a| act_active_seconds(a) / 60.0)
+                    .sum(),
+            );
+
+            let block_type = if runs.len() <= 2 && (aerobic_xt.len() + strength_acts.len()) >= 3 {
+                "xt_dominant_rehab"
+            } else if !aerobic_xt.is_empty() {
+                "run_plus_aerobic_xt"
+            } else if !strength_acts.is_empty() {
+                "run_plus_strength"
+            } else {
+                "run_only"
+            };
+
+            let trail_hilly_count = runs
+                .iter()
+                .filter(|a| is_trail_or_hilly(&a.type_key, a.elevation_gain_m, a.distance_km()))
+                .count();
+            let flat_runs: Vec<&ActivityRecord> = runs
+                .iter()
+                .copied()
+                .filter(|a| !is_trail_or_hilly(&a.type_key, a.elevation_gain_m, a.distance_km()))
+                .collect();
+            let ef_values: Vec<f64> = flat_runs.iter().filter_map(|a| aerobic_efficiency(a)).collect();
+            let avg_aerobic_efficiency = mean_f64(&ef_values).map(round3);
+            let aerobic_efficiency_trend_pct = if ef_values.len() >= 2 {
+                let mid = ef_values.len() / 2;
+                let first_avg = ef_values[..mid].iter().sum::<f64>() / mid as f64;
+                let second_slice = &ef_values[mid..];
+                let second_avg = second_slice.iter().sum::<f64>() / second_slice.len() as f64;
+                if first_avg > 0.0 {
+                    Some(round1(((second_avg - first_avg) / first_avg) * 100.0))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let start_str = cursor.format("%Y-%m-%d").to_string();
+            let end_str = block_end.format("%Y-%m-%d").to_string();
+            let block_days: Vec<&DayRecord> = days
+                .iter()
+                .filter(|d| d.date >= start_str && d.date <= end_str)
+                .collect();
+
+            let avg_rhr_delta_bpm = baseline_rhr.and_then(|base| {
+                let deltas: Vec<f64> = block_days
+                    .iter()
+                    .filter_map(|d| d.resting_hr)
+                    .filter(|&r| r > 0)
+                    .map(|r| (r - base) as f64)
+                    .collect();
+                mean_f64(&deltas).map(round1)
+            });
+
+            let hrv_days: Vec<&str> = block_days
+                .iter()
+                .filter_map(|d| d.hrv_status.as_deref())
+                .collect();
+            let hrv_balanced_pct = if hrv_days.is_empty() {
+                None
+            } else {
+                let balanced = hrv_days
+                    .iter()
+                    .filter(|s| s.eq_ignore_ascii_case("BALANCED"))
+                    .count();
+                Some(round1((balanced as f64 / hrv_days.len() as f64) * 100.0))
+            };
+
+            let sleep_scores: Vec<f64> = block_days
+                .iter()
+                .filter_map(|d| d.sleep_score)
+                .map(|s| s as f64)
+                .collect();
+            let avg_sleep_score = mean_f64(&sleep_scores).map(round1);
+
+            let followed_by_layoff = has_run_layoff_after_block(&all_sorted_runs, cursor, block_end, now);
+
+            blocks.push(CrossTrainingBlockEntry {
+                block_start: start_str,
+                block_end: end_str,
+                block_type: block_type.to_string(),
+                run_sessions: runs.len(),
+                run_km,
+                aerobic_xt_sessions: aerobic_xt.len(),
+                aerobic_xt_minutes,
+                strength_sessions: strength_acts.len(),
+                strength_minutes,
+                flat_road_run_count: flat_runs.len(),
+                excluded_trail_hilly_runs: trail_hilly_count,
+                avg_aerobic_efficiency,
+                aerobic_efficiency_trend_pct,
+                avg_rhr_delta_bpm,
+                hrv_balanced_pct,
+                avg_sleep_score,
+                followed_by_layoff,
+            });
+        }
+
+        cursor += block_duration;
+    }
+
+    let mut grouped: BTreeMap<String, Vec<&CrossTrainingBlockEntry>> = BTreeMap::new();
+    for b in &blocks {
+        grouped.entry(b.block_type.clone()).or_default().push(b);
+    }
+
+    let mut by_block_type = BTreeMap::new();
+    for (block_type, items) in grouped {
+        let count = items.len();
+        let avg_run_km = round1(items.iter().map(|b| b.run_km).sum::<f64>() / count as f64);
+        let avg_aerobic_xt_minutes =
+            round1(items.iter().map(|b| b.aerobic_xt_minutes).sum::<f64>() / count as f64);
+        let trends: Vec<f64> = items
+            .iter()
+            .filter_map(|b| b.aerobic_efficiency_trend_pct)
+            .collect();
+        let rhrs: Vec<f64> = items.iter().filter_map(|b| b.avg_rhr_delta_bpm).collect();
+        let hrvs: Vec<f64> = items.iter().filter_map(|b| b.hrv_balanced_pct).collect();
+        let sleeps: Vec<f64> = items.iter().filter_map(|b| b.avg_sleep_score).collect();
+        let layoff_count = items.iter().filter(|b| b.followed_by_layoff).count();
+        let layoff_rate_pct = round1((layoff_count as f64 / count as f64) * 100.0);
+
+        by_block_type.insert(
+            block_type,
+            CrossTrainingTypeAggregate {
+                block_count: count,
+                avg_run_km,
+                avg_aerobic_xt_minutes,
+                avg_efficiency_trend_pct: mean_f64(&trends).map(round1),
+                avg_rhr_delta_bpm: mean_f64(&rhrs).map(round1),
+                avg_hrv_balanced_pct: mean_f64(&hrvs).map(round1),
+                avg_sleep_score: mean_f64(&sleeps).map(round1),
+                layoff_rate_pct,
+            },
+        );
+    }
+
+    let post_layoff_return_transfer =
+        compute_post_layoff_return_transfer(&all_sorted_runs, &sorted_activities, window_start);
+
+    CrossTrainingBlockImpact {
+        lookback_days: clamped_lookback,
+        blocks_analyzed: blocks.len(),
+        blocks,
+        by_block_type,
+        post_layoff_return_transfer,
+    }
 }
 
 pub fn first_use_setup_instructions(summary: &TrainingHistorySummary) -> String {
@@ -2215,72 +2934,158 @@ pub fn hydrate_profile_from_proposal_with_weight_guard(
 pub fn build_static_system_instruction(
     store: &SharedStore,
     config: &AthleteConfig,
-    activities: &[ActivityRecord],
     user_profile: Option<&UserProfile>,
-    first_use_state: Option<&FirstUseFlowState>,
-) -> String {
-    build_static_system_instruction_with_weights(
-        store,
-        config,
-        activities,
-        &[],
-        user_profile,
-        first_use_state,
-        Utc::now().timestamp(),
-    )
-}
-
-pub fn build_static_system_instruction_with_weights(
-    store: &SharedStore,
-    config: &AthleteConfig,
-    activities: &[ActivityRecord],
-    weights: &[WeightEntry],
-    user_profile: Option<&UserProfile>,
-    first_use_state: Option<&FirstUseFlowState>,
-    now_epoch: i64,
 ) -> String {
     let profile_md = store.read_text("COACH_PROFILE.md").ok().flatten().unwrap_or_default();
     let plan_md = store.read_text("TRAINING_PLAN.md").ok().flatten().unwrap_or_default();
-    let needs_setup = profile_md.trim().is_empty() || plan_md.trim().is_empty();
+
+    let athlete_name = config.specs.display_name.trim();
+    let role_intro = if athlete_name.is_empty() {
+        "You are a Living Markdown training-planning coach inside Splits Coach.".to_string()
+    } else {
+        format!("You are {athlete_name}'s Living Markdown training-planning coach inside Splits Coach.")
+    };
 
     let mut sections = vec![
-        "You are a Living Markdown training-planning coach inside Splits Coach. Use metric units (km, min/km, bpm, kg). Always use `propose_coach_update` for Markdown changes, and CONSOLIDATE all sections for a given target file (`COACH_PROFILE.md` or `TRAINING_PLAN.md`) into ONE single `propose_coach_update` call per file rather than emitting separate proposals for individual sections. Use `get_recent_activities`, `get_activity_detail`, `get_wellness_history`, `get_training_load_and_records`, `get_readiness_and_plan`, `get_lifetime_and_yearly_history`, `fetch_1hz_window`, `append_training_ledger`, `update_post_run_context`, and `query_run_slice` for drill-downs. Inspect `garmin_notes` on activities when present. Weight Authority Rule: Garmin Connect weigh-in data is the authoritative weight source and always supersedes any older or placeholder weight in COACH_PROFILE.md or TRAINING_PLAN.md. Sweat Matrix Rule: when analyzing a run with `sweat_status == \"provisional_no_intake\"`, report the provisional sweat rate and ask if the user had any intra-run fluid intake, then call `update_post_run_context` once confirmed (`0` ml if none). Weight Fallback Rule: inspect `weight_source` — when set to `\"profile_baseline\"` or `\"latest_14d_weigh_in\"`, label derived sweat/weight metrics provisional. Hybrid Tempe Rule: when `temp_source == \"watch_internal\"` and temperature data exists, check the user's post-run message for any mention of a Garmin Tempe sensor and call `update_post_run_context(tempe_sensor_used: true)` -> `\"user_confirmed_tempe\"` if mentioned, or ask the user to confirm whether a Tempe sensor was worn before treating temperature spikes as external ambient heat rather than wrist skin warmth.".to_string(),
-        format!("=== ATHLETE CONFIG ===\n{}", config.prompt_summary(None)),
+        role_intro,
+        "Rules: Use metric units (km, min/km, bpm, kg). Never give medical advice or dosing instructions; escalate chest pain, fainting, or sudden severe foot pain to emergency services immediately and stop planning. Never relax morning-coach gatekeeper hard blocks. Never prescribe unavailable activities from AVAILABILITY & CONTEXT. Always use `propose_coach_update` for Markdown changes, and CONSOLIDATE all sections for a given target file (`COACH_PROFILE.md` or `TRAINING_PLAN.md`) into ONE single `propose_coach_update` call per file rather than emitting separate proposals for individual sections. Never blend RunTypology categories or prescribe GATED/SIDELINED/FORBIDDEN types prematurely. Treat Splits Coach's synced activity store as the sole source of truth for workouts and recovery telemetry; use `get_recent_activities`, `get_activity_detail`, `get_wellness_history`, `get_training_load_and_records`, `get_readiness_and_plan`, `get_lifetime_and_yearly_history`, `get_crosstraining_block_impact`, `fetch_1hz_window`, `append_training_ledger`, `update_post_run_context`, and `query_run_slice` for drill-downs. Inspect `garmin_notes` on activities when present. Weight Authority Rule: Garmin Connect weigh-in data is the authoritative weight source and always supersedes any older or placeholder weight in COACH_PROFILE.md or TRAINING_PLAN.md. Sweat Matrix Rule: when analyzing a run with `sweat_status == \"provisional_no_intake\"`, report the provisional sweat rate and ask if the user had any intra-run fluid intake, then call `update_post_run_context` once confirmed (`0` ml if none). Weight Fallback Rule: inspect `weight_source` — when set to `\"profile_baseline\"` or `\"latest_14d_weigh_in\"`, label derived sweat/weight metrics provisional. Hybrid Tempe Rule: when `temp_source == \"watch_internal\"` and temperature data exists, check the user's post-run message for any mention of a Garmin Tempe sensor and call `update_post_run_context(tempe_sensor_used: true)` -> `\"user_confirmed_tempe\"` if mentioned, or ask the user to confirm whether a Tempe sensor was worn before treating temperature spikes as external ambient heat rather than wrist skin warmth. Never leak raw snake_case schema keys, enum names, or internal IDs into user-facing prose; translate them into natural language.".to_string(),
+        format!("=== ATHLETE CONFIG (athlete_config.json) ===\n{}", config.static_prompt_summary()),
     ];
     if let Some(profile) = user_profile {
-        sections.push(format!("=== ATHLETE DISCIPLINE PROFILE ===\n{}", format_user_profile_context(profile)));
-    }
-    if !profile_md.trim().is_empty() {
-        sections.push(format!("=== COACH_PROFILE.md ===\n{profile_md}"));
-    }
-    if !plan_md.trim().is_empty() {
-        sections.push(format!("=== TRAINING_PLAN.md ===\n{plan_md}"));
-    }
-    let windows = scale_matcher::activity_windows(activities);
-    if let Some(latest_weight) = scale_matcher::latest_baseline_weigh_in(weights, &windows) {
-        let mut extras = Vec::new();
-        if let Some(bf) = latest_weight.body_fat_pct {
-            extras.push(format!("body fat {bf:.1}%"));
-        }
-        if let Some(mm) = latest_weight.muscle_mass_kg {
-            extras.push(format!("muscle mass {mm:.1} kg"));
-        }
-        let extra = if extras.is_empty() {
-            String::new()
-        } else {
-            format!(" · {}", extras.join(" · "))
-        };
-        let date_str = latest_weight.timestamp_iso.get(..10).unwrap_or("");
-        let stale_tag = if scale_matcher::is_fresh_baseline(latest_weight, now_epoch) {
-            ""
-        } else {
-            " (stale: >14d)"
-        };
         sections.push(format!(
-            "=== GARMIN CONNECT WEIGHT (AUTHORITATIVE) ===\nLatest non-dehydrated weigh-in: {:.1} kg on {date_str}{stale_tag} (source: {}{extra}). Supersedes any older weight in COACH_PROFILE.md or TRAINING_PLAN.md.",
-            latest_weight.weight_kg, latest_weight.source
+            "=== ATHLETE DISCIPLINE PROFILE ===\n{}",
+            format_user_profile_context(profile)
         ));
     }
+    sections.push(
+        "PROPOSAL CONSOLIDATION & GUARDRAIL INTAKE RULES:\n- Always consolidate all updates for a target file into ONE single propose_coach_update call containing the complete updated document or combined sections — never emit multiple separate propose_coach_update calls for the same file in a single turn.\n- Whenever proposing a COACH_PROFILE.md update, also populate `profile_thresholds` with all known quantitative parameters (vt1_bpm, vt2_bpm, vt1_pace_sec_per_km, vt2_pace_sec_per_km, lthr_bpm, max_hr_bpm, resting_hr_bpm, z2_range_bpm, z3_range_bpm, weight_kg, primary_distance, hr_first_governor, hard_pace_floor_sec_per_km) so Settings -> Athlete Profile stays synchronized automatically.\n- During initial profile setup, discuss and clarify `HR-First Governor` (`enforceEasyHRCeiling`), `Hard Pace Floor` (`minPaceSecPerKm`), easy HR ceiling, and minimum rest hours conversationally with the athlete.\n- If Objective target time is blank/nil, treat the goal as healthy completion without inventing a finish time or target pace."
+            .to_string(),
+    );
+    if !profile_md.trim().is_empty() {
+        sections.push(format!("=== COACH_PROFILE.md ===\n{}", profile_md.trim()));
+    }
+    if !plan_md.trim().is_empty() {
+        sections.push(format!("=== TRAINING_PLAN.md ===\n{}", plan_md.trim()));
+    }
+    #[cfg(feature = "beta-coach")]
+    sections.push(
+        "BETA COACH PERSONA DIRECTIVE: Keep all physiological, heart-rate zone, decoupling, and pace calculations 100% rigorous and accurate, while delivering dry, deadpan, slightly snarky commentary on cardiac drift, skipped recovery days, or sluggish HYROX transitions.".to_string()
+    );
+    sections.join("\n\n")
+}
+
+fn tail_non_empty_lines(raw: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
+fn parse_availability_rows(markdown: &str) -> Vec<AvailabilityEntry> {
+    let lines: Vec<&str> = markdown.lines().collect();
+    let Some(header_idx) = lines
+        .iter()
+        .position(|l| l.trim() == "## AVAILABILITY & CONTEXT")
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in &lines[header_idx + 1..] {
+        if line.starts_with("## ") {
+            break;
+        }
+        let trimmed = line.trim();
+        if !trimmed.starts_with('|') || trimmed.contains("---") || trimmed.starts_with("| key ") {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed
+            .split('|')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cols.len() >= 6 {
+            out.push(AvailabilityEntry {
+                key: cols[0].to_string(),
+                value: cols[1].to_string(),
+                valid_from: cols[2].to_string(),
+                valid_until: cols[3].to_string(),
+                source: cols[4].to_string(),
+                last_confirmed: cols[5].to_string(),
+            });
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_volatile_turn_context(
+    store: &SharedStore,
+    config: &AthleteConfig,
+    activities: &[ActivityRecord],
+    days: &[DayRecord],
+    weights: &[WeightEntry],
+    readiness: Option<&ReadinessState>,
+    first_use_state: Option<&FirstUseFlowState>,
+    planning_mode: bool,
+    now: DateTime<Utc>,
+) -> String {
+    let mut sections = Vec::new();
+    let today_str = now.format("%Y-%m-%d").to_string();
+    let now_epoch = now.timestamp();
+
+    let mut runtime_lines = vec![format!(
+        "Current local date: {today_str} (timezone: {})",
+        config.specs.timezone_identifier
+    )];
+    if let Some(fu) = first_use_state {
+        let stage_str = serde_json::to_value(fu.stage)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "active".to_string());
+        runtime_lines.push(format!("Guided First-Use Stage: {stage_str}"));
+    }
+    if let Some(race_date_raw) = config
+        .objective
+        .race_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let parsed = DateTime::parse_from_rfc3339(race_date_raw)
+            .ok()
+            .map(|dt| dt.date_naive())
+            .or_else(|| {
+                race_date_raw
+                    .get(..10)
+                    .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+            });
+        if let Some(nd) = parsed {
+            let days_out = (nd - now.date_naive()).num_days();
+            runtime_lines.push(format!("Race countdown: {days_out} days out"));
+        }
+    }
+    let rhr_samples: Vec<(DateTime<Utc>, Option<i32>)> = days
+        .iter()
+        .filter_map(|d| {
+            NaiveDate::parse_from_str(&d.date, "%Y-%m-%d")
+                .ok()
+                .and_then(|nd| nd.and_hms_opt(12, 0, 0))
+                .map(|ndt| (DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc), d.resting_hr))
+        })
+        .collect();
+    if let Some(resolved_rhr) = config.resolved_resting_hr_baseline(&rhr_samples, now) {
+        runtime_lines.push(format!(
+            "Effective resting HR baseline: {} bpm [rhr_baseline_source: {}]",
+            resolved_rhr.bpm, resolved_rhr.source
+        ));
+    }
+    sections.push(format!(
+        "=== RUNTIME SESSION CONTEXT ===\n{}",
+        runtime_lines.join("\n")
+    ));
+
+    let profile_md = store.read_text("COACH_PROFILE.md").ok().flatten().unwrap_or_default();
+    let plan_md = store.read_text("TRAINING_PLAN.md").ok().flatten().unwrap_or_default();
+    let needs_setup = profile_md.trim().is_empty() || plan_md.trim().is_empty();
 
     if let Some(fu) = first_use_state.filter(|s| s.stage.is_guided()) {
         let guardrail_note = "During initial profile setup, discuss and clarify `HR-First Governor` (`enforceEasyHRCeiling`), `Hard Pace Floor` (`minPaceSecPerKm`), easy HR ceiling, and minimum rest hours conversationally with the athlete. Never fabricate a goal time or target pace if `targetTimeDescription` is blank/unset.";
@@ -2308,13 +3113,217 @@ pub fn build_static_system_instruction_with_weights(
             FirstUseStage::Active => {}
         }
     } else if needs_setup {
-        let summary = analyze_training_history(activities, config, Utc::now());
+        let summary = analyze_training_history(activities, config, now);
         sections.push(first_use_setup_instructions(&summary));
     }
-    #[cfg(feature = "beta-coach")]
-    sections.push(
-        "BETA COACH PERSONA DIRECTIVE: Keep all physiological, heart-rate zone, decoupling, and pace calculations 100% rigorous and accurate, while delivering dry, deadpan, slightly snarky commentary on cardiac drift, skipped recovery days, or sluggish HYROX transitions.".to_string()
-    );
+
+    let windows = scale_matcher::activity_windows(activities);
+    let latest_weight = scale_matcher::latest_baseline_weigh_in(weights, &windows);
+    if let Some(lw) = latest_weight {
+        let mut extras = Vec::new();
+        if let Some(bf) = lw.body_fat_pct {
+            extras.push(format!("body fat {bf:.1}%"));
+        }
+        if let Some(mm) = lw.muscle_mass_kg {
+            extras.push(format!("muscle mass {mm:.1} kg"));
+        }
+        let extra = if extras.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", extras.join(" · "))
+        };
+        let date_str = lw.timestamp_iso.get(..10).unwrap_or("");
+        let stale_tag = if scale_matcher::is_fresh_baseline(lw, now_epoch) {
+            ""
+        } else {
+            " (stale: >14d)"
+        };
+        sections.push(format!(
+            "=== GARMIN CONNECT WEIGHT (AUTHORITATIVE) ===\nLatest non-dehydrated weigh-in: {:.1} kg on {date_str}{stale_tag} (source: {}{extra}). Supersedes any older weight in COACH_PROFILE.md or TRAINING_PLAN.md.",
+            lw.weight_kg, lw.source
+        ));
+    }
+
+    let loaded_readiness = readiness
+        .cloned()
+        .or_else(|| store.read_json::<ReadinessState>("readiness_state.json").ok().flatten());
+    if let Some(r) = loaded_readiness {
+        let mut r_lines = vec![
+            format!("- Updated at: {} (date: {})", r.updated_at, r.date),
+            format!(
+                "- Gatekeeper: run_permitted={} · decision={} · target={:.1} km ({} min) · HR <= {} bpm · shoe={}",
+                r.gatekeeper.run_permitted,
+                r.prescription_summary.decision,
+                r.prescription_summary.distance_km,
+                r.prescription_summary.duration_mins,
+                r.prescription_summary.hr_ceiling_bpm,
+                r.prescription_summary.shoe_platform
+            ),
+            format!(
+                "- Rolling 7d: {:.1} km ({} runs) · remaining budget {:.1} km · hours since last run {:.1}h",
+                r.gatekeeper.rolling_7d_km,
+                r.gatekeeper.rolling_7d_runs,
+                r.gatekeeper.remaining_weekly_budget_km,
+                r.gatekeeper.hours_since_last_run
+            ),
+        ];
+        if let Some(xt_mins) = r.gatekeeper.rolling_7d_xt_mins.filter(|&v| v > 0.0) {
+            r_lines.push(format!("- Rolling 7d XT: {:.0} min", xt_mins));
+        }
+        if let Some(sys_load) = r.gatekeeper.rolling_7d_systemic_load.filter(|&v| v > 0.0) {
+            r_lines.push(format!("- Rolling 7d systemic load: {:.0}", sys_load));
+        }
+        if let Some(heavy_hrs) = r.gatekeeper.hours_since_last_heavy_xt {
+            r_lines.push(format!("- Hours since last heavy XT: {heavy_hrs:.1}h"));
+        }
+        if !r.gatekeeper.hard_blocks.is_empty() {
+            r_lines.push(format!("- Hard blocks: {}", r.gatekeeper.hard_blocks.join(" | ")));
+        }
+        if !r.gatekeeper.caution_flags.is_empty() {
+            r_lines.push(format!("- Caution flags: {}", r.gatekeeper.caution_flags.join(" | ")));
+        }
+        sections.push(format!(
+            "=== LIVE READINESS & GATEKEEPER (readiness_state.json) ===\n{}",
+            r_lines.join("\n")
+        ));
+    }
+
+    if !activities.is_empty() {
+        let mut recent = activities.to_vec();
+        recent.sort_by(|a, b| b.start_iso.cmp(&a.start_iso));
+        recent.truncate(5);
+        let lines: Vec<String> = recent
+            .iter()
+            .map(|a| {
+                let d = a.start_iso.get(..10).unwrap_or("");
+                let hr = a
+                    .average_hr
+                    .map(|h| format!("{:.0} bpm", h))
+                    .unwrap_or_else(|| "N/A".to_string());
+                let title = if a.name.trim().is_empty() {
+                    a.type_key.as_str()
+                } else {
+                    a.name.trim()
+                };
+                format!(
+                    "- {d}: {} ({title}) · {:.2} km · {} · avg HR {hr}",
+                    a.type_key,
+                    a.distance_km(),
+                    format_duration(act_active_seconds(a))
+                )
+            })
+            .collect();
+        sections.push(format!(
+            "=== RECENT SYNCED ACTIVITIES (LAST 5) ===\n{}",
+            lines.join("\n")
+        ));
+    }
+
+    if !days.is_empty() {
+        let mut sorted_days = days.to_vec();
+        sorted_days.sort_by(|a, b| b.date.cmp(&a.date));
+        sorted_days.truncate(7);
+        let rhr_vals: Vec<f64> = sorted_days
+            .iter()
+            .filter_map(|d| d.resting_hr)
+            .filter(|&v| v > 0)
+            .map(|v| v as f64)
+            .collect();
+        let sleep_hrs: Vec<f64> = sorted_days
+            .iter()
+            .filter_map(|d| d.sleep_seconds.or(d.sleep_duration_sec))
+            .filter(|&v| v > 0)
+            .map(|v| v as f64 / 3600.0)
+            .collect();
+        let hrv_vals: Vec<f64> = sorted_days
+            .iter()
+            .filter_map(|d| d.hrv_last_night)
+            .filter(|&v| v > 0)
+            .map(|v| v as f64)
+            .collect();
+        let mut w_lines = Vec::new();
+        if let Some(avg_rhr) = mean_f64(&rhr_vals) {
+            w_lines.push(format!("- 7d avg Resting HR: {avg_rhr:.1} bpm"));
+        }
+        if let Some(avg_sleep) = mean_f64(&sleep_hrs) {
+            w_lines.push(format!("- 7d avg Sleep: {avg_sleep:.1} h/night"));
+        }
+        if let Some(avg_hrv) = mean_f64(&hrv_vals) {
+            w_lines.push(format!("- 7d avg HRV: {avg_hrv:.0} ms"));
+        }
+        if !w_lines.is_empty() {
+            sections.push(format!(
+                "=== 7-DAY WELLNESS AVERAGES ===\n{}",
+                w_lines.join("\n")
+            ));
+        }
+    }
+
+    let mut log_blocks = Vec::new();
+    for log_name in ["WEEKLY_LOG.md", "DAILY_JOURNAL.md", "ASPI_Training_Log.txt"] {
+        if let Ok(Some(raw)) = store.read_text(log_name) {
+            let tail = tail_non_empty_lines(&raw, 40);
+            if !tail.is_empty() {
+                log_blocks.push(format!("--- {log_name} (tail) ---\n{tail}"));
+            }
+        }
+    }
+    if !log_blocks.is_empty() {
+        sections.push(format!(
+            "=== COMPACT TRAINING LOG SUMMARY ===\n{}",
+            log_blocks.join("\n\n")
+        ));
+    }
+
+    let mut audit_issues = Vec::new();
+    let expired_keys: Vec<String> = parse_availability_rows(&profile_md)
+        .into_iter()
+        .filter(|e| {
+            e.valid_until != "open"
+                && e.valid_until.len() == 10
+                && e.valid_until.as_str() < today_str.as_str()
+        })
+        .map(|e| e.key)
+        .collect();
+    if !expired_keys.is_empty() {
+        sections.push(format!(
+            "=== EXPIRED AVAILABILITY ENTRIES (RE-CONFIRM WITH USER) ===\n{}",
+            expired_keys.join(", ")
+        ));
+        audit_issues.push(format!(
+            "Expired availability entries in COACH_PROFILE.md: {}",
+            expired_keys.join(", ")
+        ));
+    }
+    if let (Some(lw), Some(cfg_w)) = (
+        latest_weight.filter(|w| scale_matcher::is_fresh_baseline(w, now_epoch)),
+        config.specs.weight_kg.filter(|&w| w > 0.0),
+    ) {
+        if (lw.weight_kg - cfg_w).abs() >= 1.0 {
+            audit_issues.push(format!(
+                "Garmin weight ({:.1} kg) differs from AthleteConfig ({cfg_w:.1} kg); treat Garmin Connect weight as authoritative.",
+                lw.weight_kg
+            ));
+        }
+    }
+    if !audit_issues.is_empty() {
+        sections.push(format!(
+            "=== CONSISTENCY AUDIT ===\n{}",
+            audit_issues
+                .into_iter()
+                .map(|i| format!("- {i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+
+    if planning_mode {
+        sections.push(
+            "PLANNING MODE ACTIVE: Structure weekly/monthly reviews around the 5 metric groups and RunTypology categories (`run_walk_reentry`, `easy_aerobic`, `long_run`, `hill_work`, `tempo_vt2`, `speed_intervals`, `trail_run`, `cross_train_aerobic`, `strength`, `mobility_recovery`)."
+                .to_string(),
+        );
+    }
+
     sections.join("\n\n")
 }
 
@@ -2424,44 +3433,59 @@ pub fn fetch_1hz_window_from_track(
     end_second: f64,
     step_seconds: usize,
 ) -> Value {
+    const MAX_ROWS: usize = 240;
     let lo = start_second.min(end_second).max(0.0);
     let hi = start_second.max(end_second).max(lo);
-    let step = step_seconds.max(1);
-    let rows: Vec<Value> = track
-        .full_points
-        .iter()
-        .filter(|p| p.timestamp_sec >= lo && p.timestamp_sec <= hi)
-        .step_by(step)
-        .take(300)
-        .map(|p| {
-            json!({
-                "second": p.timestamp_sec,
-                "distance_m": p.distance_m,
-                "speed_mps": p.speed_mps,
-                "pace_sec_per_km": p.pace_sec_per_km,
-                "hr_bpm": p.heart_rate_bpm,
-                "power_w": p.power_w,
-                "cadence_spm": p.cadence_spm,
-                "gct_ms": p.gct_ms,
-                "stance_pct": p.stance_time_pct,
-                "vert_osc_mm": p.vertical_oscillation_mm,
-                "vert_ratio_pct": p.vertical_ratio_pct,
-                "step_length_mm": p.step_length_mm,
-                "stance_balance_left_pct": p.stance_balance_left_pct,
-                "altitude_m": p.altitude_m,
-                "temp_c": p.temperature_c,
-                "respiration_brpm": p.respiration_brpm,
-                "lat": p.latitude_deg,
-                "lon": p.longitude_deg,
-                "impact_load": p.impact_load,
-            })
-        })
-        .collect();
+    let requested_step = step_seconds.max(1);
+    let adaptive_step = (((hi - lo).max(0.0)) / MAX_ROWS as f64).ceil().max(1.0) as usize;
+    let effective_step = requested_step.max(adaptive_step);
+
+    let mut rows = Vec::new();
+    let mut next_target_sec = lo;
+    for p in &track.full_points {
+        if p.timestamp_sec < lo {
+            continue;
+        }
+        if p.timestamp_sec > hi {
+            break;
+        }
+        if p.timestamp_sec + 0.001 < next_target_sec {
+            continue;
+        }
+        next_target_sec = p.timestamp_sec + effective_step as f64;
+        rows.push(json!({
+            "second": p.timestamp_sec,
+            "distance_m": p.distance_m,
+            "speed_mps": p.speed_mps,
+            "pace_sec_per_km": p.pace_sec_per_km,
+            "hr_bpm": p.heart_rate_bpm,
+            "power_w": p.power_w,
+            "cadence_spm": p.cadence_spm,
+            "gct_ms": p.gct_ms,
+            "stance_pct": p.stance_time_pct,
+            "vert_osc_mm": p.vertical_oscillation_mm,
+            "vert_ratio_pct": p.vertical_ratio_pct,
+            "step_length_mm": p.step_length_mm,
+            "stance_balance_left_pct": p.stance_balance_left_pct,
+            "altitude_m": p.altitude_m,
+            "temp_c": p.temperature_c,
+            "respiration_brpm": p.respiration_brpm,
+            "lat": p.latitude_deg,
+            "lon": p.longitude_deg,
+            "impact_load": p.impact_load,
+        }));
+        if rows.len() >= MAX_ROWS {
+            break;
+        }
+    }
+
     json!({
         "garmin_id": track.garmin_id,
         "start_second": lo,
         "end_second": hi,
-        "step_seconds": step,
+        "step_seconds": requested_step,
+        "effective_step_seconds": effective_step,
+        "strided": effective_step > requested_step,
         "row_count": rows.len(),
         "rows": rows
     })
@@ -2908,7 +3932,7 @@ pub async fn generate_daily_briefing_with_weights(
         format!(
             "{greeting}\nUse metric units (km, min/km, bpm, kg). Never override an authoritative gatekeeper hard block or running prohibition. Never invent numbers not present in the facts. Never use em dashes (—); use commas or full stops instead. Return valid JSON matching the schema: headline, body, action_cue."
         ),
-        format!("=== ATHLETE CONFIG ===\n{}", config.prompt_summary(None)),
+        format!("=== ATHLETE CONFIG ===\n{}", config.static_prompt_summary()),
     ];
     let windows = scale_matcher::activity_windows(activities);
     if let Some(latest_weight) = scale_matcher::latest_baseline_weigh_in(weights, &windows) {
@@ -3003,19 +4027,14 @@ pub async fn generate_daily_briefing_with_weights(
         .map_err(|e| format!("Failed to decode Gemini briefing response: {e}"))?;
 
     if let Some(usage) = envelope.get("usageMetadata") {
-        let entry = CoachUsageEntry {
-            timestamp: Utc::now().to_rfc3339(),
-            profile: "DAILY_BRIEFING".to_string(),
-            model: resolved.model_id.clone(),
-            prompt_tokens: usage["promptTokenCount"].as_i64().unwrap_or(0) as i32,
-            candidates_tokens: usage["candidatesTokenCount"].as_i64().unwrap_or(0) as i32,
-            thoughts_tokens: usage["thoughtsTokenCount"].as_i64().unwrap_or(0) as i32,
-            total_tokens: usage["totalTokenCount"].as_i64().unwrap_or(0) as i32,
-            finish_reason: envelope["candidates"][0]["finishReason"]
+        let entry = parse_usage_metadata(
+            usage,
+            "DAILY_BRIEFING",
+            &resolved.model_id,
+            envelope["candidates"][0]["finishReason"]
                 .as_str()
-                .unwrap_or("STOP")
-                .to_string(),
-        };
+                .unwrap_or("STOP"),
+        );
         let _ = store.append_usage_log(&entry);
     }
 
@@ -3679,19 +4698,14 @@ pub async fn generate_health_take(
         .map_err(|e| format!("Failed to decode Gemini response: {e}"))?;
 
     if let Some(usage) = envelope.get("usageMetadata") {
-        let entry = CoachUsageEntry {
-            timestamp: Utc::now().to_rfc3339(),
-            profile: scope.to_uppercase(),
-            model: resolved.model_id.clone(),
-            prompt_tokens: usage["promptTokenCount"].as_i64().unwrap_or(0) as i32,
-            candidates_tokens: usage["candidatesTokenCount"].as_i64().unwrap_or(0) as i32,
-            thoughts_tokens: usage["thoughtsTokenCount"].as_i64().unwrap_or(0) as i32,
-            total_tokens: usage["totalTokenCount"].as_i64().unwrap_or(0) as i32,
-            finish_reason: envelope["candidates"][0]["finishReason"]
+        let entry = parse_usage_metadata(
+            usage,
+            &scope.to_uppercase(),
+            &resolved.model_id,
+            envelope["candidates"][0]["finishReason"]
                 .as_str()
-                .unwrap_or("STOP")
-                .to_string(),
-        };
+                .unwrap_or("STOP"),
+        );
         let _ = store.append_usage_log(&entry);
     }
 

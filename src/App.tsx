@@ -7,6 +7,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import {
   Activity,
+  AlertTriangle,
   ArrowLeft,
   ArrowUp,
   Check,
@@ -21,6 +22,7 @@ import {
   MessageSquare,
   Moon,
   MoreHorizontal,
+  Plus,
   RefreshCw,
   Settings,
   Sparkles,
@@ -39,7 +41,10 @@ import { RecordsView } from "./components/RecordsView";
 import { SleepView } from "./components/SleepView";
 import { TrendsView } from "./components/TrendsView";
 import {
+  CROSS_TRAINING_IMPACT_LEVELS,
+  CROSS_TRAINING_MODALITIES,
   RACE_DISTANCE_PRESETS,
+  createDefaultCrossTrainingSlot,
   isHyroxDisciplineEnabled,
   parseValidHrBpm,
   presetDistanceKm,
@@ -55,6 +60,9 @@ import {
   type BootstrapState,
   type CachedHealthTakes,
   type CoachUpdateProposal,
+  type CrossTrainingImpactLevel,
+  type CrossTrainingModality,
+  type CrossTrainingSlot,
   type DailyBriefingRecord,
   type DayRecord,
   type ExecutionMode,
@@ -212,6 +220,23 @@ function thinkingLabel(level: ThinkingLevel): string {
   }
 }
 
+function formatCompactTokenCount(count: number): string {
+  if (count >= 1000) {
+    return `${(count / 1000).toFixed(1)}k`;
+  }
+  return String(count);
+}
+
+const ISO_WEEKDAY_SHORT: { day: number; label: string }[] = [
+  { day: 1, label: "Mon" },
+  { day: 2, label: "Tue" },
+  { day: 3, label: "Wed" },
+  { day: 4, label: "Thu" },
+  { day: 5, label: "Fri" },
+  { day: 6, label: "Sat" },
+  { day: 7, label: "Sun" },
+];
+
 function renderInlineMarkdown(text: string): ReactNode[] {
   const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
   return tokens.map((tok, idx) => {
@@ -364,6 +389,10 @@ export default function App() {
 
   const [chatInput, setChatInput] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [lastTurnPromptTokens, setLastTurnPromptTokens] = useState(0);
+  const [lastTurnCachedTokens, setLastTurnCachedTokens] = useState(0);
+  const [threadPromptTokens, setThreadPromptTokens] = useState(0);
+  const [newXtModality, setNewXtModality] = useState<CrossTrainingModality>("cycling_indoor");
   const [liveToolLabel, setLiveToolLabel] = useState<string | null>(null);
   const [copiedPacket, setCopiedPacket] = useState(false);
   const [showModelPopover, setShowModelPopover] = useState(false);
@@ -1085,7 +1114,15 @@ export default function App() {
   const todayIso = toLocalIsoDate(new Date());
   const todayDay = state.days.find((d) => d.date === todayIso) ?? state.days[0];
   const latestRun = state.activities.find((a) => a.type_key.toLowerCase().includes("run")) ?? state.activities[0];
-  const pillClass = !r ? "amber" : !r.gatekeeper.run_permitted ? "red" : r.gatekeeper.caution_flags.length > 0 ? "amber" : "green";
+  const pillClass = !r
+    ? "amber"
+    : r.prescription_summary.decision === "CROSS_TRAIN"
+    ? "blue"
+    : !r.gatekeeper.run_permitted
+    ? "red"
+    : r.gatekeeper.caution_flags.length > 0
+    ? "amber"
+    : "green";
 
   const recentDaysAsc = [...state.days].slice(0, 14).reverse();
   const hrvValues7d = [...state.days]
@@ -1235,11 +1272,14 @@ export default function App() {
 
   async function sendPrompt(
     promptText: string,
-    opts?: { hiddenInUI?: boolean; stageLabel?: string }
+    opts?: { hiddenInUI?: boolean; stageLabel?: string; planningMode?: boolean }
   ) {
     const trimmed = promptText.trim();
     if (!trimmed || busy) return;
     setCoachError(null);
+    const historySnapshot = messages
+      .filter((m) => m.text.trim().length > 0)
+      .map((m) => ({ role: m.role, text: m.text }));
     setMessages((prev) => [
       ...prev,
       { role: "user", text: trimmed, hiddenInUI: opts?.hiddenInUI, stageLabel: opts?.stageLabel },
@@ -1253,7 +1293,25 @@ export default function App() {
         text?: string;
         packet?: string;
         proposals?: CoachUpdateProposal[];
-      }>("send_coach_message", { prompt: trimmed });
+        last_turn_prompt_tokens?: number;
+        last_turn_cached_tokens?: number;
+        thread_prompt_tokens?: number;
+      }>("send_coach_message", {
+        prompt: trimmed,
+        history: historySnapshot,
+        planningMode: Boolean(opts?.planningMode),
+        priorThreadPromptTokens: threadPromptTokens,
+      });
+
+      if (typeof res.last_turn_prompt_tokens === "number" && res.last_turn_prompt_tokens > 0) {
+        setLastTurnPromptTokens(res.last_turn_prompt_tokens);
+        setLastTurnCachedTokens(res.last_turn_cached_tokens ?? 0);
+        if (typeof res.thread_prompt_tokens === "number") {
+          setThreadPromptTokens(res.thread_prompt_tokens);
+        } else {
+          setThreadPromptTokens((prev) => prev + (res.last_turn_prompt_tokens ?? 0));
+        }
+      }
 
       const proposals = res.proposals ?? [];
       setMessages((prev) => {
@@ -2652,10 +2710,46 @@ export default function App() {
                   className="secondary header-nowrap"
                   style={{ display: "flex", alignItems: "center", gap: 6 }}
                   disabled={busy || messages.length === 0}
-                  onClick={() => setMessages([])}
+                  onClick={() => {
+                    setMessages([]);
+                    setLastTurnPromptTokens(0);
+                    setLastTurnCachedTokens(0);
+                    setThreadPromptTokens(0);
+                  }}
                 >
                   <SquarePen size={14} /> New Chat
                 </button>
+                {lastTurnPromptTokens > 0 && (() => {
+                  const isLongThread = lastTurnPromptTokens >= 45_000;
+                  const formattedPrompt = formatCompactTokenCount(lastTurnPromptTokens);
+                  const cachedPct = Math.round((lastTurnCachedTokens / lastTurnPromptTokens) * 100);
+                  const pillLabel =
+                    lastTurnCachedTokens > 0
+                      ? `${formattedPrompt} tok · ${cachedPct}% cached`
+                      : `${formattedPrompt} tok`;
+                  const tooltip = isLongThread
+                    ? `Prompt context reached ${lastTurnPromptTokens} tokens (thread total ${threadPromptTokens}). Consider starting a New Chat to keep latency and token cost low.`
+                    : `Last turn: ${lastTurnPromptTokens} prompt tokens (${lastTurnCachedTokens} cached) · Thread total: ${threadPromptTokens} tokens`;
+                  return (
+                    <span
+                      className={`pill ${isLongThread ? "amber" : ""}`}
+                      style={
+                        isLongThread
+                          ? { fontFamily: "monospace", whiteSpace: "nowrap" }
+                          : {
+                              background: "rgba(148, 163, 184, 0.14)",
+                              color: "var(--muted)",
+                              fontFamily: "monospace",
+                              whiteSpace: "nowrap",
+                            }
+                      }
+                      title={tooltip}
+                    >
+                      {isLongThread && <AlertTriangle size={12} />}
+                      {pillLabel}
+                    </span>
+                  );
+                })()}
                 <button
                   type="button"
                   className="secondary header-nowrap"
@@ -2684,7 +2778,8 @@ export default function App() {
                         onClick={() => {
                           setShowToolsMenu(false);
                           void sendPrompt(
-                            "Run a weekly training block review across my last 7 days: mileage, readiness compliance, aerobic decoupling, shoe rotation, and recommended adjustments."
+                            "Run a weekly training block review across my last 7 days: mileage, readiness compliance, aerobic decoupling, shoe rotation, and recommended adjustments.",
+                            { planningMode: true }
                           );
                         }}
                       >
@@ -2697,7 +2792,8 @@ export default function App() {
                         onClick={() => {
                           setShowToolsMenu(false);
                           void sendPrompt(
-                            "Run a monthly training block audit across my trailing 28–30 days: volume progression, VT1 ceiling adherence, fatigue trends, and next mesocycle recommendations."
+                            "Run a monthly training block audit across my trailing 28–30 days: volume progression, VT1 ceiling adherence, fatigue trends, and next mesocycle recommendations.",
+                            { planningMode: true }
                           );
                         }}
                       >
@@ -4338,6 +4434,243 @@ export default function App() {
                     </div>
                   </div>
 
+                  <div style={{ borderTop: "1px solid var(--border)", paddingTop: 12, marginTop: 12, marginBottom: 14 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 8,
+                        flexWrap: "wrap",
+                        marginBottom: 8,
+                      }}
+                    >
+                      <h4 style={{ margin: 0 }}>Cross-Training Availability</h4>
+                      <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                        <select
+                          style={{ width: "auto", padding: "5px 8px", fontSize: 12 }}
+                          value={newXtModality}
+                          onChange={(e) => setNewXtModality(e.target.value as CrossTrainingModality)}
+                        >
+                          {CROSS_TRAINING_MODALITIES.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.label}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          className="secondary"
+                          style={{ display: "flex", alignItems: "center", gap: 4, padding: "5px 10px", fontSize: 12 }}
+                          onClick={() => {
+                            const existing = draftConfig.availability.crossTrainingProfile ?? [];
+                            setDraftConfig({
+                              ...draftConfig,
+                              availability: {
+                                ...draftConfig.availability,
+                                crossTrainingProfile: [
+                                  ...existing,
+                                  createDefaultCrossTrainingSlot(newXtModality),
+                                ],
+                              },
+                            });
+                          }}
+                        >
+                          <Plus size={13} /> Add Modality
+                        </button>
+                      </div>
+                    </div>
+
+                    <div style={{ marginBottom: 10 }}>
+                      <label className="muted">Cross-training notes (e.g. cycling, swimming)</label>
+                      <input
+                        placeholder="Optional free-text notes"
+                        value={draftConfig.availability.crossTrainingNotes}
+                        onChange={(e) =>
+                          setDraftConfig({
+                            ...draftConfig,
+                            availability: {
+                              ...draftConfig.availability,
+                              crossTrainingNotes: e.target.value,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+
+                    {(() => {
+                      const slots: CrossTrainingSlot[] =
+                        draftConfig.availability.crossTrainingProfile ?? [];
+                      if (slots.length === 0) {
+                        return (
+                          <div className="muted" style={{ fontSize: 12 }}>
+                            No structured cross-training modalities configured. Add one to enable low-impact impact-block substitutions.
+                          </div>
+                        );
+                      }
+                      const updateSlot = (idx: number, patch: Partial<CrossTrainingSlot>) => {
+                        const next = slots.map((s, i) => (i === idx ? { ...s, ...patch } : s));
+                        setDraftConfig({
+                          ...draftConfig,
+                          availability: {
+                            ...draftConfig.availability,
+                            crossTrainingProfile: next,
+                          },
+                        });
+                      };
+                      const removeSlot = (idx: number) => {
+                        const next = slots.filter((_, i) => i !== idx);
+                        setDraftConfig({
+                          ...draftConfig,
+                          availability: {
+                            ...draftConfig.availability,
+                            crossTrainingProfile: next,
+                          },
+                        });
+                      };
+                      return (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                          {slots.map((slot, idx) => (
+                            <div
+                              key={idx}
+                              style={{
+                                padding: 10,
+                                borderRadius: 8,
+                                border: "1px solid var(--border)",
+                                background: "var(--bg)",
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 8,
+                              }}
+                            >
+                              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                                <select
+                                  style={{ width: "auto", minWidth: 160 }}
+                                  value={slot.modality}
+                                  onChange={(e) =>
+                                    updateSlot(idx, {
+                                      modality: e.target.value as CrossTrainingModality,
+                                    })
+                                  }
+                                >
+                                  {CROSS_TRAINING_MODALITIES.map((m) => (
+                                    <option key={m.id} value={m.id}>
+                                      {m.label}
+                                    </option>
+                                  ))}
+                                </select>
+                                <select
+                                  style={{ width: "auto", minWidth: 140 }}
+                                  value={slot.impactLevel}
+                                  onChange={(e) =>
+                                    updateSlot(idx, {
+                                      impactLevel: e.target.value as CrossTrainingImpactLevel,
+                                    })
+                                  }
+                                >
+                                  {CROSS_TRAINING_IMPACT_LEVELS.map((lvl) => (
+                                    <option key={lvl.id} value={lvl.id}>
+                                      {lvl.label}
+                                    </option>
+                                  ))}
+                                </select>
+                                <div style={{ flex: 1 }} />
+                                <button
+                                  type="button"
+                                  className="secondary"
+                                  title="Remove cross-training modality"
+                                  style={{ padding: "5px 8px", color: "var(--red)" }}
+                                  onClick={() => removeSlot(idx)}
+                                >
+                                  <Trash2 size={14} />
+                                </button>
+                              </div>
+
+                              <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                                {ISO_WEEKDAY_SHORT.map(({ day, label }) => {
+                                  const isOn = slot.availableDays.includes(day);
+                                  return (
+                                    <button
+                                      key={day}
+                                      type="button"
+                                      className={isOn ? "primary" : "secondary"}
+                                      style={{ padding: "3px 8px", fontSize: 11 }}
+                                      onClick={() => {
+                                        const nextDays = isOn
+                                          ? slot.availableDays.filter((d) => d !== day)
+                                          : [...slot.availableDays, day].sort((a, b) => a - b);
+                                        updateSlot(idx, { availableDays: nextDays });
+                                      }}
+                                    >
+                                      {label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+
+                              <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
+                                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                                  <span className="muted">Max/wk</span>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={14}
+                                    style={{ width: 64 }}
+                                    value={slot.maxSessionsPerWeek}
+                                    onChange={(e) =>
+                                      updateSlot(idx, {
+                                        maxSessionsPerWeek: Math.max(0, Number(e.target.value) || 0),
+                                      })
+                                    }
+                                  />
+                                </label>
+                                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                                  <span className="muted">Max min</span>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={300}
+                                    style={{ width: 72 }}
+                                    value={slot.maxMinutesPerSession}
+                                    onChange={(e) =>
+                                      updateSlot(idx, {
+                                        maxMinutesPerSession: Math.max(0, Number(e.target.value) || 0),
+                                      })
+                                    }
+                                  />
+                                </label>
+                                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                                  <span className="muted">HR offset (bpm)</span>
+                                  <input
+                                    type="number"
+                                    placeholder="-8"
+                                    style={{ width: 72 }}
+                                    value={slot.hrOffsetBpm ?? ""}
+                                    onChange={(e) => {
+                                      const raw = e.target.value.trim();
+                                      updateSlot(idx, {
+                                        hrOffsetBpm: raw === "" ? null : Math.trunc(Number(raw)),
+                                      });
+                                    }}
+                                  />
+                                </label>
+                              </div>
+
+                              <input
+                                placeholder="Equipment notes (optional, e.g. Zwift trainer, 25m pool)"
+                                style={{ fontSize: 12 }}
+                                value={slot.equipmentNotes}
+                                onChange={(e) =>
+                                  updateSlot(idx, { equipmentNotes: e.target.value })
+                                }
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      );
+                    })()}
+                  </div>
+
                   <button
                     className="primary"
                     onClick={async () => {
@@ -4404,6 +4737,10 @@ export default function App() {
                           ...draftConfig.medical,
                           easyHRCeilingBPM: validEasyCeiling,
                           minPaceSecPerKm: parsedPaceSec,
+                        },
+                        availability: {
+                          ...draftConfig.availability,
+                          crossTrainingProfile: draftConfig.availability.crossTrainingProfile ?? [],
                         },
                       };
                       const updatedProfile: UserProfile = {

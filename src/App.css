@@ -226,6 +226,7 @@ body { margin: 0; background: var(--bg); color: var(--text); }
 .muted { color: var(--muted); font-size: 13px; }
 .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid transparent; }
 .pill.green, .pill.accent { background: var(--accent-soft-bg); border-color: var(--accent-border); color: var(--accent-primary); }
+.pill.blue { background: rgba(59, 130, 246, 0.14); border-color: rgba(59, 130, 246, 0.35); color: #3b82f6; }
 .pill.amber { background: var(--amber-soft-bg); color: var(--amber); }
 .pill.red { background: var(--red-soft-bg); color: var(--red); }
 

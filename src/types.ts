@@ -109,6 +109,70 @@ export interface HybridProfile {
 
 export type TrainingDiscipline = "running" | "hyrox" | "hybrid";
 
+export type CrossTrainingModality =
+  | "cycling_indoor"
+  | "cycling_outdoor"
+  | "swimming"
+  | "elliptical"
+  | "rowing"
+  | "strength"
+  | "mobility_yoga"
+  | "walking";
+
+export type CrossTrainingImpactLevel = "zero" | "low" | "moderate";
+
+export interface CrossTrainingSlot {
+  modality: CrossTrainingModality;
+  availableDays: number[];
+  maxSessionsPerWeek: number;
+  maxMinutesPerSession: number;
+  hrOffsetBpm: number | null;
+  impactLevel: CrossTrainingImpactLevel;
+  equipmentNotes: string;
+}
+
+export const CROSS_TRAINING_MODALITIES: {
+  id: CrossTrainingModality;
+  label: string;
+  defaultImpact: CrossTrainingImpactLevel;
+  defaultHrOffsetBpm: number | null;
+}[] = [
+  { id: "cycling_indoor", label: "Indoor Cycling", defaultImpact: "zero", defaultHrOffsetBpm: -8 },
+  { id: "cycling_outdoor", label: "Outdoor Cycling", defaultImpact: "zero", defaultHrOffsetBpm: -8 },
+  { id: "swimming", label: "Swimming", defaultImpact: "zero", defaultHrOffsetBpm: -8 },
+  { id: "elliptical", label: "Elliptical", defaultImpact: "low", defaultHrOffsetBpm: -5 },
+  { id: "rowing", label: "Rowing", defaultImpact: "zero", defaultHrOffsetBpm: -5 },
+  { id: "strength", label: "Strength Training", defaultImpact: "moderate", defaultHrOffsetBpm: null },
+  { id: "mobility_yoga", label: "Mobility & Yoga", defaultImpact: "zero", defaultHrOffsetBpm: null },
+  { id: "walking", label: "Walking", defaultImpact: "low", defaultHrOffsetBpm: null },
+];
+
+export const CROSS_TRAINING_IMPACT_LEVELS: {
+  id: CrossTrainingImpactLevel;
+  label: string;
+}[] = [
+  { id: "zero", label: "Zero Impact" },
+  { id: "low", label: "Low Impact" },
+  { id: "moderate", label: "Moderate Impact" },
+];
+
+export function createDefaultCrossTrainingSlot(
+  modality: CrossTrainingModality
+): CrossTrainingSlot {
+  const meta =
+    CROSS_TRAINING_MODALITIES.find((m) => m.id === modality) ??
+    CROSS_TRAINING_MODALITIES[0];
+  return {
+    modality: meta.id,
+    availableDays: [1, 2, 3, 4, 5, 6, 7],
+    maxSessionsPerWeek: 2,
+    maxMinutesPerSession: 45,
+    hrOffsetBpm: meta.defaultHrOffsetBpm,
+    impactLevel: meta.defaultImpact,
+    equipmentNotes: "",
+  };
+}
+
 export interface AthleteConfig {
   specs: {
     displayName: string;
@@ -140,6 +204,7 @@ export interface AthleteConfig {
     preferredLongRunDay: number | null;
     maxWeekdayMinutes: number | null;
     crossTrainingNotes: string;
+    crossTrainingProfile?: CrossTrainingSlot[];
   };
   discipline?: TrainingDiscipline;
   updatedAt: string;
@@ -159,6 +224,9 @@ export interface ReadinessState {
     rolling_7d_runs: number;
     remaining_weekly_budget_km: number;
     effective_today_max_km: number;
+    rolling_7d_xt_mins?: number | null;
+    rolling_7d_systemic_load?: number | null;
+    hours_since_last_heavy_xt?: number | null;
   };
   plan_context: {
     source: string;
@@ -362,6 +430,9 @@ export interface PlanFile {
     hr_cap_bpm: number;
     shoe_constraints: string[];
     alternatives: string[];
+    modality?: string | null;
+    purpose?: string | null;
+    rpe_cap?: number | null;
   }>;
 }
 
@@ -558,6 +629,9 @@ export interface FitGuardrailAudit {
   pace_floor_violations: number;
   hr_ceiling_violations: number;
   compliant: boolean;
+  is_trail_or_hilly?: boolean;
+  vert_m_per_km?: number | null;
+  pace_floor_exempt_reason?: string | null;
 }
 
 export type LapKind = "run" | "station" | "roxzone";

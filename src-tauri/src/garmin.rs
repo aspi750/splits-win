@@ -1846,12 +1846,26 @@ pub fn analyze_fit_points(
         config.specs.vt1_ceiling_bpm
     };
 
+    let total_split_km = splits.iter().map(|s| s.distance_m).sum::<f64>() / 1000.0;
+    let total_split_climb = splits
+        .iter()
+        .map(|s| s.elevation_gain_m.max(0.0))
+        .sum::<f64>();
+    let vert_m_per_km = if total_split_km > 0.0 && total_split_climb > 0.0 {
+        Some((total_split_climb / total_split_km.max(0.1) * 10.0).round() / 10.0)
+    } else {
+        None
+    };
+    let is_trail_or_hilly = vert_m_per_km.unwrap_or(0.0) >= 15.0;
+
     let mut pace_floor_violations = 0;
     let mut hr_ceiling_violations = 0;
     for s in &splits {
-        if let (Some(floor_sec), Some(pace_sec)) = (pace_floor, s.pace_sec_per_km) {
-            if pace_sec < floor_sec as f64 {
-                pace_floor_violations += 1;
+        if !is_trail_or_hilly {
+            if let (Some(floor_sec), Some(pace_sec)) = (pace_floor, s.pace_sec_per_km) {
+                if pace_sec < floor_sec as f64 {
+                    pace_floor_violations += 1;
+                }
             }
         }
         if let (Some(ceil_bpm), Some(avg_hr)) = (hr_ceiling, s.avg_hr_bpm) {
@@ -1883,6 +1897,13 @@ pub fn analyze_fit_points(
             pace_floor_violations,
             hr_ceiling_violations,
             compliant: pace_floor_violations == 0 && hr_ceiling_violations == 0,
+            is_trail_or_hilly,
+            vert_m_per_km,
+            pace_floor_exempt_reason: if is_trail_or_hilly && pace_floor.is_some() {
+                Some("trail_or_hilly_elevation_profile".to_string())
+            } else {
+                None
+            },
         },
     }
 }
@@ -1930,7 +1951,7 @@ fn compute_km_splits(points: &[FitTrackPoint]) -> Vec<FitSplit> {
                     pace_sec_per_km: pace,
                     avg_hr_bpm: avg_hr,
                     avg_cadence_spm: avg_cad,
-                    elevation_gain_m: (elev_gain * 10.0).rounded_1(),
+                    elevation_gain_m: elev_gain.rounded_1(),
                 });
                 km_index += 1;
                 bucket_start = i;

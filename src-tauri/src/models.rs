@@ -282,22 +282,197 @@ pub struct AthleteObjective {
     pub hybrid_profile: Option<HybridProfile>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossTrainingModality {
+    CyclingIndoor,
+    CyclingOutdoor,
+    Swimming,
+    Elliptical,
+    Rowing,
+    Strength,
+    MobilityYoga,
+    Walking,
+}
+
+impl CrossTrainingModality {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CrossTrainingModality::CyclingIndoor => "cycling_indoor",
+            CrossTrainingModality::CyclingOutdoor => "cycling_outdoor",
+            CrossTrainingModality::Swimming => "swimming",
+            CrossTrainingModality::Elliptical => "elliptical",
+            CrossTrainingModality::Rowing => "rowing",
+            CrossTrainingModality::Strength => "strength",
+            CrossTrainingModality::MobilityYoga => "mobility_yoga",
+            CrossTrainingModality::Walking => "walking",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            CrossTrainingModality::CyclingIndoor => "Indoor Cycling",
+            CrossTrainingModality::CyclingOutdoor => "Outdoor Cycling",
+            CrossTrainingModality::Swimming => "Swimming",
+            CrossTrainingModality::Elliptical => "Elliptical",
+            CrossTrainingModality::Rowing => "Rowing",
+            CrossTrainingModality::Strength => "Strength Training",
+            CrossTrainingModality::MobilityYoga => "Mobility & Yoga",
+            CrossTrainingModality::Walking => "Walking",
+        }
+    }
+
+    pub fn default_impact_level(&self) -> CrossTrainingImpactLevel {
+        match self {
+            CrossTrainingModality::CyclingIndoor
+            | CrossTrainingModality::CyclingOutdoor
+            | CrossTrainingModality::Swimming
+            | CrossTrainingModality::Rowing
+            | CrossTrainingModality::MobilityYoga => CrossTrainingImpactLevel::Zero,
+            CrossTrainingModality::Elliptical | CrossTrainingModality::Walking => {
+                CrossTrainingImpactLevel::Low
+            }
+            CrossTrainingModality::Strength => CrossTrainingImpactLevel::Moderate,
+        }
+    }
+
+    pub fn default_hr_offset_bpm(&self) -> Option<i32> {
+        match self {
+            CrossTrainingModality::CyclingIndoor
+            | CrossTrainingModality::CyclingOutdoor
+            | CrossTrainingModality::Swimming => Some(-8),
+            CrossTrainingModality::Elliptical | CrossTrainingModality::Rowing => Some(-5),
+            CrossTrainingModality::Strength
+            | CrossTrainingModality::MobilityYoga
+            | CrossTrainingModality::Walking => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossTrainingImpactLevel {
+    Zero,
+    Low,
+    Moderate,
+}
+
+impl CrossTrainingImpactLevel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CrossTrainingImpactLevel::Zero => "zero",
+            CrossTrainingImpactLevel::Low => "low",
+            CrossTrainingImpactLevel::Moderate => "moderate",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            CrossTrainingImpactLevel::Zero => "Zero Impact",
+            CrossTrainingImpactLevel::Low => "Low Impact",
+            CrossTrainingImpactLevel::Moderate => "Moderate Impact",
+        }
+    }
+}
+
+fn default_all_iso_weekdays() -> Vec<i32> {
+    vec![1, 2, 3, 4, 5, 6, 7]
+}
+
+fn default_xt_max_sessions() -> i32 {
+    2
+}
+
+fn default_xt_max_minutes() -> i32 {
+    45
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrossTrainingSlot {
+    pub modality: CrossTrainingModality,
+    pub available_days: Vec<i32>,
+    pub max_sessions_per_week: i32,
+    pub max_minutes_per_session: i32,
+    pub hr_offset_bpm: Option<i32>,
+    pub impact_level: CrossTrainingImpactLevel,
+    pub equipment_notes: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CrossTrainingSlotDe {
+    modality: CrossTrainingModality,
+    #[serde(default = "default_all_iso_weekdays")]
+    available_days: Vec<i32>,
+    #[serde(default = "default_xt_max_sessions")]
+    max_sessions_per_week: i32,
+    #[serde(default = "default_xt_max_minutes")]
+    max_minutes_per_session: i32,
+    #[serde(default)]
+    hr_offset_bpm: Option<i32>,
+    #[serde(default)]
+    impact_level: Option<CrossTrainingImpactLevel>,
+    #[serde(default)]
+    equipment_notes: String,
+}
+
+impl<'de> Deserialize<'de> for CrossTrainingSlot {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let de = CrossTrainingSlotDe::deserialize(deserializer)?;
+        let impact_level = de
+            .impact_level
+            .unwrap_or_else(|| de.modality.default_impact_level());
+        Ok(Self {
+            modality: de.modality,
+            available_days: de.available_days,
+            max_sessions_per_week: de.max_sessions_per_week,
+            max_minutes_per_session: de.max_minutes_per_session,
+            hr_offset_bpm: de.hr_offset_bpm,
+            impact_level,
+            equipment_notes: de.equipment_notes,
+        })
+    }
+}
+
+impl CrossTrainingSlot {
+    pub fn new(modality: CrossTrainingModality) -> Self {
+        Self {
+            modality,
+            available_days: default_all_iso_weekdays(),
+            max_sessions_per_week: default_xt_max_sessions(),
+            max_minutes_per_session: default_xt_max_minutes(),
+            hr_offset_bpm: modality.default_hr_offset_bpm(),
+            impact_level: modality.default_impact_level(),
+            equipment_notes: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AthleteAvailability {
+    #[serde(default = "default_all_iso_weekdays")]
     pub available_days: Vec<i32>,
     pub preferred_long_run_day: Option<i32>,
     pub max_weekday_minutes: Option<i32>,
+    #[serde(default)]
     pub cross_training_notes: String,
+    #[serde(default, rename = "crossTrainingProfile")]
+    pub cross_training_profile: Vec<CrossTrainingSlot>,
 }
 
 impl Default for AthleteAvailability {
     fn default() -> Self {
         Self {
-            available_days: vec![1, 2, 3, 4, 5, 6, 7],
+            available_days: default_all_iso_weekdays(),
             preferred_long_run_day: Some(7),
             max_weekday_minutes: None,
             cross_training_notes: String::new(),
+            cross_training_profile: Vec::new(),
         }
     }
 }
@@ -449,6 +624,21 @@ impl AthleteConfig {
     }
 
     pub fn prompt_summary(&self, effective_rhr: Option<i32>) -> String {
+        self.render_prompt_summary(true, Utc::now(), effective_rhr)
+    }
+
+    /// Renders a byte-stable athlete summary suitable for cached `systemInstruction` prefixes
+    /// (omits volatile `(N days out)` countdowns and runtime 30-day RHR calculations).
+    pub fn static_prompt_summary(&self) -> String {
+        self.render_prompt_summary(false, Utc::now(), None)
+    }
+
+    fn render_prompt_summary(
+        &self,
+        include_race_countdown: bool,
+        reference_date: DateTime<Utc>,
+        effective_rhr: Option<i32>,
+    ) -> String {
         let mut lines = Vec::new();
         let name = self.specs.display_name.trim();
         if !name.is_empty() {
@@ -503,6 +693,27 @@ impl AthleteConfig {
         if let Some(dist) = self.objective.race_distance_km.filter(|&d| d > 0.0) {
             goal_parts.push(format!("{dist:.1} km"));
         }
+        if let Some(race_date_raw) = self.objective.race_date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let parsed_date = DateTime::parse_from_rfc3339(race_date_raw)
+                .ok()
+                .map(|dt| dt.date_naive())
+                .or_else(|| {
+                    race_date_raw
+                        .get(..10)
+                        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                });
+            if let Some(nd) = parsed_date {
+                let date_str = nd.format("%Y-%m-%d").to_string();
+                if include_race_countdown {
+                    let days = (nd - reference_date.date_naive()).num_days();
+                    goal_parts.push(format!("on {date_str} ({days} days out)"));
+                } else {
+                    goal_parts.push(format!("on {date_str}"));
+                }
+            } else {
+                goal_parts.push(format!("on {race_date_raw}"));
+            }
+        }
         if let Some(t) = self.objective.target_time_description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             goal_parts.push(format!("target: {t}"));
         }
@@ -544,6 +755,48 @@ impl AthleteConfig {
         if !cross.is_empty() {
             lines.push(format!("- Cross-training notes: {cross}"));
         }
+        if !self.availability.cross_training_profile.is_empty() {
+            let slot_descriptions: Vec<String> = self
+                .availability
+                .cross_training_profile
+                .iter()
+                .map(|slot| {
+                    let mut days = slot.available_days.clone();
+                    days.sort_unstable();
+                    let day_names: Vec<&str> =
+                        days.into_iter().filter_map(Self::iso_weekday_short_name).collect();
+                    let days_str = if day_names.is_empty() {
+                        "any day".to_string()
+                    } else {
+                        day_names.join("/")
+                    };
+                    let hr_offset_str = slot
+                        .hr_offset_bpm
+                        .map(|off| format!(", HR offset {off:+} bpm"))
+                        .unwrap_or_default();
+                    let equip = slot.equipment_notes.trim();
+                    let equip_suffix = if equip.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({equip})")
+                    };
+                    format!(
+                        "{} [{} impact, {}, max {}x/wk · {} min{}]{}",
+                        slot.modality.display_name(),
+                        slot.impact_level.as_str(),
+                        days_str,
+                        slot.max_sessions_per_week,
+                        slot.max_minutes_per_session,
+                        hr_offset_str,
+                        equip_suffix
+                    )
+                })
+                .collect();
+            lines.push(format!(
+                "- Cross-training modalities: {}",
+                slot_descriptions.join("; ")
+            ));
+        }
         lines.join("\n")
     }
 }
@@ -573,6 +826,12 @@ pub struct ReadinessGatekeeper {
     pub rolling_7d_runs: i32,
     pub remaining_weekly_budget_km: f64,
     pub effective_today_max_km: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolling_7d_xt_mins: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolling_7d_systemic_load: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hours_since_last_heavy_xt: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -594,6 +853,12 @@ pub struct PlannedSessionSnapshot {
     pub hr_cap_bpm: i32,
     pub shoe_constraints: Vec<String>,
     pub alternatives: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modality: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpe_cap: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -657,6 +922,12 @@ pub struct DeterministicMetrics {
     pub rhr_baseline_bpm: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rhr_baseline_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolling_7d_xt_mins: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolling_7d_systemic_load: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hours_since_last_heavy_xt: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -713,6 +984,10 @@ pub enum RunTypology {
     HillWork,
     TempoVt2,
     SpeedIntervals,
+    TrailRun,
+    CrossTrainAerobic,
+    Strength,
+    MobilityRecovery,
 }
 
 impl RunTypology {
@@ -724,6 +999,10 @@ impl RunTypology {
             RunTypology::HillWork => "hill_work",
             RunTypology::TempoVt2 => "tempo_vt2",
             RunTypology::SpeedIntervals => "speed_intervals",
+            RunTypology::TrailRun => "trail_run",
+            RunTypology::CrossTrainAerobic => "cross_train_aerobic",
+            RunTypology::Strength => "strength",
+            RunTypology::MobilityRecovery => "mobility_recovery",
         }
     }
 
@@ -735,7 +1014,24 @@ impl RunTypology {
             RunTypology::HillWork => "Hill Work",
             RunTypology::TempoVt2 => "Tempo (VT2)",
             RunTypology::SpeedIntervals => "Speed Intervals (Z4/Z5)",
+            RunTypology::TrailRun => "Trail Run",
+            RunTypology::CrossTrainAerobic => "Aerobic Cross-Training",
+            RunTypology::Strength => "Strength Training",
+            RunTypology::MobilityRecovery => "Mobility & Recovery",
         }
+    }
+
+    pub fn is_running_session(&self) -> bool {
+        matches!(
+            self,
+            RunTypology::RunWalkReentry
+                | RunTypology::EasyAerobic
+                | RunTypology::LongRun
+                | RunTypology::HillWork
+                | RunTypology::TempoVt2
+                | RunTypology::SpeedIntervals
+                | RunTypology::TrailRun
+        )
     }
 }
 
@@ -773,6 +1069,12 @@ pub struct PlanSession {
     pub hr_cap_bpm: i32,
     pub shoe_constraints: Vec<String>,
     pub alternatives: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modality: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpe_cap: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1437,7 +1739,23 @@ pub struct CoachUsageEntry {
     pub candidates_tokens: i32,
     pub thoughts_tokens: i32,
     pub total_tokens: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<i32>,
     pub finish_reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoachChatTurn {
+    pub role: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CoachTurnResult {
+    pub text: String,
+    pub proposals: Vec<CoachUpdateProposal>,
+    pub last_turn_prompt_tokens: i32,
+    pub last_turn_cached_tokens: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1608,6 +1926,12 @@ pub struct FitGuardrailAudit {
     pub pace_floor_violations: i32,
     pub hr_ceiling_violations: i32,
     pub compliant: bool,
+    #[serde(default)]
+    pub is_trail_or_hilly: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vert_m_per_km: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace_floor_exempt_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
