@@ -1609,6 +1609,84 @@ async fn get_or_generate_hrv_take(
 }
 
 #[tauri::command]
+async fn get_or_generate_activity_take(
+    state: State<'_, AppState>,
+    garmin_id: i64,
+    force_refresh: Option<bool>,
+) -> Result<DailyBriefingRecord, String> {
+    let store = state.load_store()?;
+    let db = state.open_db()?;
+    let activities = db.list_activities(10_000).map_err(|e| e.to_string())?;
+    let activity = activities
+        .iter()
+        .find(|a| a.garmin_id == garmin_id)
+        .cloned()
+        .ok_or_else(|| format!("Activity {garmin_id} not found."))?;
+    let now = Utc::now();
+    let activity_start = chrono::DateTime::parse_from_rfc3339(&activity.start_iso)
+        .map(|dt| dt.with_timezone(&Utc))
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(&activity.start_iso, "%Y-%m-%dT%H:%M:%S")
+                .or_else(|_| {
+                    chrono::NaiveDateTime::parse_from_str(
+                        &activity.start_iso,
+                        "%Y-%m-%d %H:%M:%S",
+                    )
+                })
+                .map(|ndt| chrono::DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
+        })
+        .unwrap_or(now);
+    let historical = coach::is_historical_activity(activity_start, now);
+    let scope = if historical {
+        "activity_take_hist_v2"
+    } else {
+        "activity_take_v2"
+    };
+    let cache_key = garmin_id.to_string();
+
+    if !force_refresh.unwrap_or(false) {
+        if let Some(cached) = db
+            .get_scoped_briefing(scope, &cache_key)
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(cached);
+        }
+    }
+
+    let api_key = CredentialStore::read_gemini_key()
+        .ok_or_else(|| "Gemini API key required to generate Activity Take.".to_string())?;
+    let config = store
+        .load_athlete_config()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let days = db.list_days(5_000).map_err(|e| e.to_string())?;
+    let day_key = activity.start_iso.get(..10).unwrap_or("");
+    let morning = days.iter().find(|d| d.date == day_key);
+    let readiness: Option<ReadinessState> = if historical {
+        None
+    } else {
+        store.read_json("readiness_state.json").ok().flatten()
+    };
+    let model_settings = db.load_model_settings().unwrap_or_default();
+
+    let take = coach::generate_activity_take(
+        &api_key,
+        &store,
+        &config,
+        &activity,
+        &activities,
+        morning,
+        readiness.as_ref(),
+        &model_settings,
+        now,
+    )
+    .await?;
+    db.upsert_scoped_briefing(scope, &take)
+        .map_err(|e| e.to_string())?;
+    Ok(take)
+}
+
+#[tauri::command]
 async fn get_night_hrv_readings(date: String) -> Result<NightHrvDetail, String> {
     if CredentialStore::read_garmin_key().is_none() {
         return Ok(NightHrvDetail {
@@ -1729,6 +1807,7 @@ pub fn run() {
             get_cached_health_takes,
             get_or_generate_sleep_take,
             get_or_generate_hrv_take,
+            get_or_generate_activity_take,
             get_night_hrv_readings,
             refresh_today_body_battery,
             get_plan_file,

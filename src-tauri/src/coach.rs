@@ -1606,6 +1606,9 @@ fn parse_iso(raw: &str) -> Option<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
         return Some(dt.with_timezone(&Utc));
     }
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S") {
+        return Some(DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc));
+    }
     if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S") {
         return Some(DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc));
     }
@@ -4746,6 +4749,642 @@ pub async fn generate_health_take(
         model_id: resolved.model_id,
         thinking_level: resolved.thinking_level.as_str().to_string(),
         had_sleep: scope == "sleep_take",
+        generated_at: Utc::now().to_rfc3339(),
+    })
+}
+
+pub const HISTORICAL_ACTIVITY_THRESHOLD_SECS: i64 = 7 * 86_400;
+pub const CONTEMPORANEOUS_PEER_WINDOW_DAYS: i64 = 90;
+
+pub const ACTIVITY_TAKE_INSTRUCTIONS: &str = "\
+You are a warm, witty sports buddy writing a quick take on one of the user's workouts.\n\
+Return valid JSON matching the schema: headline, body, action_cue.\n\
+- headline: one short line (under 8 words, one emoji that fits the sport).\n\
+- body: two short paragraphs (under 80 words total, plain text without markdown or quotes) covering how the session went using the judgement lines and recovery context.\n\
+- action_cue: one concise next-step cue respecting the supplied guardrails.\n\
+Every sentence says something new. Use at most two numbers from the facts. Call the sport by its name in the facts. Never invent anything. No medical advice. Never use em dashes (—).";
+
+pub const HISTORICAL_ACTIVITY_TAKE_INSTRUCTIONS: &str = "\
+You are a warm, witty sports buddy writing a retrospective review of a past workout from the athlete's archive.\n\
+Return valid JSON matching the schema: headline, body, action_cue.\n\
+- headline: one short retrospective line (under 8 words, one emoji that fits the sport).\n\
+- body: two short paragraphs (under 80 words total, plain text without markdown or quotes) analyzing execution, pacing, heart rate, and any contemporaneous baseline (if supplied) or Garmin notes from that day.\n\
+- action_cue: a brief retrospective takeaway about what that historical session showed rather than what to do tomorrow.\n\
+Strictly forbidden: never reference today's fitness, today's readiness or training plan, current injuries or rehab, current shoe caps or rotation rules, and never tell the athlete to rest tomorrow or prescribe a next session.\n\
+Every sentence says something new. Use at most two numbers from the facts. Call the sport by its name in the facts. Never invent anything. No medical advice. Never use em dashes (—).";
+
+pub fn is_historical_activity(activity_start: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    (now - activity_start).num_seconds() > HISTORICAL_ACTIVITY_THRESHOLD_SECS
+}
+
+fn activity_sport_bucket(type_key: &str) -> &'static str {
+    let lower = type_key.trim().to_ascii_lowercase();
+    if lower.contains("run") {
+        "running"
+    } else if lower.contains("cycl") || lower.contains("bik") {
+        "cycling"
+    } else if lower.contains("walk") {
+        "walking"
+    } else if lower.contains("hik") {
+        "hiking"
+    } else if lower.contains("swim") {
+        "swimming"
+    } else if lower.contains("strength") || lower.contains("gym") {
+        "strength"
+    } else {
+        "other"
+    }
+}
+
+fn is_pace_sport(type_key: &str) -> bool {
+    matches!(
+        activity_sport_bucket(type_key),
+        "running" | "walking" | "hiking"
+    )
+}
+
+pub fn contemporaneous_activity_peers<'a>(
+    activity: &ActivityRecord,
+    all_activities: &'a [ActivityRecord],
+) -> Vec<&'a ActivityRecord> {
+    let Some(activity_start) = parse_iso(&activity.start_iso) else {
+        return Vec::new();
+    };
+    let window_start = activity_start - Duration::days(CONTEMPORANEOUS_PEER_WINDOW_DAYS);
+    let bucket = activity_sport_bucket(&activity.type_key);
+
+    let mut peers: Vec<(DateTime<Utc>, &'a ActivityRecord)> = all_activities
+        .iter()
+        .filter_map(|candidate| {
+            if candidate.garmin_id == activity.garmin_id {
+                return None;
+            }
+            if activity_sport_bucket(&candidate.type_key) != bucket {
+                return None;
+            }
+            let dt = parse_iso(&candidate.start_iso)?;
+            if dt >= window_start && dt < activity_start {
+                Some((dt, candidate))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    peers.sort_by(|a, b| b.0.cmp(&a.0));
+    peers.into_iter().take(10).map(|(_, act)| act).collect()
+}
+
+pub fn build_take_system_instruction(
+    store: &SharedStore,
+    config: &AthleteConfig,
+    activities: &[ActivityRecord],
+    readiness: Option<&ReadinessState>,
+    is_historical_activity: bool,
+) -> String {
+    let name = config.specs.display_name.trim();
+    if is_historical_activity {
+        let greeting = if name.is_empty() {
+            "You are a personal training assistant inside Splits Coach reviewing an archived workout. Use metric units (km, min/km, bpm, kg)."
+                .to_string()
+        } else {
+            format!(
+                "You are {name}'s training assistant inside Splits Coach reviewing an archived workout. Address the athlete as {name} and use metric units (km, min/km, bpm, kg)."
+            )
+        };
+        return format!(
+            "{greeting}\n\
+            Archival review rules:\n\
+            - Review this historical workout strictly on its own day's telemetry, Garmin notes, and contemporaneous baseline (if supplied).\n\
+            - Strictly forbidden: never reference today's fitness, readiness_state.json, plan.json, RECENT SYNCED ACTIVITIES, COACH_PROFILE.md, TRAINING_PLAN.md, current injuries or rehab protocols, or current shoe rotation caps, and never tell the athlete to rest tomorrow or prescribe a future session.\n\
+            - Distinguish measured observations from uncertainty. Do not invent diagnoses, causal physiological claims, or numbers not present in the facts.\n\
+            - Never use em dashes (—). Keep output concise and return valid JSON matching the schema: headline, body, action_cue."
+        );
+    }
+
+    let greeting = if name.is_empty() {
+        "You are a personal training-planning assistant inside Splits Coach. Use metric units (km, min/km, bpm, kg)."
+            .to_string()
+    } else {
+        format!(
+            "You are {name}'s training-planning assistant inside Splits Coach. Address the athlete as {name} and use metric units (km, min/km, bpm, kg)."
+        )
+    };
+
+    let mut sections = vec![
+        format!(
+            "{greeting}\n\
+            Authoritative rules:\n\
+            - Follow the configured athlete guardrails and any live COACH_PROFILE.md, TRAINING_PLAN.md, and plan.json constraints below.\n\
+            - Never override an authoritative gatekeeper hard block or running prohibition.\n\
+            - Distinguish measured observations, configured rules, and uncertainty. Do not invent diagnoses or numbers not present in the facts.\n\
+            - Never use em dashes (—). Keep output concise and return valid JSON matching the schema: headline, body, action_cue."
+        ),
+        format!(
+            "=== ATHLETE CONFIG (athlete_config.json) ===\n{}",
+            config.static_prompt_summary()
+        ),
+    ];
+
+    if let Ok(Some(profile_md)) = store.read_text("COACH_PROFILE.md") {
+        let trimmed = profile_md.trim();
+        if !trimmed.is_empty() {
+            sections.push(format!("=== COACH_PROFILE.md ===\n{trimmed}"));
+        }
+    }
+    if let Ok(Some(plan_md)) = store.read_text("TRAINING_PLAN.md") {
+        let trimmed = plan_md.trim();
+        if !trimmed.is_empty() {
+            sections.push(format!("=== TRAINING_PLAN.md ===\n{trimmed}"));
+        }
+    }
+    if let Ok(Some(plan)) = store.read_json::<PlanFile>("plan.json") {
+        let session_lines: Vec<String> = plan
+            .sessions
+            .iter()
+            .take(6)
+            .map(|s| {
+                format!(
+                    "- {}: {:?} | dur {:.0}-{:.0} min | dist {:.1}-{:.1} km | HR <{} bpm | shoes: {}",
+                    s.date,
+                    s.session_type,
+                    s.target.duration_min[0],
+                    s.target.duration_min[1],
+                    s.target.distance_km[0],
+                    s.target.distance_km[1],
+                    s.hr_cap_bpm,
+                    s.shoe_constraints.join(", ")
+                )
+            })
+            .collect();
+        sections.push(format!(
+            "=== plan.json ===\nstatus={:?} covers={}..{} phase={} max_weekly_km={:.1} max_single_run_km={:.1} min_hours_between_runs={:.1}\n{}",
+            plan.status,
+            plan.covers.from,
+            plan.covers.to,
+            plan.envelope.mesocycle_phase,
+            plan.envelope.max_weekly_km,
+            plan.envelope.max_single_run_km,
+            plan.envelope.min_hours_between_runs,
+            session_lines.join("\n")
+        ));
+    }
+
+    if !activities.is_empty() {
+        let mut sorted: Vec<&ActivityRecord> = activities.iter().collect();
+        sorted.sort_by(|a, b| b.start_iso.cmp(&a.start_iso));
+        let recent_lines: Vec<String> = sorted
+            .into_iter()
+            .take(5)
+            .map(|a| {
+                let date = a.start_iso.get(..10).unwrap_or(a.start_iso.as_str());
+                let km = a.distance_km();
+                let dur = if a.moving_duration_sec > 0.0 {
+                    a.moving_duration_sec
+                } else {
+                    a.duration_sec
+                };
+                let hr = a
+                    .average_hr
+                    .map(|h| format!(", avg HR {} bpm", h.round() as i32))
+                    .unwrap_or_default();
+                let shoe = a
+                    .shoe_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| format!(", shoe {s}"))
+                    .unwrap_or_default();
+                format!(
+                    "- {date} ({}) {:.2} km in {}{hr}{shoe}",
+                    a.type_key,
+                    km,
+                    format_duration(dur)
+                )
+            })
+            .collect();
+        sections.push(format!(
+            "=== RECENT SYNCED ACTIVITIES (LAST 5) ===\n{}",
+            recent_lines.join("\n")
+        ));
+    }
+
+    let resolved_readiness = readiness.cloned().or_else(|| {
+        store
+            .read_json::<ReadinessState>("readiness_state.json")
+            .ok()
+            .flatten()
+    });
+    if let Some(r) = resolved_readiness {
+        let status_label = if r.gatekeeper.run_permitted {
+            "RUN_PERMITTED"
+        } else {
+            "REST / HARD BLOCKED"
+        };
+        let blocks = if r.gatekeeper.hard_blocks.is_empty() {
+            "none".to_string()
+        } else {
+            r.gatekeeper.hard_blocks.join("; ")
+        };
+        sections.push(format!(
+            "=== LIVE READINESS & GATEKEEPER (readiness_state.json) ===\ndate={} status={} decision={} hr_ceiling={} bpm hard_blocks={}",
+            r.date, status_label, r.prescription_summary.decision, r.prescription_summary.hr_ceiling_bpm, blocks
+        ));
+    }
+
+    sections.join("\n\n")
+}
+
+pub fn build_activity_take_facts(
+    activity: &ActivityRecord,
+    all_activities: &[ActivityRecord],
+    morning: Option<&DayRecord>,
+    config: &AthleteConfig,
+    readiness: Option<&ReadinessState>,
+    now: DateTime<Utc>,
+) -> String {
+    let activity_start = parse_iso(&activity.start_iso).unwrap_or(now);
+    let historical = is_historical_activity(activity_start, now);
+    let mut lines: Vec<String> = Vec::new();
+
+    if historical {
+        lines.push(format!(
+            "Archival review: this workout occurred on {} (more than 7 days ago). Review it strictly in its historical context.",
+            activity_start.format("%B %-d, %Y")
+        ));
+    }
+
+    let sport_label = activity.type_key.replace('_', " ");
+    let title_suffix = if activity.name.trim().is_empty() {
+        String::new()
+    } else {
+        format!(", named \"{}\"", activity.name.trim())
+    };
+    lines.push(format!(
+        "Workout: {} on {}{title_suffix}",
+        sport_label,
+        activity_start.format("%A, %B %-d %H:%M")
+    ));
+
+    let distance_km = activity.distance_km();
+    let pace_like = is_pace_sport(&activity.type_key);
+    let moving_sec = if activity.moving_duration_sec > 0.0 {
+        activity.moving_duration_sec
+    } else {
+        activity.duration_sec
+    };
+    if distance_km > 0.05 {
+        lines.push(format!("Distance: {distance_km:.2} km"));
+    }
+    lines.push(format!(
+        "Moving time: {} (elapsed {})",
+        format_duration(moving_sec),
+        format_duration(activity.duration_sec)
+    ));
+    if pace_like && distance_km > 0.1 && moving_sec > 0.0 {
+        let sec_per_km = (moving_sec / distance_km).round() as i32;
+        lines.push(format!(
+            "Average pace: {}/km",
+            AthleteConfig::format_pace(sec_per_km)
+        ));
+    }
+    if activity.elevation_gain_m > 0.0 {
+        lines.push(format!("Climb: {:.0} m", activity.elevation_gain_m));
+    }
+    if let Some(hr) = activity.average_hr {
+        let max_hr = activity.max_hr.unwrap_or(hr);
+        lines.push(format!(
+            "Heart rate: average {} bpm, max {} bpm",
+            hr.round() as i32,
+            max_hr.round() as i32
+        ));
+    }
+    if pace_like {
+        if let Some(cadence) = activity.cadence_spm {
+            lines.push(format!("Cadence: {} spm", cadence.round() as i32));
+        }
+    }
+    if let Some(load) = activity.training_load {
+        lines.push(format!("Training load: {:.0}", load));
+    }
+    if let Some(notes) = activity.normalized_notes() {
+        lines.push(format!("Athlete Garmin Connect notes: {notes}"));
+    }
+
+    let peers = contemporaneous_activity_peers(activity, all_activities);
+    if peers.len() >= 3 {
+        let avg_dist_km = peers.iter().map(|p| p.distance_km()).sum::<f64>() / peers.len() as f64;
+        let peer_secs: Vec<f64> = peers
+            .iter()
+            .map(|p| {
+                if p.moving_duration_sec > 0.0 {
+                    p.moving_duration_sec
+                } else {
+                    p.duration_sec
+                }
+            })
+            .collect();
+        let avg_sec = peer_secs.iter().sum::<f64>() / peers.len() as f64;
+        let peer_paces: Vec<f64> = peers
+            .iter()
+            .filter_map(|p| {
+                let km = p.distance_km();
+                let dur = if p.moving_duration_sec > 0.0 {
+                    p.moving_duration_sec
+                } else {
+                    p.duration_sec
+                };
+                if km > 0.1 && dur > 0.0 {
+                    Some(dur / km)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let peer_hrs: Vec<f64> = peers.iter().filter_map(|p| p.average_hr).collect();
+
+        let mut avg_line = if distance_km > 0.05 {
+            format!(
+                "Their previous {} {} sessions averaged {avg_dist_km:.2} km",
+                peers.len(),
+                sport_label
+            )
+        } else {
+            format!(
+                "Their previous {} {} sessions averaged {}",
+                peers.len(),
+                sport_label,
+                format_duration(avg_sec)
+            )
+        };
+        if pace_like && !peer_paces.is_empty() {
+            let mean_pace = (peer_paces.iter().sum::<f64>() / peer_paces.len() as f64).round() as i32;
+            avg_line.push_str(&format!(" at {}/km", AthleteConfig::format_pace(mean_pace)));
+        }
+        if !peer_hrs.is_empty() {
+            let mean_hr = (peer_hrs.iter().sum::<f64>() / peer_hrs.len() as f64).round() as i32;
+            avg_line.push_str(&format!(", average heart rate {mean_hr} bpm"));
+        }
+        lines.push(format!("{avg_line}."));
+
+        let mut effort_parts: Vec<String> = Vec::new();
+        if pace_like && distance_km > 0.1 && moving_sec > 0.0 && !peer_paces.is_empty() {
+            let act_pace = moving_sec / distance_km;
+            let mean_pace = peer_paces.iter().sum::<f64>() / peer_paces.len() as f64;
+            let diff = (act_pace - mean_pace).round() as i32;
+            if diff.abs() < 8 {
+                effort_parts.push("about their usual pace".to_string());
+            } else if diff < 0 {
+                effort_parts.push(format!("{} s/km faster than their usual pace", -diff));
+            } else {
+                effort_parts.push(format!("{diff} s/km slower than their usual pace"));
+            }
+        }
+        if let Some(hr) = activity.average_hr {
+            if !peer_hrs.is_empty() {
+                let mean_hr = peer_hrs.iter().sum::<f64>() / peer_hrs.len() as f64;
+                let diff = (hr - mean_hr).round() as i32;
+                if diff.abs() < 4 {
+                    effort_parts.push("at their usual heart rate".to_string());
+                } else if diff > 0 {
+                    effort_parts.push(format!("at a heart rate {diff} bpm above their usual"));
+                } else {
+                    effort_parts.push(format!("at a heart rate {} bpm below their usual", -diff));
+                }
+            }
+        }
+        let ratio = moving_sec / avg_sec.max(1.0);
+        if ratio > 1.3 {
+            effort_parts.push("longer than usual".to_string());
+        } else if ratio < 0.7 {
+            effort_parts.push("shorter than usual".to_string());
+        }
+        if !effort_parts.is_empty() {
+            lines.push(format!(
+                "Effort compared with usual: {}.",
+                effort_parts.join(", ")
+            ));
+        }
+    }
+
+    if let Some(day) = morning {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(s) = day.sleep_seconds.or(day.sleep_duration_sec).filter(|&v| v > 0) {
+            let score_suffix = day
+                .sleep_score
+                .map(|sc| format!(" (sleep score {sc})"))
+                .unwrap_or_default();
+            parts.push(format!(
+                "slept {}{score_suffix}",
+                format_hours_minutes_text(s)
+            ));
+        }
+        if let Some(hrv) = day.hrv_last_night {
+            let status_suffix = day
+                .hrv_status
+                .as_deref()
+                .map(|st| format!(", status {}", st.to_lowercase()))
+                .unwrap_or_default();
+            parts.push(format!("overnight HRV {hrv} ms{status_suffix}"));
+        }
+        if let Some(bb) = day.body_battery_high {
+            parts.push(format!("energy level (0 to 100) peaked at {bb}"));
+        }
+        if let Some(rhr) = day.resting_hr {
+            parts.push(format!("resting heart rate {rhr}"));
+        }
+        if !parts.is_empty() {
+            lines.push(format!("That day: {}.", parts.join("; ")));
+        }
+    }
+
+    if !historical {
+        let load = activity.training_load.unwrap_or(0.0);
+        let next = if load >= 120.0 || moving_sec >= 5400.0 {
+            "That was a big session: make the next day easy or a rest day."
+        } else if load >= 60.0 || moving_sec >= 3000.0 {
+            "A solid workout: an easy day next lets it sink in."
+        } else if load > 0.0 {
+            "Light enough that a normal training day can follow."
+        } else {
+            "Keep the next session easy if the legs feel heavy."
+        };
+        lines.push(format!("Suggestion for what's next: {next}"));
+
+        let seven_ago = now - Duration::days(7);
+        let rolling_7d_km: f64 = all_activities
+            .iter()
+            .filter(|a| {
+                activity_sport_bucket(&a.type_key) == "running"
+                    && parse_iso(&a.start_iso).map_or(false, |dt| dt >= seven_ago && dt <= now)
+            })
+            .map(|a| a.distance_km())
+            .sum();
+        let mut gate_line = format!(
+            "Local athlete constraint check: rolling 7-day running volume {rolling_7d_km:.2} km"
+        );
+        if let Some(ceiling) = config.medical.easy_hr_ceiling_bpm.or(config.specs.vt1_ceiling_bpm) {
+            gate_line.push_str(&format!(", easy HR ceiling {ceiling} bpm"));
+        }
+        if let Some(r) = readiness {
+            gate_line.push_str(&format!(
+                ", live readiness={} (HR ceiling {} bpm)",
+                r.prescription_summary.decision, r.prescription_summary.hr_ceiling_bpm
+            ));
+        }
+        lines.push(format!("{gate_line}."));
+    }
+
+    lines.push(format!(
+        "The sport is {}. Call it exactly that.",
+        sport_label.to_lowercase()
+    ));
+    lines.join("\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_activity_take(
+    api_key: &str,
+    store: &SharedStore,
+    config: &AthleteConfig,
+    activity: &ActivityRecord,
+    all_activities: &[ActivityRecord],
+    morning: Option<&DayRecord>,
+    readiness: Option<&ReadinessState>,
+    model_settings: &ModelSettings,
+    now: DateTime<Utc>,
+) -> Result<DailyBriefingRecord, String> {
+    let resolved = resolve_model(ModelScope::Background, model_settings);
+    let activity_start = parse_iso(&activity.start_iso).unwrap_or(now);
+    let historical = is_historical_activity(activity_start, now);
+    let sys_instruction = build_take_system_instruction(
+        store,
+        config,
+        all_activities,
+        readiness,
+        historical,
+    );
+    let card_instructions = if historical {
+        HISTORICAL_ACTIVITY_TAKE_INSTRUCTIONS
+    } else {
+        ACTIVITY_TAKE_INSTRUCTIONS
+    };
+    let facts = build_activity_take_facts(
+        activity,
+        all_activities,
+        morning,
+        config,
+        readiness,
+        now,
+    );
+
+    #[allow(unused_mut)]
+    let mut sys_parts = vec![sys_instruction, card_instructions.to_string()];
+    #[cfg(feature = "beta-coach")]
+    sys_parts.push(
+        "BETA COACH PERSONA DIRECTIVE: Keep every physiological metric 100% accurate while adding dry, deadpan wit."
+            .to_string(),
+    );
+
+    let endpoint = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+        resolved.model_id
+    );
+    let body = json!({
+        "systemInstruction": { "parts": [{ "text": sys_parts.join("\n\n") }] },
+        "contents": [{ "role": "user", "parts": [{ "text": facts }] }],
+        "generationConfig": {
+            "temperature": 0.4,
+            "maxOutputTokens": 2048,
+            "thinkingConfig": { "thinkingLevel": resolved.thinking_level.as_str() },
+            "responseMimeType": "application/json",
+            "responseSchema": {
+                "type": "OBJECT",
+                "properties": {
+                    "headline": { "type": "STRING" },
+                    "body": { "type": "STRING" },
+                    "action_cue": { "type": "STRING" }
+                },
+                "required": ["headline", "body", "action_cue"]
+            }
+        }
+    });
+
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .post(&endpoint)
+        .header("x-goog-api-key", api_key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+
+    if !resp.status().is_success() {
+        let code = resp.status();
+        if code.as_u16() == 429 {
+            return Err("Gemini rate limit reached (HTTP 429). Please wait a moment before trying again.".to_string());
+        }
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("Gemini API error ({code}): {text}"));
+    }
+
+    let envelope: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to decode Gemini response: {e}"))?;
+
+    if let Some(usage) = envelope.get("usageMetadata") {
+        let entry = parse_usage_metadata(
+            usage,
+            "TAKE",
+            &resolved.model_id,
+            envelope["candidates"][0]["finishReason"]
+                .as_str()
+                .unwrap_or("STOP"),
+        );
+        let _ = store.append_usage_log(&entry);
+    }
+
+    let parts = envelope["candidates"][0]["content"]["parts"]
+        .as_array()
+        .ok_or_else(|| "Gemini returned no candidate parts.".to_string())?;
+    let raw_text = parts
+        .iter()
+        .filter(|p| p["thought"].as_bool() != Some(true))
+        .filter_map(|p| p["text"].as_str())
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .ok_or_else(|| "Gemini returned empty text.".to_string())?;
+
+    let mut clean = raw_text.trim();
+    if let Some(rest) = clean.strip_prefix("```json") {
+        clean = rest.trim();
+    } else if let Some(rest) = clean.strip_prefix("```") {
+        clean = rest.trim();
+    }
+    if let Some(rest) = clean.strip_suffix("```") {
+        clean = rest.trim();
+    }
+
+    let parsed: Value = serde_json::from_str(clean)
+        .map_err(|e| format!("Failed to parse structured activity take JSON: {e}"))?;
+
+    let headline = without_dashes(parsed["headline"].as_str().unwrap_or("Workout take").trim());
+    let body_text = without_dashes(parsed["body"].as_str().unwrap_or("").trim());
+    let action_cue = without_dashes(parsed["action_cue"].as_str().unwrap_or("").trim());
+
+    Ok(DailyBriefingRecord {
+        date: activity.garmin_id.to_string(),
+        headline,
+        body: body_text,
+        action_cue,
+        model_id: resolved.model_id,
+        thinking_level: resolved.thinking_level.as_str().to_string(),
+        had_sleep: morning
+            .and_then(|d| d.sleep_seconds.or(d.sleep_duration_sec))
+            .map_or(false, |s| s > 0),
         generated_at: Utc::now().to_rfc3339(),
     })
 }

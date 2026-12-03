@@ -10,6 +10,8 @@ use splits_win_lib::coach::{
     hydrate_profile_from_proposal_with_weight_guard, parse_usage_metadata, replacing_section,
     slice_fit_track_by_km, starter_coach_profile_markdown, starter_plan_file,
     starter_training_plan_markdown, without_dashes, CoachPacketBuilder,
+    build_activity_take_facts, build_take_system_instruction, contemporaneous_activity_peers,
+    is_historical_activity,
 };
 use splits_win_lib::reconcile_scale_weights_and_config;
 use splits_win_lib::forensic_extractor::extract_forensic_telemetry;
@@ -5164,4 +5166,270 @@ fn test_crosstraining_block_impact_and_trail_pace_floor_exemption() {
     let flat_comp = compute_activity_compliance(&flat_road, Some(&trail_splits), &cfg);
     assert!(flat_comp.get("is_trail_or_hilly").is_none());
     assert_eq!(flat_comp["pace_floor_violations_count"].as_u64(), Some(2));
+}
+
+fn make_take_test_activity(
+    garmin_id: i64,
+    name: &str,
+    start: chrono::DateTime<Utc>,
+    distance_m: f64,
+    moving_sec: f64,
+    avg_hr: Option<f64>,
+) -> ActivityRecord {
+    ActivityRecord {
+        garmin_id,
+        name: name.to_string(),
+        type_key: "running".to_string(),
+        start_iso: start.to_rfc3339(),
+        distance_m,
+        duration_sec: moving_sec,
+        moving_duration_sec: moving_sec,
+        elevation_gain_m: 15.0,
+        average_hr: avg_hr,
+        max_hr: avg_hr.map(|h| h + 12.0),
+        cadence_spm: Some(174.0),
+        training_load: Some(85.0),
+        shoe_name: Some("Superblast 3".to_string()),
+        is_hyrox: None,
+        post_run_context: None,
+        fit_temp_source: None,
+        garmin_notes: None,
+        is_pr: None,
+        start_latitude: None,
+        start_longitude: None,
+    }
+}
+
+fn seed_take_test_store(dir: &std::path::Path, now: chrono::DateTime<Utc>) -> (SharedStore, AthleteConfig, ReadinessState, ActivityRecord) {
+    let store = SharedStore::new(Some(dir.to_path_buf())).unwrap();
+    let mut cfg = AthleteConfig::default();
+    cfg.specs.display_name = "Alex".to_string();
+    cfg.medical.conditions_and_notes = "Sesamoid rehab protocol — zero pain tolerance".to_string();
+    cfg.medical.enforce_easy_hr_ceiling = true;
+    cfg.medical.easy_hr_ceiling_bpm = Some(133);
+    cfg.medical.enforce_pace_floor = true;
+    cfg.medical.min_pace_sec_per_km = Some(390);
+    store.save_athlete_config(&cfg).unwrap();
+
+    store
+        .write_text_atomic("COACH_PROFILE.md", "# COACH_PROFILE.md\nShoes: Superblast 3, Vomero 18 only.")
+        .unwrap();
+    store
+        .write_text_atomic("TRAINING_PLAN.md", "# TRAINING_PLAN.md\nRest tomorrow, check for zero sesamoid pain.")
+        .unwrap();
+
+    let plan = PlanFile {
+        version: 1,
+        revision: 1,
+        updated_at: now.to_rfc3339(),
+        updated_by: "splits-coach".to_string(),
+        covers: PlanDateRange {
+            from: "2026-12-01".to_string(),
+            to: "2026-12-07".to_string(),
+        },
+        status: PlanStatus::Provisional,
+        envelope: PlanEnvelope {
+            max_weekly_km: 12.0,
+            max_single_run_km: 4.0,
+            mesocycle_phase: "sesamoid_return".to_string(),
+            min_hours_between_runs: 48.0,
+            walk_hr_cap_bpm: Some(115),
+        },
+        sessions: vec![PlanSession {
+            id: "2026-12-02-rw".to_string(),
+            date: "2026-12-02".to_string(),
+            session_type: RunTypology::RunWalkReentry,
+            target: PlanTargetRange {
+                duration_min: vec![20.0, 25.0],
+                distance_km: vec![2.5, 3.5],
+            },
+            hr_cap_bpm: 133,
+            shoe_constraints: vec!["Superblast 3".to_string()],
+            alternatives: Vec::new(),
+            modality: None,
+            purpose: None,
+            rpe_cap: None,
+        }],
+    };
+    store.write_json_atomic("plan.json", &plan).unwrap();
+
+    let readiness = ReadinessState {
+        version: 1,
+        updated_at: now.to_rfc3339(),
+        updated_by: "splits-win-engine".to_string(),
+        date: "2026-12-02".to_string(),
+        gatekeeper: ReadinessGatekeeper {
+            run_permitted: false,
+            hard_blocks: vec!["SESAMOID_REST_DAY: Rest tomorrow, check for zero sesamoid pain.".to_string()],
+            caution_flags: Vec::new(),
+            hours_since_last_run: 24.0,
+            rolling_7d_km: 3.5,
+            rolling_7d_runs: 1,
+            remaining_weekly_budget_km: 8.5,
+            effective_today_max_km: 0.0,
+            rolling_7d_xt_mins: None,
+            rolling_7d_systemic_load: None,
+            hours_since_last_heavy_xt: None,
+        },
+        plan_context: ReadinessPlanContext {
+            source: "plan.json".to_string(),
+            revision: 1,
+            mesocycle_phase: "sesamoid_return".to_string(),
+            walk_hr_cap_bpm: 115,
+            today_planned_session: None,
+        },
+        shoe_eligibility: ReadinessShoeEligibility {
+            source: Some("synced".to_string()),
+            revision: Some(1),
+            eligible_run_shoes: vec!["Superblast 3".to_string()],
+            gated_shoes: Vec::new(),
+            blocked_shoes: vec!["Tempo Shoe".to_string()],
+            non_run_footwear: Vec::new(),
+            plan_shoe_constraints: vec!["Superblast 3".to_string()],
+        },
+        telemetry_provenance: TelemetryProvenance {
+            source: "garmin".to_string(),
+            date: "2026-12-02".to_string(),
+            rhr_baseline_bpm: Some(52),
+            rhr_baseline_source: Some("rolling_30d_median".to_string()),
+        },
+        prescription_summary: PrescriptionSummary {
+            decision: "REST".to_string(),
+            distance_km: 0.0,
+            duration_mins: 0,
+            shoe_platform: "Superblast 3".to_string(),
+            hr_ceiling_bpm: 133,
+        },
+    };
+    store.write_json_atomic("readiness_state.json", &readiness).unwrap();
+
+    let recent_2026 = make_take_test_activity(
+        9901,
+        "2026 Re-entry",
+        now - Duration::days(2),
+        3500.0,
+        1500.0,
+        Some(128.0),
+    );
+    (store, cfg, readiness, recent_2026)
+}
+
+#[test]
+fn historical_activity_2023_facts_and_system_instruction_omit_present_day_context() {
+    let dir = make_temp_dir("hist-take-2023");
+    let now = Utc.with_ymd_and_hms(2026, 12, 2, 10, 0, 0).unwrap();
+    let run_2023_dt = Utc.with_ymd_and_hms(2023, 6, 15, 7, 30, 0).unwrap();
+    let (store, cfg, readiness, recent_2026) = seed_take_test_store(&dir, now);
+
+    let run_2023 = make_take_test_activity(
+        20230615,
+        "2023 Summer 10K",
+        run_2023_dt,
+        10_000.0,
+        3000.0,
+        Some(152.0),
+    );
+    assert!(is_historical_activity(run_2023_dt, now));
+
+    let all = vec![run_2023.clone(), recent_2026];
+    let facts = build_activity_take_facts(&run_2023, &all, None, &cfg, Some(&readiness), now);
+    assert!(facts.contains("Archival review:"));
+    assert!(!facts.contains("Suggestion for what's next"));
+    assert!(!facts.contains("Local athlete constraint check"));
+    assert!(!facts.contains("Rest tomorrow"));
+    assert!(!facts.contains("SESAMOID_REST_DAY"));
+
+    let sys = build_take_system_instruction(&store, &cfg, &all, Some(&readiness), true);
+    assert!(sys.contains("Alex"));
+    assert!(sys.contains("metric"));
+    assert!(!sys.contains("=== LIVE READINESS & GATEKEEPER"));
+    assert!(!sys.contains("=== plan.json ==="));
+    assert!(!sys.contains("=== RECENT SYNCED ACTIVITIES"));
+    assert!(!sys.contains("=== COACH_PROFILE.md ==="));
+    assert!(!sys.contains("=== TRAINING_PLAN.md ==="));
+    assert!(!sys.contains("Superblast"));
+    assert!(!sys.contains("Sesamoid rehab protocol"));
+    assert!(!sys.contains("Rest tomorrow"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn historical_activity_2023_contemporaneous_90d_baseline_excludes_2026_and_omits_when_sparse() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 2, 10, 0, 0).unwrap();
+    let target_dt = Utc.with_ymd_and_hms(2023, 6, 15, 7, 30, 0).unwrap();
+    let cfg = AthleteConfig::default();
+
+    let target = make_take_test_activity(100, "Target 2023", target_dt, 10_000.0, 3000.0, Some(150.0));
+    let peer1 = make_take_test_activity(101, "Peer 1", target_dt - Duration::days(5), 10_000.0, 3200.0, Some(140.0));
+    let peer2 = make_take_test_activity(102, "Peer 2", target_dt - Duration::days(20), 10_000.0, 3200.0, Some(140.0));
+    let peer3 = make_take_test_activity(103, "Peer 3", target_dt - Duration::days(60), 10_000.0, 3200.0, Some(140.0));
+
+    let mut all = vec![target.clone(), peer3, peer1.clone(), peer2.clone()];
+    for i in 1..=5 {
+        all.push(make_take_test_activity(
+            200 + i,
+            "Stale Jan 2023",
+            target_dt - Duration::days(120 + i),
+            10_000.0,
+            2400.0,
+            Some(175.0),
+        ));
+        all.push(make_take_test_activity(
+            300 + i,
+            "Recent 2026",
+            now - Duration::days(i),
+            3000.0,
+            1260.0,
+            Some(120.0),
+        ));
+    }
+
+    let peers = contemporaneous_activity_peers(&target, &all);
+    let peer_ids: Vec<i64> = peers.iter().map(|p| p.garmin_id).collect();
+    assert_eq!(peer_ids, vec![101, 102, 103]);
+
+    let facts = build_activity_take_facts(&target, &all, None, &cfg, None, now);
+    assert!(facts.contains("Their previous 3 running sessions averaged"));
+    assert!(facts.contains("average heart rate 140 bpm"));
+    assert!(facts.contains("20 s/km faster than their usual pace"));
+    assert!(facts.contains("heart rate 10 bpm above their usual"));
+
+    // Only 2 contemporaneous peers + 5 runs from 2026 + 5 stale runs -> omit baseline lines
+    let sparse_all: Vec<ActivityRecord> = all.into_iter().filter(|a| a.garmin_id != 103).collect();
+    let sparse_facts = build_activity_take_facts(&target, &sparse_all, None, &cfg, None, now);
+    assert!(!sparse_facts.contains("Their previous "));
+    assert!(!sparse_facts.contains("Effort compared with usual:"));
+}
+
+#[test]
+fn recent_activity_yesterday_includes_live_readiness_and_next_day_guidance() {
+    let dir = make_temp_dir("recent-take-yesterday");
+    let now = Utc.with_ymd_and_hms(2026, 12, 2, 10, 0, 0).unwrap();
+    let yesterday_dt = now - Duration::hours(24);
+    let (store, cfg, readiness, _) = seed_take_test_store(&dir, now);
+
+    let yesterday_run = make_take_test_activity(
+        20261201,
+        "Yesterday Re-entry",
+        yesterday_dt,
+        3500.0,
+        1500.0,
+        Some(130.0),
+    );
+    assert!(!is_historical_activity(yesterday_dt, now));
+
+    let all = vec![yesterday_run.clone()];
+    let facts = build_activity_take_facts(&yesterday_run, &all, None, &cfg, Some(&readiness), now);
+    assert!(!facts.contains("Archival review:"));
+    assert!(facts.contains("Suggestion for what's next:"));
+    assert!(facts.contains("Local athlete constraint check:"));
+    assert!(facts.contains("live readiness=REST"));
+
+    let sys = build_take_system_instruction(&store, &cfg, &all, Some(&readiness), false);
+    assert!(sys.contains("=== plan.json ==="));
+    assert!(sys.contains("=== LIVE READINESS & GATEKEEPER (readiness_state.json) ==="));
+    assert!(sys.contains("=== RECENT SYNCED ACTIVITIES (LAST 5) ==="));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
