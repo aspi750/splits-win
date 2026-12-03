@@ -49,3 +49,9 @@ tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 keyring = "3"
 open = "5"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true

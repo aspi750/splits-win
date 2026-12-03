@@ -3,6 +3,7 @@ import react from "@vitejs/plugin-react";
 
 export default defineConfig({
   base: "./",
+  envPrefix: ["VITE_", "TAURI_ENV_"],
   plugins: [react()],
   clearScreen: false,
   server: {

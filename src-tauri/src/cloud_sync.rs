@@ -16,8 +16,15 @@ pub const DRIVE_APPDATA_SCOPE: &str = "https://www.googleapis.com/auth/drive.app
 pub const API_KEYS_FILENAME: &str = "api_keys.json";
 pub const DEFAULT_DESKTOP_GOOGLE_CLIENT_ID: &str =
     "973226741772-reh5493nsk5coku698les1c0jbpcrr0r.apps.googleusercontent.com";
-pub const DEFAULT_ANDROID_GOOGLE_CLIENT_ID: &str =
+pub const DEFAULT_ANDROID_DEBUG_GOOGLE_CLIENT_ID: &str =
     "973226741772-je4f4t8eq7ietfc2m8dtq1e8spj76nub.apps.googleusercontent.com";
+pub const DEFAULT_ANDROID_RELEASE_GOOGLE_CLIENT_ID: &str =
+    "973226741772-5he1o4j3fbmanaqe2p1bkfl9qhcrocl0.apps.googleusercontent.com";
+
+#[cfg(all(target_os = "android", not(debug_assertions)))]
+pub const DEFAULT_ANDROID_GOOGLE_CLIENT_ID: &str = DEFAULT_ANDROID_RELEASE_GOOGLE_CLIENT_ID;
+#[cfg(not(all(target_os = "android", not(debug_assertions))))]
+pub const DEFAULT_ANDROID_GOOGLE_CLIENT_ID: &str = DEFAULT_ANDROID_DEBUG_GOOGLE_CLIENT_ID;
 
 fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
@@ -409,7 +416,7 @@ impl Drop for MobileOAuthCleanupGuard {
     }
 }
 
-pub fn reversed_client_id_redirect_uri(client_id: &str) -> Result<String, String> {
+pub fn reversed_client_id_scheme(client_id: &str) -> Result<String, String> {
     let trimmed = client_id.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace()) {
         return Err("Enter a valid Google OAuth Client ID.".to_string());
@@ -419,7 +426,11 @@ pub fn reversed_client_id_redirect_uri(client_id: &str) -> Result<String, String
         return Err("Google OAuth Client ID must contain dot-separated segments.".to_string());
     }
     let reversed: Vec<&str> = segments.into_iter().rev().collect();
-    Ok(format!("{}:/oauth2redirect", reversed.join(".")))
+    Ok(reversed.join("."))
+}
+
+pub fn reversed_client_id_redirect_uri(client_id: &str) -> Result<String, String> {
+    Ok(format!("{}:/oauth2redirect", reversed_client_id_scheme(client_id)?))
 }
 
 pub fn parse_oauth_redirect_url(redirect_url: &str, expected_state: &str) -> Result<String, String> {

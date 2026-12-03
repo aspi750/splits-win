@@ -9,3 +9,7 @@ src-tauri/gen/android/build/
 src-tauri/gen/android/app/build/
 src-tauri/gen/android/local.properties
 src-tauri/gen/android/app/src/main/jniLibs/
+
+# Release signing secrets
+keystore.properties
+*.jks

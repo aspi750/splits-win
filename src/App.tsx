@@ -556,11 +556,17 @@ export default function App() {
   const activitiesSentinelRef = useRef<HTMLDivElement | null>(null);
   const activeCoachTurnRef = useRef(0);
   const coachBusyTurnRef = useRef<number | null>(null);
-  const ANDROID_DEFAULT_GOOGLE_CLIENT_ID =
+  const ANDROID_DEBUG_GOOGLE_CLIENT_ID =
     "973226741772-je4f4t8eq7ietfc2m8dtq1e8spj76nub.apps.googleusercontent.com";
+  const ANDROID_RELEASE_GOOGLE_CLIENT_ID =
+    "973226741772-5he1o4j3fbmanaqe2p1bkfl9qhcrocl0.apps.googleusercontent.com";
+  const ANDROID_BUILD_DEFAULT_GOOGLE_CLIENT_ID =
+    import.meta.env.DEV || import.meta.env.TAURI_ENV_DEBUG === "true"
+      ? ANDROID_DEBUG_GOOGLE_CLIENT_ID
+      : ANDROID_RELEASE_GOOGLE_CLIENT_ID;
   const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus | null>(null);
   const [googleClientIdInput, setGoogleClientIdInput] = useState(() =>
-    isMobilePlatform ? ANDROID_DEFAULT_GOOGLE_CLIENT_ID : ""
+    isMobilePlatform ? ANDROID_BUILD_DEFAULT_GOOGLE_CLIENT_ID : ""
   );
   const [googleClientSecretInput, setGoogleClientSecretInput] = useState("");
   const [cloudSyncBusy, setCloudSyncBusy] = useState(false);
@@ -648,9 +654,21 @@ export default function App() {
         const csStatus = await invoke<CloudSyncStatus>("get_cloud_sync_status");
         setCloudSyncStatus(csStatus);
         if (csStatus.client_id) {
-          setGoogleClientIdInput((prev) => (prev.trim() ? prev : csStatus.client_id ?? ""));
+          setGoogleClientIdInput((prev) => {
+            const trimmed = prev.trim();
+            if (
+              !trimmed ||
+              trimmed === ANDROID_DEBUG_GOOGLE_CLIENT_ID ||
+              trimmed === ANDROID_RELEASE_GOOGLE_CLIENT_ID
+            ) {
+              return csStatus.client_id ?? "";
+            }
+            return prev;
+          });
         } else if (isMobilePlatform) {
-          setGoogleClientIdInput((prev) => (prev.trim() ? prev : ANDROID_DEFAULT_GOOGLE_CLIENT_ID));
+          setGoogleClientIdInput((prev) =>
+            prev.trim() ? prev : ANDROID_BUILD_DEFAULT_GOOGLE_CLIENT_ID
+          );
         }
       } catch {
         // Cloud sync status should not block app bootstrap
@@ -1340,7 +1358,9 @@ export default function App() {
         hasGeminiKey={state.has_gemini_key}
         canDismiss={Boolean(state.user_profile?.onboarding_completed)}
         isMobilePlatform={isMobilePlatform}
-        defaultMobileGoogleClientId={ANDROID_DEFAULT_GOOGLE_CLIENT_ID}
+        defaultMobileGoogleClientId={
+          cloudSyncStatus?.client_id?.trim() || ANDROID_BUILD_DEFAULT_GOOGLE_CLIENT_ID
+        }
         cloudSyncStatus={cloudSyncStatus}
         googleClientIdInput={googleClientIdInput}
         googleClientSecretInput={googleClientSecretInput}

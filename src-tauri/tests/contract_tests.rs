@@ -5772,19 +5772,51 @@ fn cloud_sync_refreshes_expired_token_resolves_conflicts_and_enforces_whitelist(
 
 #[test]
 fn mobile_oauth_reversed_client_id_and_deep_link_callback_parsing() {
-    use splits_win_lib::cloud_sync::{parse_oauth_redirect_url, reversed_client_id_redirect_uri};
+    use splits_win_lib::cloud_sync::{
+        parse_oauth_redirect_url, reversed_client_id_redirect_uri, reversed_client_id_scheme,
+        DEFAULT_ANDROID_DEBUG_GOOGLE_CLIENT_ID, DEFAULT_ANDROID_RELEASE_GOOGLE_CLIENT_ID,
+    };
 
-    let client_id = "973226741772-je4f4t8eq7ietfc2m8dtq1e8spj76nub.apps.googleusercontent.com";
-    let redirect = reversed_client_id_redirect_uri(client_id).unwrap();
+    assert_eq!(
+        DEFAULT_ANDROID_DEBUG_GOOGLE_CLIENT_ID,
+        "973226741772-je4f4t8eq7ietfc2m8dtq1e8spj76nub.apps.googleusercontent.com"
+    );
+    assert_eq!(
+        DEFAULT_ANDROID_RELEASE_GOOGLE_CLIENT_ID,
+        "973226741772-5he1o4j3fbmanaqe2p1bkfl9qhcrocl0.apps.googleusercontent.com"
+    );
+
+    assert_eq!(
+        reversed_client_id_scheme(DEFAULT_ANDROID_DEBUG_GOOGLE_CLIENT_ID).unwrap(),
+        "com.googleusercontent.apps.973226741772-je4f4t8eq7ietfc2m8dtq1e8spj76nub"
+    );
+    let redirect = reversed_client_id_redirect_uri(DEFAULT_ANDROID_DEBUG_GOOGLE_CLIENT_ID).unwrap();
     assert_eq!(
         redirect,
         "com.googleusercontent.apps.973226741772-je4f4t8eq7ietfc2m8dtq1e8spj76nub:/oauth2redirect"
+    );
+
+    assert_eq!(
+        reversed_client_id_scheme(DEFAULT_ANDROID_RELEASE_GOOGLE_CLIENT_ID).unwrap(),
+        "com.googleusercontent.apps.973226741772-5he1o4j3fbmanaqe2p1bkfl9qhcrocl0"
+    );
+    let release_redirect =
+        reversed_client_id_redirect_uri(DEFAULT_ANDROID_RELEASE_GOOGLE_CLIENT_ID).unwrap();
+    assert_eq!(
+        release_redirect,
+        "com.googleusercontent.apps.973226741772-5he1o4j3fbmanaqe2p1bkfl9qhcrocl0:/oauth2redirect"
     );
 
     let ok_url = format!("{redirect}?code=auth-code-42&state=expected-state-123");
     assert_eq!(
         parse_oauth_redirect_url(&ok_url, "expected-state-123").unwrap(),
         "auth-code-42"
+    );
+
+    let ok_release_url = format!("{release_redirect}?code=release-code-99&state=expected-state-123");
+    assert_eq!(
+        parse_oauth_redirect_url(&ok_release_url, "expected-state-123").unwrap(),
+        "release-code-99"
     );
 
     let mismatch_url = format!("{redirect}?code=auth-code-42&state=wrong-state");
