@@ -11,6 +11,8 @@ import {
   sanitizeHrInput,
   type AthleteConfig,
   type AthleteType,
+  type BootstrapState,
+  type CloudSyncStatus,
   type FirstUseFlowState,
   type GoalType,
   type ModelSettings,
@@ -68,6 +70,15 @@ export function OnboardingWizard({
   hasGarminKey,
   hasGeminiKey,
   canDismiss,
+  isMobileViewport,
+  defaultMobileGoogleClientId,
+  cloudSyncStatus,
+  googleClientIdInput,
+  googleClientSecretInput,
+  onGoogleClientIdChange,
+  onGoogleClientSecretChange,
+  onCloudSyncStatusChange,
+  onReload,
   onDismiss,
   onComplete,
 }: {
@@ -78,12 +89,28 @@ export function OnboardingWizard({
   hasGarminKey: boolean;
   hasGeminiKey: boolean;
   canDismiss: boolean;
+  isMobileViewport: boolean;
+  defaultMobileGoogleClientId: string;
+  cloudSyncStatus: CloudSyncStatus | null;
+  googleClientIdInput: string;
+  googleClientSecretInput: string;
+  onGoogleClientIdChange: (value: string) => void;
+  onGoogleClientSecretChange: (value: string) => void;
+  onCloudSyncStatusChange: (status: CloudSyncStatus) => void;
+  onReload: () => Promise<BootstrapState | null>;
   onDismiss: () => void;
   onComplete: () => Promise<void>;
 }) {
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [hydratedConfig, setHydratedConfig] = useState<AthleteConfig | null>(null);
+  const [hydratedProfile, setHydratedProfile] = useState<UserProfile | null>(null);
+  const [cloudRestoreBusy, setCloudRestoreBusy] = useState(false);
+  const [cloudRestoreError, setCloudRestoreError] = useState<string | null>(null);
+  const [cloudRestoreNotice, setCloudRestoreNotice] = useState<string | null>(null);
+  const [cloudRestoredPill, setCloudRestoredPill] = useState<string | null>(null);
+  const [restoredProfileFromCloud, setRestoredProfileFromCloud] = useState(false);
 
   // Step 1: Discipline & Biometrics
   const [athleteType, setAthleteType] = useState<AthleteType>(initialProfile.athlete_type ?? "runner");
@@ -169,6 +196,120 @@ export function OnboardingWizard({
       if (prev.length >= 2) return [prev[1], station];
       return [...prev, station];
     });
+  }
+
+  function hydrateFromBootstrap(fresh: BootstrapState) {
+    const cfg = fresh.athlete_config;
+    const prof = fresh.user_profile;
+    setHydratedConfig(cfg);
+    if (prof) {
+      setHydratedProfile(prof);
+    }
+
+    const derivedAthleteType: AthleteType =
+      cfg.discipline === "hyrox" || cfg.objective.goalType === "hybrid_hyrox"
+        ? "hyrox"
+        : cfg.discipline === "hybrid"
+        ? "hybrid_both"
+        : prof?.athlete_type ?? "runner";
+    setAthleteType(derivedAthleteType);
+    setDisplayName(cfg.specs.displayName ?? "");
+    setWeightKg(cfg.specs.weightKg != null ? cfg.specs.weightKg.toString() : "");
+    setMaxHR(cfg.specs.maxHR != null ? cfg.specs.maxHR.toString() : "");
+    setRhrBaseline(cfg.specs.restingHRBaseline != null ? cfg.specs.restingHRBaseline.toString() : "");
+    setLthrBpm(prof?.runner_config?.lthr_bpm != null ? prof.runner_config.lthr_bpm.toString() : "");
+
+    const nextGoalType: GoalType = cfg.objective.goalType ?? "general_fitness";
+    setGoalType(nextGoalType);
+    setDistancePreset(presetFromDistanceKm(cfg.objective.raceDistanceKm, nextGoalType !== "race"));
+    setRaceDistanceKm(
+      cfg.objective.raceDistanceKm && cfg.objective.raceDistanceKm > 0
+        ? cfg.objective.raceDistanceKm.toFixed(1)
+        : ""
+    );
+    setPrimaryDistance(cfg.objective.raceName ?? prof?.runner_config?.primary_distance ?? "");
+    setRaceDate(cfg.objective.raceDate ?? "");
+    setGoalTime(cfg.objective.targetTimeDescription ?? "");
+    setInjuryNotes(cfg.medical.conditionsAndNotes ?? "");
+
+    if (cfg.objective.hybridProfile?.division || prof?.hyrox_config?.division) {
+      setDivision(cfg.objective.hybridProfile?.division ?? prof?.hyrox_config?.division ?? "Men Open");
+    }
+    if (prof?.hyrox_config?.watch_logging_mode) {
+      setWatchLoggingMode(prof.hyrox_config.watch_logging_mode);
+    }
+    if (cfg.objective.hybridProfile?.focusStations && cfg.objective.hybridProfile.focusStations.length > 0) {
+      setWeakStations(cfg.objective.hybridProfile.focusStations);
+    } else if (prof?.hyrox_config?.weak_stations) {
+      setWeakStations(prof.hyrox_config.weak_stations);
+    }
+    if (prof?.hyrox_config?.fresh_1km_pace_sec) {
+      setFresh1kMmSs(formatMmSs(prof.hyrox_config.fresh_1km_pace_sec) || "4:15");
+    }
+    if (prof?.hyrox_config?.compromised_1km_target_sec) {
+      setComp1kMmSs(formatMmSs(prof.hyrox_config.compromised_1km_target_sec) || "4:35");
+    }
+  }
+
+  async function handleCloudRestore() {
+    const effectiveClientId = (
+      googleClientIdInput.trim() ||
+      cloudSyncStatus?.client_id?.trim() ||
+      (isMobileViewport ? defaultMobileGoogleClientId : "")
+    ).trim();
+    if (!effectiveClientId && !cloudSyncStatus?.has_client_id) {
+      setCloudRestoreError("Open Advanced · Custom OAuth Client (Optional) above and enter your Google OAuth Client ID first.");
+      return;
+    }
+
+    setCloudRestoreBusy(true);
+    setCloudRestoreError(null);
+    setCloudRestoreNotice(null);
+    try {
+      const nextStatus = await invoke<CloudSyncStatus>("sign_in_google_drive", {
+        clientId: effectiveClientId,
+        clientSecret: isMobileViewport
+          ? null
+          : googleClientSecretInput.trim()
+          ? googleClientSecretInput.trim()
+          : null,
+      });
+      onCloudSyncStatusChange(nextStatus);
+      onGoogleClientSecretChange("");
+      if (nextStatus.last_report?.error) {
+        setCloudRestoreError(nextStatus.last_report.error);
+        return;
+      }
+
+      const fresh = await onReload();
+      if (fresh) {
+        hydrateFromBootstrap(fresh);
+      }
+
+      const pulled = nextStatus.last_report?.pulled ?? [];
+      const equal = nextStatus.last_report?.equal ?? [];
+      const coreFiles = ["athlete_config.json", "plan.json", "COACH_PROFILE.md"];
+      if (pulled.length > 0 || coreFiles.some((f) => equal.includes(f))) {
+        const syncedCount = pulled.length > 0 ? pulled.length : equal.length;
+        setCloudRestoredPill(
+          `Restored from Google Drive · ${syncedCount} ${syncedCount === 1 ? "file" : "files"} synced`
+        );
+        setRestoredProfileFromCloud(
+          pulled.includes("athlete_config.json") ||
+            equal.includes("athlete_config.json") ||
+            Boolean(fresh?.athlete_config.specs.displayName?.trim())
+        );
+        setStep(2);
+      } else {
+        setCloudRestoreNotice(
+          "Connected to Google Drive, but no existing Splits Coach backup was found. Continue setup below."
+        );
+      }
+    } catch (err) {
+      setCloudRestoreError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCloudRestoreBusy(false);
+    }
   }
 
   async function handleVerifyGarmin() {
@@ -291,10 +432,12 @@ export function OnboardingWizard({
         presetDefaultName(distancePreset) ||
         (resolvedDistKm ? `${resolvedDistKm.toFixed(1)} km` : null);
       const resolvedGoalType: GoalType = athleteType === "hyrox" ? "hybrid_hyrox" : goalType;
+      const baseConfig = hydratedConfig ?? initialConfig;
+      const baseProfile = hydratedProfile ?? initialProfile;
       const nextConfig: AthleteConfig = {
-        ...initialConfig,
+        ...baseConfig,
         specs: {
-          ...initialConfig.specs,
+          ...baseConfig.specs,
           displayName: displayName.trim(),
           weightKg: validWeightKg,
           weightBaselineConfirmed: Boolean(validWeightKg),
@@ -302,11 +445,11 @@ export function OnboardingWizard({
           restingHRBaseline: parseValidHrBpm(rhrBaseline),
         },
         medical: {
-          ...initialConfig.medical,
+          ...baseConfig.medical,
           conditionsAndNotes: injuryNotes.trim(),
         },
         objective: {
-          ...initialConfig.objective,
+          ...baseConfig.objective,
           goalType: resolvedGoalType,
           raceName: athleteType === "hyrox" ? `HYROX (${division})` : trimmedRaceName || null,
           raceDistanceKm: resolvedDistKm,
@@ -317,7 +460,8 @@ export function OnboardingWizard({
               ? {
                   division,
                   focusStations: weakStations,
-                  weeklyHybridSessionsTarget: 3,
+                  weeklyHybridSessionsTarget:
+                    baseConfig.objective.hybridProfile?.weeklyHybridSessionsTarget ?? 3,
                 }
               : null,
         },
@@ -335,20 +479,20 @@ export function OnboardingWizard({
         athlete_type: athleteType,
         onboarding_completed: true,
         runner_config: {
-          ...initialProfile.runner_config,
+          ...baseProfile.runner_config,
           primary_distance: resolvedPrimaryDist,
-          hr_first_governor: initialProfile.runner_config.hr_first_governor ?? true,
-          pace_floor_sec_per_km: initialProfile.runner_config.pace_floor_sec_per_km ?? null,
-          z2_range_bpm: initialProfile.runner_config.z2_range_bpm,
-          z3_range_bpm: initialProfile.runner_config.z3_range_bpm,
+          hr_first_governor: baseProfile.runner_config.hr_first_governor ?? true,
+          pace_floor_sec_per_km: baseProfile.runner_config.pace_floor_sec_per_km ?? null,
+          z2_range_bpm: baseProfile.runner_config.z2_range_bpm,
+          z3_range_bpm: baseProfile.runner_config.z3_range_bpm,
           lthr_bpm: parseValidHrBpm(lthrBpm),
-          max_hr_bpm: parseValidHrBpm(maxHR) ?? initialProfile.runner_config.max_hr_bpm ?? null,
+          max_hr_bpm: parseValidHrBpm(maxHR) ?? baseProfile.runner_config.max_hr_bpm ?? null,
           resting_hr_bpm: parseValidHrBpm(rhrBaseline),
         },
         hyrox_config: {
           division: athleteType === "runner" ? null : division,
           watch_logging_mode: athleteType === "runner" ? null : watchLoggingMode,
-          target_total_time_sec: initialProfile.hyrox_config.target_total_time_sec,
+          target_total_time_sec: baseProfile.hyrox_config.target_total_time_sec,
           fresh_1km_pace_sec: parseMmSs(fresh1kMmSs),
           compromised_1km_target_sec: parseMmSs(comp1kMmSs),
           weak_stations: weakStations,
@@ -403,8 +547,83 @@ export function OnboardingWizard({
           </div>
         )}
 
+        {cloudRestoredPill && (
+          <div style={{ marginBottom: 12 }}>
+            <span className="pill pill-green">{cloudRestoredPill}</span>
+          </div>
+        )}
+
         {step === 1 && (
           <div>
+            <div
+              className="card"
+              style={{
+                marginBottom: 16,
+                padding: 14,
+                background: "rgba(34, 197, 94, 0.06)",
+                border: "1px solid var(--border)",
+              }}
+            >
+              <strong style={{ fontSize: 14 }}>Already using Splits Coach on another device?</strong>
+              <p className="muted" style={{ fontSize: 12.5, margin: "4px 0 10px" }}>
+                Sign in with Google Drive to restore your profile, training plan, and gear from the cloud. You'll only need to enter your local Garmin &amp; Gemini keys.
+              </p>
+
+              <details style={{ marginBottom: 10 }}>
+                <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: 12.5 }}>
+                  Advanced · Custom OAuth Client (Optional)
+                </summary>
+                <div className="form-row" style={{ marginTop: 8, marginBottom: 0 }}>
+                  <div>
+                    <label className="muted" style={{ fontSize: 12 }}>Client ID</label>
+                    <input
+                      type="text"
+                      placeholder="1234567890-abc.apps.googleusercontent.com"
+                      value={googleClientIdInput}
+                      onChange={(e) => {
+                        onGoogleClientIdChange(e.target.value);
+                        setCloudRestoreError(null);
+                      }}
+                    />
+                  </div>
+                  {!isMobileViewport && (
+                    <div>
+                      <label className="muted" style={{ fontSize: 12 }}>Client Secret (Desktop)</label>
+                      <input
+                        type="password"
+                        placeholder="Optional for PKCE desktop clients"
+                        value={googleClientSecretInput}
+                        onChange={(e) => {
+                          onGoogleClientSecretChange(e.target.value);
+                          setCloudRestoreError(null);
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+              </details>
+
+              <button
+                type="button"
+                className="primary"
+                disabled={cloudRestoreBusy || busy}
+                onClick={() => void handleCloudRestore()}
+              >
+                {cloudRestoreBusy ? "Signing in & restoring…" : "Sign in & Restore from Google Drive"}
+              </button>
+
+              {cloudRestoreError && (
+                <div className="key-status-err" style={{ marginTop: 8 }}>
+                  {cloudRestoreError}
+                </div>
+              )}
+              {cloudRestoreNotice && (
+                <div className="muted" style={{ fontSize: 12.5, marginTop: 8 }}>
+                  {cloudRestoreNotice}
+                </div>
+              )}
+            </div>
+
             <h3>Step 1 — Discipline & Biometrics</h3>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10, marginBottom: 14 }}>
               {(
@@ -464,6 +683,11 @@ export function OnboardingWizard({
         {step === 2 && (
           <div>
             <h3>Step 2 — Telemetry &amp; Calibration (BYOK)</h3>
+            {restoredProfileFromCloud && (
+              <div className="muted" style={{ fontSize: 12.5, marginBottom: 8 }}>
+                Profile &amp; training targets restored from Google Drive — Next/Skip will jump straight to your Gemini API key.
+              </div>
+            )}
             <p className="muted" style={{ fontSize: 13 }}>
               In Garmin Connect Web (<strong>Settings → Personal API Key</strong>), generate a 30/90/180/365-day key.
               Garmin displays the key only once upon creation — paste it below to validate and store locally in credentials.json.
@@ -505,7 +729,7 @@ export function OnboardingWizard({
                   setGarminSkipped(true);
                   setGarminCheckState("idle");
                   setGarminStatus("Skipped Garmin setup for now — you can connect later in Settings.");
-                  setStep(3);
+                  setStep(restoredProfileFromCloud ? 4 : 3);
                 }}
               >
                 Skip Garmin for now
@@ -922,7 +1146,11 @@ export function OnboardingWizard({
           <button
             className="secondary"
             disabled={step === 1 || busy}
-            onClick={() => setStep((s) => (s > 1 ? ((s - 1) as 1 | 2 | 3 | 4) : s))}
+            onClick={() =>
+              setStep((s) =>
+                s === 4 && restoredProfileFromCloud ? 2 : s > 1 ? ((s - 1) as 1 | 2 | 3 | 4) : s
+              )
+            }
           >
             Back
           </button>
@@ -930,7 +1158,11 @@ export function OnboardingWizard({
             <button
               className="primary"
               disabled={busy || (step === 2 && !(garminVerified || garminSkipped))}
-              onClick={() => setStep((s) => (s < 4 ? ((s + 1) as 1 | 2 | 3 | 4) : s))}
+              onClick={() =>
+                setStep((s) =>
+                  s === 2 && restoredProfileFromCloud ? 4 : s < 4 ? ((s + 1) as 1 | 2 | 3 | 4) : s
+                )
+              }
             >
               Next
             </button>

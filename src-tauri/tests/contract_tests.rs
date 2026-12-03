@@ -5795,3 +5795,66 @@ fn mobile_oauth_reversed_client_id_and_deep_link_callback_parsing() {
     let denied_err = parse_oauth_redirect_url(&denied_url, "expected-state-123").unwrap_err();
     assert!(denied_err.contains("User cancelled"));
 }
+
+#[test]
+fn desktop_oauth_defaults_and_override_resolution() {
+    use splits_win_lib::cloud_sync::{
+        get_cloud_sync_status_at, resolve_desktop_oauth_client, DEFAULT_DESKTOP_GOOGLE_CLIENT_ID,
+    };
+
+    let dir = make_temp_dir("oauth-defaults");
+    let creds_path = dir.join("missing_credentials.json");
+
+    let status = get_cloud_sync_status_at(&creds_path);
+    assert!(status.has_client_id);
+    assert_eq!(
+        status.client_id.as_deref(),
+        Some(DEFAULT_DESKTOP_GOOGLE_CLIENT_ID)
+    );
+
+    // Empty overrides & empty stored -> defaults
+    let (id, secret) = resolve_desktop_oauth_client(
+        "   ",
+        Some("   "),
+        None,
+        None,
+        Some("embedded-secret-123".to_string()),
+    );
+    assert_eq!(id, DEFAULT_DESKTOP_GOOGLE_CLIENT_ID);
+    assert_eq!(secret.as_deref(), Some("embedded-secret-123"));
+
+    // Custom client ID must not receive the default embedded secret
+    let (custom_id, custom_secret) = resolve_desktop_oauth_client(
+        "custom-client.apps.googleusercontent.com",
+        None,
+        None,
+        None,
+        Some("embedded-secret-123".to_string()),
+    );
+    assert_eq!(custom_id, "custom-client.apps.googleusercontent.com");
+    assert!(custom_secret.is_none());
+
+    // Custom override secret is preserved and trimmed
+    let (custom_id2, custom_secret2) = resolve_desktop_oauth_client(
+        "custom-client.apps.googleusercontent.com",
+        Some("  my-custom-secret  "),
+        None,
+        None,
+        Some("embedded-secret-123".to_string()),
+    );
+    assert_eq!(custom_id2, "custom-client.apps.googleusercontent.com");
+    assert_eq!(custom_secret2.as_deref(), Some("my-custom-secret"));
+
+    // Stored custom credentials take precedence when override is empty
+    let (stored_id, stored_secret) = resolve_desktop_oauth_client(
+        "",
+        None,
+        Some("stored-client.apps.googleusercontent.com"),
+        Some("stored-secret"),
+        Some("embedded-secret-123".to_string()),
+    );
+    assert_eq!(stored_id, "stored-client.apps.googleusercontent.com");
+    assert_eq!(stored_secret.as_deref(), Some("stored-secret"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -450,7 +450,7 @@ export default function App() {
   const [confirmCleanSlate, setConfirmCleanSlate] = useState(false);
   const [cleanSlateBusy, setCleanSlateBusy] = useState(false);
 
-  const [appVersion, setAppVersion] = useState<string>("0.2.7-beta");
+  const [appVersion, setAppVersion] = useState<string>("0.2.8-beta");
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     try {
@@ -508,7 +508,7 @@ export default function App() {
     }
   }
 
-  async function reload() {
+  async function reload(): Promise<BootstrapState | null> {
     try {
       setBootstrapError(null);
       const data = await invoke<BootstrapState>("get_bootstrap_state");
@@ -580,8 +580,10 @@ export default function App() {
       } catch {
         // Cloud sync status should not block app bootstrap
       }
+      return data;
     } catch (err) {
       setBootstrapError(err instanceof Error ? err.message : String(err));
+      return null;
     }
   }
 
@@ -1066,6 +1068,15 @@ export default function App() {
         hasGarminKey={state.has_garmin_key}
         hasGeminiKey={state.has_gemini_key}
         canDismiss={Boolean(state.user_profile?.onboarding_completed)}
+        isMobileViewport={isMobileViewport}
+        defaultMobileGoogleClientId={ANDROID_DEFAULT_GOOGLE_CLIENT_ID}
+        cloudSyncStatus={cloudSyncStatus}
+        googleClientIdInput={googleClientIdInput}
+        googleClientSecretInput={googleClientSecretInput}
+        onGoogleClientIdChange={setGoogleClientIdInput}
+        onGoogleClientSecretChange={setGoogleClientSecretInput}
+        onCloudSyncStatusChange={setCloudSyncStatus}
+        onReload={reload}
         onDismiss={() => setShowOnboarding(false)}
         onComplete={async () => {
           setShowOnboarding(false);
@@ -3506,7 +3517,7 @@ export default function App() {
 
               <details style={{ marginBottom: 12 }}>
                 <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: 13 }}>
-                  OAuth Client Configuration
+                  Advanced · Custom OAuth Client (Optional)
                 </summary>
                 <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 10 }}>
                   <div>
@@ -3577,14 +3588,14 @@ export default function App() {
                 <button
                   type="button"
                   className="primary"
-                  disabled={cloudSyncBusy || !googleClientIdInput.trim()}
+                  disabled={cloudSyncBusy || (!googleClientIdInput.trim() && !cloudSyncStatus?.has_client_id)}
                   onClick={async () => {
                     setCloudSyncBusy(true);
                     setCloudSyncError(null);
                     setCloudSyncActionMsg(null);
                     try {
                       const nextStatus = await invoke<CloudSyncStatus>("sign_in_google_drive", {
-                        clientId: googleClientIdInput.trim(),
+                        clientId: googleClientIdInput.trim() || cloudSyncStatus?.client_id?.trim() || "",
                         clientSecret: isMobileViewport
                           ? null
                           : googleClientSecretInput.trim()

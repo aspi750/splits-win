@@ -13,6 +13,68 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 pub const DRIVE_APPDATA_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
+pub const DEFAULT_DESKTOP_GOOGLE_CLIENT_ID: &str =
+    "973226741772-reh5493nsk5coku698les1c0jbpcrr0r.apps.googleusercontent.com";
+pub const DEFAULT_ANDROID_GOOGLE_CLIENT_ID: &str =
+    "973226741772-je4f4t8eq7ietfc2m8dtq1e8spj76nub.apps.googleusercontent.com";
+
+fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub fn default_desktop_google_client_secret() -> Option<String> {
+    if let Some(secret) = non_empty_trimmed(option_env!("SPLITS_GOOGLE_DESKTOP_CLIENT_SECRET")) {
+        return Some(secret);
+    }
+    let runtime = std::env::var("SPLITS_GOOGLE_DESKTOP_CLIENT_SECRET").ok();
+    non_empty_trimmed(runtime.as_deref())
+}
+
+fn default_google_client_id() -> &'static str {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        DEFAULT_ANDROID_GOOGLE_CLIENT_ID
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        DEFAULT_DESKTOP_GOOGLE_CLIENT_ID
+    }
+}
+
+pub fn resolve_desktop_oauth_client(
+    override_id: &str,
+    override_secret: Option<&str>,
+    stored_id: Option<&str>,
+    stored_secret: Option<&str>,
+    default_secret: Option<String>,
+) -> (String, Option<String>) {
+    let trimmed_override_id = non_empty_trimmed(Some(override_id));
+    let trimmed_stored_id = non_empty_trimmed(stored_id);
+    let effective_id = trimmed_override_id
+        .clone()
+        .or_else(|| trimmed_stored_id.clone())
+        .unwrap_or_else(|| DEFAULT_DESKTOP_GOOGLE_CLIENT_ID.to_string());
+
+    let trimmed_override_secret = non_empty_trimmed(override_secret);
+    let trimmed_stored_secret = non_empty_trimmed(stored_secret);
+    let trimmed_default_secret = non_empty_trimmed(default_secret.as_deref());
+
+    let effective_secret = if let Some(secret) = trimmed_override_secret {
+        Some(secret)
+    } else if (trimmed_override_id.is_none() || trimmed_stored_id.as_deref() == Some(effective_id.as_str()))
+        && trimmed_stored_secret.is_some()
+    {
+        trimmed_stored_secret
+    } else if effective_id == DEFAULT_DESKTOP_GOOGLE_CLIENT_ID {
+        trimmed_default_secret
+    } else {
+        None
+    };
+
+    (effective_id, effective_secret)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncGovernance {
@@ -145,11 +207,18 @@ pub fn get_cloud_sync_status_at(creds_path: &Path) -> CloudSyncStatus {
         .ok()
         .and_then(|g| g.clone());
     let last_sync_at = last_report.as_ref().map(|r| r.synced_at.clone());
+    let effective_client_id = creds
+        .client_id
+        .clone()
+        .unwrap_or_else(|| default_google_client_id().to_string());
+    let has_effective_secret = creds.client_secret.is_some()
+        || (effective_client_id == DEFAULT_DESKTOP_GOOGLE_CLIENT_ID
+            && default_desktop_google_client_secret().is_some());
     CloudSyncStatus {
         connected: creds.refresh_token.is_some(),
-        has_client_id: creds.client_id.is_some(),
-        client_id: creds.client_id,
-        has_client_secret: creds.client_secret.is_some(),
+        has_client_id: !effective_client_id.is_empty(),
+        client_id: Some(effective_client_id),
+        has_client_secret: has_effective_secret,
         last_sync_at,
         last_report,
     }
@@ -210,17 +279,32 @@ pub async fn sign_in_desktop_at(
     creds_path: &Path,
     endpoints: &GoogleDriveSyncEndpoints,
 ) -> Result<(), String> {
-    let trimmed_id = client_id.trim();
-    if trimmed_id.is_empty() {
+    let stored = CredentialStore::read_google_drive_credentials_at(creds_path);
+    let (effective_id, effective_secret) = resolve_desktop_oauth_client(
+        client_id,
+        client_secret,
+        stored.client_id.as_deref(),
+        stored.client_secret.as_deref(),
+        default_desktop_google_client_secret(),
+    );
+    if effective_id.is_empty() {
         return Err("Enter a Google OAuth Client ID before signing in.".to_string());
     }
-    let normalized_secret = client_secret.map(str::trim).unwrap_or("");
-    CredentialStore::save_google_drive_client_config_at(
-        creds_path,
-        trimmed_id,
-        Some(normalized_secret),
-    )
-    .map_err(|e| e.to_string())?;
+
+    let explicit_id = non_empty_trimmed(Some(client_id));
+    let explicit_secret = non_empty_trimmed(client_secret);
+    let is_custom_id = explicit_id
+        .as_deref()
+        .is_some_and(|id| id != DEFAULT_DESKTOP_GOOGLE_CLIENT_ID);
+    if is_custom_id || explicit_secret.is_some() {
+        let secret_to_store = explicit_secret.as_deref().unwrap_or("");
+        CredentialStore::save_google_drive_client_config_at(
+            creds_path,
+            &effective_id,
+            Some(secret_to_store),
+        )
+        .map_err(|e| e.to_string())?;
+    }
 
     let verifier = generate_code_verifier();
     let challenge = code_challenge_s256(&verifier);
@@ -240,7 +324,7 @@ pub async fn sign_in_desktop_at(
     auth_url
         .query_pairs_mut()
         .append_pair("response_type", "code")
-        .append_pair("client_id", trimmed_id)
+        .append_pair("client_id", &effective_id)
         .append_pair("redirect_uri", &redirect_uri)
         .append_pair("scope", DRIVE_APPDATA_SCOPE)
         .append_pair("access_type", "offline")
@@ -256,13 +340,13 @@ pub async fn sign_in_desktop_at(
     let client = reqwest::Client::new();
     let mut form_params: Vec<(&str, &str)> = vec![
         ("code", code.as_str()),
-        ("client_id", trimmed_id),
+        ("client_id", effective_id.as_str()),
         ("redirect_uri", redirect_uri.as_str()),
         ("grant_type", "authorization_code"),
         ("code_verifier", verifier.as_str()),
     ];
-    if !normalized_secret.is_empty() {
-        form_params.push(("client_secret", normalized_secret));
+    if let Some(ref secret) = effective_secret {
+        form_params.push(("client_secret", secret.as_str()));
     }
 
     let token = post_token_request(&client, &endpoints.token_url, &form_params).await?;
@@ -398,14 +482,21 @@ pub async fn sign_in_mobile_at(
 ) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
 
-    let trimmed_id = client_id.trim();
-    if trimmed_id.is_empty() {
-        return Err("Enter a Google OAuth Client ID before signing in.".to_string());
-    }
-    let redirect_uri = reversed_client_id_redirect_uri(trimmed_id)?;
+    let stored = CredentialStore::read_google_drive_credentials_at(creds_path);
+    let explicit_id = non_empty_trimmed(Some(client_id));
+    let effective_id = explicit_id
+        .clone()
+        .or(stored.client_id)
+        .unwrap_or_else(|| DEFAULT_ANDROID_GOOGLE_CLIENT_ID.to_string());
+    let redirect_uri = reversed_client_id_redirect_uri(&effective_id)?;
 
-    CredentialStore::save_google_drive_client_config_at(creds_path, trimmed_id, Some(""))
-        .map_err(|e| e.to_string())?;
+    if explicit_id
+        .as_deref()
+        .is_some_and(|id| id != DEFAULT_ANDROID_GOOGLE_CLIENT_ID)
+    {
+        CredentialStore::save_google_drive_client_config_at(creds_path, &effective_id, Some(""))
+            .map_err(|e| e.to_string())?;
+    }
 
     let verifier = generate_code_verifier();
     let challenge = code_challenge_s256(&verifier);
@@ -416,7 +507,7 @@ pub async fn sign_in_mobile_at(
     auth_url
         .query_pairs_mut()
         .append_pair("response_type", "code")
-        .append_pair("client_id", trimmed_id)
+        .append_pair("client_id", &effective_id)
         .append_pair("redirect_uri", &redirect_uri)
         .append_pair("scope", DRIVE_APPDATA_SCOPE)
         .append_pair("access_type", "offline")
@@ -449,7 +540,7 @@ pub async fn sign_in_mobile_at(
     let client = reqwest::Client::new();
     let form_params: Vec<(&str, &str)> = vec![
         ("code", code.as_str()),
-        ("client_id", trimmed_id),
+        ("client_id", effective_id.as_str()),
         ("redirect_uri", redirect_uri.as_str()),
         ("grant_type", "authorization_code"),
         ("code_verifier", verifier.as_str()),
@@ -588,14 +679,20 @@ pub async fn valid_access_token_at(
         .ok_or_else(|| "Google Drive is not connected.".to_string())?;
     let client_id = creds
         .client_id
-        .ok_or_else(|| "Missing Google OAuth Client ID.".to_string())?;
+        .unwrap_or_else(|| default_google_client_id().to_string());
+    let fallback_secret = if client_id == DEFAULT_DESKTOP_GOOGLE_CLIENT_ID {
+        default_desktop_google_client_secret()
+    } else {
+        None
+    };
+    let effective_secret = creds.client_secret.or(fallback_secret);
 
     let mut form_params: Vec<(&str, &str)> = vec![
         ("refresh_token", refresh_token.as_str()),
         ("client_id", client_id.as_str()),
         ("grant_type", "refresh_token"),
     ];
-    if let Some(ref secret) = creds.client_secret {
+    if let Some(ref secret) = effective_secret {
         form_params.push(("client_secret", secret.as_str()));
     }
 
