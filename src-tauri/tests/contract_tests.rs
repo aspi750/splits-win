@@ -6346,7 +6346,7 @@ fn test_pool_swim_fit_parsing_hr_only_records_lengths_and_swolf() {
     }];
 
     let track = parse_fit_track(99_001, &bytes, &cfg).expect("swim FIT should parse cleanly");
-    assert_eq!(track.parser_version, 2);
+    assert_eq!(track.parser_version, 3);
     assert_eq!(track.fit_sport.as_deref(), Some("swimming"));
     assert_eq!(track.fit_sub_sport.as_deref(), Some("lap_swimming"));
 
@@ -6629,4 +6629,275 @@ fn test_sport_specific_coach_context_and_chat_display_text() {
     assert!(loaded_chat[0].text.contains("[FULL HIDDEN PROMPT]"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn wrap_fit_chunk(body: Vec<u8>) -> Vec<u8> {
+    let data_size = body.len() as u32;
+    let mut header = Vec::with_capacity(14);
+    header.push(14);
+    header.push(0x20);
+    header.extend_from_slice(&2146u16.to_le_bytes());
+    header.extend_from_slice(&data_size.to_le_bytes());
+    header.extend_from_slice(b".FIT");
+    let h_crc = fit_crc16(&header);
+    header.extend_from_slice(&h_crc.to_le_bytes());
+
+    let mut file = Vec::with_capacity(header.len() + body.len() + 2);
+    file.extend_from_slice(&header);
+    file.extend_from_slice(&body);
+    let f_crc = fit_crc16(&file);
+    file.extend_from_slice(&f_crc.to_le_bytes());
+    file
+}
+
+fn build_real_structure_pool_swim_fit(include_record_hr: bool, include_hr_chunk: bool) -> Vec<u8> {
+    let base_fit_ts: u32 = 1_133_524_740; // ~2025/2026 FIT epoch
+    let mut body: Vec<u8> = Vec::new();
+
+    // Local msg 0: Session (global 18) — NO swim_stroke on Session (matches 25267652009.fit)
+    // fields: start_time(2:u32), sport(5:enum), sub_sport(6:enum), total_elapsed_time(7:u32),
+    // total_timer_time(8:u32), total_distance(9:u32), total_strokes(10:u32),
+    // avg_heart_rate(16:u8), max_heart_rate(17:u8), avg_cadence(18:u8),
+    // pool_length(44:u16), pool_length_unit(46:enum), num_active_lengths(47:u16)
+    body.extend_from_slice(&[
+        0x40, 0x00, 0x00, 18, 0, 13,
+        2, 4, 134,
+        5, 1, 0,
+        6, 1, 0,
+        7, 4, 134,
+        8, 4, 134,
+        9, 4, 134,
+        10, 4, 134,
+        16, 1, 2,
+        17, 1, 2,
+        18, 1, 2,
+        44, 2, 132,
+        46, 1, 0,
+        47, 2, 132,
+    ]);
+
+    // Local msg 1: Lap (global 19) — carries swim_stroke=freestyle(0)
+    // fields: start_time(2:u32), total_elapsed_time(7:u32), total_timer_time(8:u32),
+    // total_distance(9:u32), total_strokes(10:u32), avg_heart_rate(15:u8), max_heart_rate(16:u8),
+    // avg_cadence(17:u8), sport(25:enum), num_lengths(32:u16), swim_stroke(38:enum),
+    // sub_sport(39:enum), num_active_lengths(40:u16)
+    body.extend_from_slice(&[
+        0x41, 0x00, 0x00, 19, 0, 13,
+        2, 4, 134,
+        7, 4, 134,
+        8, 4, 134,
+        9, 4, 134,
+        10, 4, 134,
+        15, 1, 2,
+        16, 1, 2,
+        17, 1, 2,
+        25, 1, 0,
+        32, 2, 132,
+        38, 1, 0,
+        39, 1, 0,
+        40, 2, 132,
+    ]);
+
+    // Local msg 2: Length (global 101) — constant timestamp = base_fit_ts, advancing start_time
+    // fields: timestamp(253:u32), start_time(2:u32), total_elapsed_time(3:u32), total_timer_time(4:u32),
+    // total_strokes(5:u16), avg_speed(6:u16), swim_stroke(7:enum), avg_swimming_cadence(9:u8), length_type(12:enum)
+    body.extend_from_slice(&[
+        0x42, 0x00, 0x00, 101, 0, 9,
+        253, 4, 134,
+        2, 4, 134,
+        3, 4, 134,
+        4, 4, 134,
+        5, 2, 132,
+        6, 2, 132,
+        7, 1, 0,
+        9, 1, 2,
+        12, 1, 0,
+    ]);
+
+    let mut total_dur_ms = 0u32;
+    let mut offset_sec = 0u32;
+    for i in 0..10usize {
+        // index 5 is a 139.5s wall-pause outlier vs 48.0s steady lengths
+        let (dur_ms, strokes, spd_mm_s, cad) = if i == 5 {
+            (139_500u32, 13u16, 179u16, 17u8)
+        } else {
+            (48_000u32, 15u16, 521u16, 18u8)
+        };
+        let start = base_fit_ts + offset_sec;
+        body.push(0x02);
+        body.extend_from_slice(&base_fit_ts.to_le_bytes()); // constant timestamp as observed on Fenix/Forerunner
+        body.extend_from_slice(&start.to_le_bytes());
+        body.extend_from_slice(&dur_ms.to_le_bytes());
+        body.extend_from_slice(&dur_ms.to_le_bytes());
+        body.extend_from_slice(&strokes.to_le_bytes());
+        body.extend_from_slice(&spd_mm_s.to_le_bytes());
+        body.push(0); // freestyle
+        body.push(cad);
+        body.push(1); // active
+        total_dur_ms += dur_ms;
+        offset_sec += (dur_ms + 500) / 1000;
+    }
+
+    if include_record_hr {
+        // Local msg 3: Record (global 20) — timestamp + heart_rate ONLY (no distance)
+        body.extend_from_slice(&[0x43, 0x00, 0x00, 20, 0, 2, 253, 4, 134, 3, 1, 2]);
+        for s in 1..=offset_sec {
+            body.push(0x03);
+            body.extend_from_slice(&(base_fit_ts + s).to_le_bytes());
+            let hr: u8 = if s < offset_sec / 2 { 122 } else { 130 };
+            body.push(hr);
+        }
+    }
+
+    // Emit single summary Lap (250m, 10 active lengths, 148 strokes)
+    body.push(0x01);
+    body.extend_from_slice(&base_fit_ts.to_le_bytes());
+    body.extend_from_slice(&total_dur_ms.to_le_bytes());
+    body.extend_from_slice(&total_dur_ms.to_le_bytes());
+    body.extend_from_slice(&(25_000u32).to_le_bytes()); // 250.00 m
+    body.extend_from_slice(&(148u32).to_le_bytes());
+    body.push(125);
+    body.push(135);
+    body.push(18);
+    body.push(5); // swimming
+    body.extend_from_slice(&(10u16).to_le_bytes());
+    body.push(0); // freestyle
+    body.push(17); // lap_swimming
+    body.extend_from_slice(&(10u16).to_le_bytes());
+
+    // Emit Session
+    body.push(0x00);
+    body.extend_from_slice(&base_fit_ts.to_le_bytes());
+    body.push(5); // swimming
+    body.push(17); // lap_swimming
+    body.extend_from_slice(&total_dur_ms.to_le_bytes());
+    body.extend_from_slice(&total_dur_ms.to_le_bytes());
+    body.extend_from_slice(&(25_000u32).to_le_bytes());
+    body.extend_from_slice(&(148u32).to_le_bytes());
+    body.push(125);
+    body.push(135);
+    body.push(18);
+    body.extend_from_slice(&(2500u16).to_le_bytes()); // 25.0 m
+    body.push(0); // metric
+    body.extend_from_slice(&(10u16).to_le_bytes());
+
+    let mut out = wrap_fit_chunk(body);
+
+    if include_hr_chunk {
+        // Chained FIT Chunk 1: MesgNum::Hr (global 132) with pre-session anchor + batched filtered_bpm arrays
+        let mut hr_body: Vec<u8> = Vec::new();
+        // Local 0: single-value Hr with timestamp 5 minutes BEFORE session start
+        hr_body.extend_from_slice(&[
+            0x40, 0x00, 0x00, 132, 0, 3,
+            253, 4, 134, // timestamp
+            0, 2, 132,   // fractional_timestamp
+            6, 1, 2,     // filtered_bpm
+        ]);
+        hr_body.push(0x00);
+        hr_body.extend_from_slice(&(base_fit_ts - 300).to_le_bytes());
+        hr_body.extend_from_slice(&0u16.to_le_bytes());
+        hr_body.push(71);
+
+        // Local 1: batched Hr inside session with array of 8 bpm values
+        hr_body.extend_from_slice(&[
+            0x41, 0x00, 0x00, 132, 0, 2,
+            253, 4, 134, // timestamp
+            6, 8, 2,     // filtered_bpm[8]
+        ]);
+        let mut sec = 1u32;
+        while sec <= offset_sec {
+            hr_body.push(0x01);
+            hr_body.extend_from_slice(&(base_fit_ts + sec).to_le_bytes());
+            for j in 0..8u32 {
+                let bpm = 120u8 + (((sec + j) % 12) as u8);
+                hr_body.push(bpm);
+            }
+            sec += 8;
+        }
+        out.extend_from_slice(&wrap_fit_chunk(hr_body));
+    }
+
+    out
+}
+
+#[test]
+fn test_real_garmin_pool_swim_fit_structure_and_hr_fallback() {
+    let mut cfg = AthleteConfig::default();
+    cfg.specs.max_hr = Some(190);
+    cfg.availability.cross_training_profile = vec![CrossTrainingSlot {
+        modality: CrossTrainingModality::Swimming,
+        available_days: vec![1, 3, 5],
+        max_sessions_per_week: 3,
+        max_minutes_per_session: 60,
+        hr_offset_bpm: Some(-8),
+        impact_level: CrossTrainingImpactLevel::Zero,
+        equipment_notes: "25m".to_string(),
+    }];
+
+    // Case A: Exact multi-chunk structure matching 25267652009.fit (Record HR + Hr chunks + wall-pause outlier)
+    let raw_fit = build_real_structure_pool_swim_fit(true, true);
+    let unpacked = splits_win_lib::garmin::GarminClient::unpack_fit_zip(raw_fit.clone())
+        .expect("unpack_fit_zip must accept raw .fit bytes directly");
+    assert_eq!(unpacked, raw_fit);
+
+    let track = parse_fit_track(25267652009, &raw_fit, &cfg).expect("multi-chunk swim FIT parses");
+    assert_eq!(track.parser_version, 3);
+    let sw = track.swim_summary.as_ref().expect("swim_summary present");
+    assert_eq!(sw.pool_length_m, Some(25.0));
+    assert_eq!(sw.active_lengths, 10);
+    assert_eq!(sw.rest_lengths, 0);
+    assert_eq!(sw.outlier_lengths, 1);
+    assert!(track.swim_lengths[5].is_outlier);
+    assert!(!track.swim_lengths[0].is_outlier);
+    // 48s per 25m = 192.0s/100m (3:12/100m) median pace even though overall avg is skewed by 139.5s pause
+    assert_eq!(sw.median_pace_sec_per_100m, Some(192.0));
+    // Steady SWOLF = 48 + 15 = 63.0 (unskewed by index 5 outlier: 139.5 + 13 = 152.5)
+    assert_eq!(sw.avg_swolf, Some(63.0));
+    assert_eq!(sw.median_swolf, Some(63.0));
+    assert_eq!(sw.primary_stroke.as_deref(), Some("freestyle"));
+    assert!(!track.full_points.is_empty());
+    let forensic = track.forensic_telemetry.as_ref().unwrap();
+    assert!(forensic.hr_zones.is_some());
+    assert!(forensic.to_markdown_summary().contains("**Median**:"));
+
+    // Case B: No HR on Record messages -> falls back to chained MesgNum::Hr chunk anchored to Session.start_time
+    let hr_fallback_fit = build_real_structure_pool_swim_fit(false, true);
+    let fb_track = parse_fit_track(25267652010, &hr_fallback_fit, &cfg)
+        .expect("swim FIT with MesgNum::Hr fallback parses");
+    assert!(!fb_track.full_points.is_empty());
+    assert!(fb_track
+        .full_points
+        .iter()
+        .all(|p| p.heart_rate_bpm.map_or(false, |h| (115.0..=140.0).contains(&h))));
+    assert!(fb_track
+        .forensic_telemetry
+        .as_ref()
+        .and_then(|f| f.hr_zones.as_ref())
+        .is_some());
+}
+
+#[test]
+fn test_real_25267652009_pool_swim_fit_if_present() {
+    let path = std::path::Path::new("/Users/aspirina/Library/Application Support/Activities/25267652009.fit");
+    if !path.exists() {
+        return;
+    }
+    let bytes = std::fs::read(path).expect("read real 25267652009.fit");
+    let mut cfg = AthleteConfig::default();
+    cfg.specs.max_hr = Some(190);
+    let track = parse_fit_track(25267652009, &bytes, &cfg).expect("real 25267652009.fit must parse");
+    assert_eq!(track.parser_version, 3);
+    assert_eq!(track.full_points.len(), 3345);
+    assert_eq!(track.swim_lengths.len(), 65);
+    let sw = track.swim_summary.as_ref().expect("swim_summary must exist");
+    assert_eq!(sw.pool_length_m, Some(25.0));
+    assert_eq!(sw.active_lengths, 65);
+    assert!(sw.avg_swolf.is_some());
+    assert!(sw.median_pace_sec_per_100m.is_some());
+    assert!(sw.outlier_lengths >= 3);
+    assert!(track
+        .forensic_telemetry
+        .as_ref()
+        .and_then(|f| f.hr_zones.as_ref())
+        .is_some());
 }

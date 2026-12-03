@@ -9,8 +9,10 @@ use crate::storage::CredentialStore;
 use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, Utc};
 use reqwest::Client;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
+use std::sync::OnceLock;
 use std::time::{Duration as StdDuration, Instant};
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -40,9 +42,23 @@ pub enum GarminError {
     Zip(String),
 }
 
+#[derive(Clone)]
 struct TokenState {
     value: String,
     expires_at: chrono::DateTime<Utc>,
+}
+
+static SHARED_GARMIN_TOKEN: OnceLock<std::sync::Mutex<Option<(String, TokenState)>>> =
+    OnceLock::new();
+
+fn key_fingerprint(key: &str) -> String {
+    let digest = Sha256::digest(key.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 pub struct GarminClient {
@@ -87,55 +103,88 @@ impl GarminClient {
     }
 
     pub async fn authenticate(&self, force: bool) -> Result<String, GarminError> {
-        {
-            let guard = self.token.lock().await;
-            if !force {
+        let key = self.resolve_key()?;
+        let fingerprint = key_fingerprint(&key);
+        let now = Utc::now();
+
+        if !force {
+            {
+                let guard = self.token.lock().await;
                 if let Some(ref st) = *guard {
-                    if st.expires_at > Utc::now() {
+                    if st.expires_at > now {
+                        return Ok(st.value.clone());
+                    }
+                }
+            }
+            if let Ok(shared_guard) = SHARED_GARMIN_TOKEN
+                .get_or_init(|| std::sync::Mutex::new(None))
+                .lock()
+            {
+                if let Some((ref cached_fp, ref st)) = *shared_guard {
+                    if cached_fp == &fingerprint && st.expires_at > now {
                         return Ok(st.value.clone());
                     }
                 }
             }
         }
 
-        let key = self.resolve_key()?;
-        self.pace_gap().await;
         let url = format!("{GARMIN_API_BASE}{TOKEN_PATH}");
-        let resp = self
-            .http
-            .post(&url)
-            .header("Authorization", format!("ApiKey {key}"))
-            .send()
-            .await?;
+        let mut token_val: Option<String> = None;
+        for attempt in 0..3u64 {
+            self.pace_gap().await;
+            let resp = self
+                .http
+                .post(&url)
+                .header("Authorization", format!("ApiKey {key}"))
+                .send()
+                .await?;
 
-        let status = resp.status().as_u16();
-        let body = resp.text().await?;
-        if status != 200 {
+            let status = resp.status().as_u16();
+            let body = resp.text().await?;
+            if status == 200 {
+                let mut val = body.trim().to_string();
+                if val.starts_with('{') {
+                    if let Ok(obj) = serde_json::from_str::<serde_json::Value>(&val) {
+                        if let Some(t) = obj
+                            .get("access_token")
+                            .or_else(|| obj.get("accessToken"))
+                            .or_else(|| obj.get("token"))
+                            .and_then(|v| v.as_str())
+                        {
+                            val = t.to_string();
+                        }
+                    }
+                }
+                token_val = Some(val);
+                break;
+            }
             if status == 401 || status == 403 {
                 return Err(GarminError::BadKey);
+            }
+            if status == 429 {
+                if attempt + 1 >= 3 {
+                    return Err(GarminError::RateLimited);
+                }
+                let backoff_secs = if attempt == 0 { 5 } else { 15 };
+                tokio::time::sleep(StdDuration::from_secs(backoff_secs)).await;
+                continue;
             }
             return Err(GarminError::Http(status, body.chars().take(200).collect()));
         }
 
-        let mut token_val = body.trim().to_string();
-        if token_val.starts_with('{') {
-            if let Ok(obj) = serde_json::from_str::<serde_json::Value>(&token_val) {
-                if let Some(t) = obj
-                    .get("access_token")
-                    .or_else(|| obj.get("accessToken"))
-                    .or_else(|| obj.get("token"))
-                    .and_then(|v| v.as_str())
-                {
-                    token_val = t.to_string();
-                }
-            }
-        }
-
-        let mut guard = self.token.lock().await;
-        *guard = Some(TokenState {
+        let token_val = token_val.ok_or(GarminError::RateLimited)?;
+        let new_state = TokenState {
             value: token_val.clone(),
             expires_at: Utc::now() + Duration::seconds(TOKEN_LIFETIME_SECS),
-        });
+        };
+        if let Ok(mut shared_guard) = SHARED_GARMIN_TOKEN
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+        {
+            *shared_guard = Some((fingerprint, new_state.clone()));
+        }
+        let mut guard = self.token.lock().await;
+        *guard = Some(new_state);
         Ok(token_val)
     }
 
@@ -210,6 +259,14 @@ impl GarminClient {
 
     pub fn unpack_fit_zip(zip_bytes: Vec<u8>) -> Result<Vec<u8>, GarminError> {
         const MAX_FIT_UNCOMPRESSED_BYTES: u64 = 50 * 1024 * 1024;
+        if zip_bytes.len() >= 12 && &zip_bytes[8..12] == b".FIT" {
+            if (zip_bytes.len() as u64) > MAX_FIT_UNCOMPRESSED_BYTES {
+                return Err(GarminError::Zip(
+                    "Raw FIT file exceeds 50 MB uncompressed limit".to_string(),
+                ));
+            }
+            return Ok(zip_bytes);
+        }
         let cursor = Cursor::new(zip_bytes);
         let mut archive = zip::ZipArchive::new(cursor).map_err(|e| GarminError::Zip(e.to_string()))?;
         let archive_len = archive.len();
@@ -1337,14 +1394,16 @@ fn value_as_f64(val: &fitparser::Value) -> Option<f64> {
     match val {
         fitparser::Value::Float32(v) => Some(*v as f64),
         fitparser::Value::Float64(v) => Some(*v),
+        fitparser::Value::Byte(v) => Some(*v as f64),
+        fitparser::Value::Enum(v) => Some(*v as f64),
         fitparser::Value::SInt8(v) => Some(*v as f64),
-        fitparser::Value::UInt8(v) => Some(*v as f64),
+        fitparser::Value::UInt8(v) | fitparser::Value::UInt8z(v) => Some(*v as f64),
         fitparser::Value::SInt16(v) => Some(*v as f64),
-        fitparser::Value::UInt16(v) => Some(*v as f64),
+        fitparser::Value::UInt16(v) | fitparser::Value::UInt16z(v) => Some(*v as f64),
         fitparser::Value::SInt32(v) => Some(*v as f64),
-        fitparser::Value::UInt32(v) => Some(*v as f64),
+        fitparser::Value::UInt32(v) | fitparser::Value::UInt32z(v) => Some(*v as f64),
         fitparser::Value::SInt64(v) => Some(*v as f64),
-        fitparser::Value::UInt64(v) => Some(*v as f64),
+        fitparser::Value::UInt64(v) | fitparser::Value::UInt64z(v) => Some(*v as f64),
         _ => None,
     }
 }
@@ -1493,7 +1552,58 @@ fn parse_length_type_active(val: &fitparser::Value) -> Option<bool> {
 }
 
 fn round1_opt(v: f64) -> f64 {
-    (v * 10.0).round() / 10.0
+    let r = (v * 10.0).round() / 10.0;
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
+}
+
+fn median_f64(values: &[f64]) -> Option<f64> {
+    let mut clean: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if clean.is_empty() {
+        return None;
+    }
+    clean.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = clean.len();
+    if n % 2 == 1 {
+        Some(clean[n / 2])
+    } else {
+        Some((clean[n / 2 - 1] + clean[n / 2]) / 2.0)
+    }
+}
+
+fn mark_swim_length_outliers(swim_lengths: &mut [SwimLength]) {
+    let active_durs: Vec<f64> = swim_lengths
+        .iter()
+        .filter(|l| l.is_active)
+        .map(|l| if l.timer_sec > 0.0 { l.timer_sec } else { l.elapsed_sec })
+        .filter(|&d| d > 0.0)
+        .collect();
+    if active_durs.len() < 5 {
+        return;
+    }
+    let Some(med) = median_f64(&active_durs).filter(|&m| m > 0.0) else {
+        return;
+    };
+    let upper = med * 1.85;
+    let lower = med * 0.45;
+    for l in swim_lengths.iter_mut() {
+        if !l.is_active {
+            l.is_outlier = false;
+            continue;
+        }
+        let d = if l.timer_sec > 0.0 { l.timer_sec } else { l.elapsed_sec };
+        l.is_outlier = d > upper || d < lower;
+    }
+}
+
+fn value_as_f64_list(val: &fitparser::Value) -> Vec<f64> {
+    match val {
+        fitparser::Value::Array(items) => items.iter().filter_map(value_as_f64).collect(),
+        other => value_as_f64(other).into_iter().collect(),
+    }
 }
 
 fn build_swim_summary(
@@ -1506,6 +1616,7 @@ fn build_swim_summary(
     session_timer_sec: Option<f64>,
     session_elapsed_sec: Option<f64>,
     session_avg_stroke_count: Option<f64>,
+    session_avg_cadence: Option<f64>,
     session_swim_stroke: Option<&str>,
     session_avg_hr: Option<f64>,
     session_max_hr: Option<f64>,
@@ -1518,7 +1629,7 @@ fn build_swim_summary(
         .iter()
         .map(|l| if l.timer_sec > 0.0 { l.timer_sec } else { l.elapsed_sec })
         .sum();
-    let rest_time_sec: f64 = rest_lens
+    let rest_time_sec_raw: f64 = rest_lens
         .iter()
         .map(|l| if l.elapsed_sec > 0.0 { l.elapsed_sec } else { l.timer_sec })
         .sum();
@@ -1538,6 +1649,11 @@ fn build_swim_summary(
         .iter()
         .filter_map(|l| l.pace_sec_per_100m.filter(|&p| p > 15.0 && p < 600.0))
         .collect();
+    let non_outlier_paces: Vec<f64> = active_lens
+        .iter()
+        .filter(|l| !l.is_outlier)
+        .filter_map(|l| l.pace_sec_per_100m.filter(|&p| p > 15.0 && p < 600.0))
+        .collect();
     let lap_paces: Vec<f64> = laps
         .iter()
         .filter_map(|l| l.pace_sec_per_100m.filter(|&p| p > 15.0 && p < 600.0))
@@ -1553,7 +1669,11 @@ fn build_swim_summary(
         None
     };
 
-    let best_pace_sec_per_100m = if !length_paces.is_empty() {
+    let median_pace_sec_per_100m = median_f64(&length_paces).map(round1_opt);
+
+    let best_pace_sec_per_100m = if !non_outlier_paces.is_empty() {
+        non_outlier_paces.iter().copied().reduce(f64::min).map(round1_opt)
+    } else if !length_paces.is_empty() {
         length_paces.iter().copied().reduce(f64::min).map(round1_opt)
     } else if !lap_paces.is_empty() {
         lap_paces.iter().copied().reduce(f64::min).map(round1_opt)
@@ -1611,9 +1731,20 @@ fn build_swim_summary(
             }
         };
 
-    let swolfs: Vec<f64> = active_lens.iter().filter_map(|l| l.swolf).collect();
-    let avg_swolf = if !swolfs.is_empty() {
-        Some(round1_opt(swolfs.iter().sum::<f64>() / swolfs.len() as f64))
+    let all_swolfs: Vec<f64> = active_lens.iter().filter_map(|l| l.swolf).collect();
+    let non_outlier_swolfs: Vec<f64> = active_lens
+        .iter()
+        .filter(|l| !l.is_outlier)
+        .filter_map(|l| l.swolf)
+        .collect();
+    let avg_swolf = if !non_outlier_swolfs.is_empty() {
+        Some(round1_opt(
+            non_outlier_swolfs.iter().sum::<f64>() / non_outlier_swolfs.len() as f64,
+        ))
+    } else if !all_swolfs.is_empty() {
+        Some(round1_opt(
+            all_swolfs.iter().sum::<f64>() / all_swolfs.len() as f64,
+        ))
     } else {
         let lap_swolfs: Vec<f64> = laps.iter().filter_map(|l| l.swolf).collect();
         if !lap_swolfs.is_empty() {
@@ -1624,6 +1755,8 @@ fn build_swim_summary(
             None
         }
     };
+    let median_swolf = median_f64(&all_swolfs).map(round1_opt);
+    let outlier_lengths = active_lens.iter().filter(|l| l.is_outlier).count();
 
     let stroke_counts: Vec<f64> = active_lens
         .iter()
@@ -1660,7 +1793,7 @@ fn build_swim_summary(
                 lap_cads.iter().sum::<f64>() / lap_cads.len() as f64,
             ))
         } else {
-            None
+            session_avg_cadence.map(round1_opt)
         }
     };
 
@@ -1702,13 +1835,16 @@ fn build_swim_summary(
         rest_lengths: rest_lens.len(),
         active_distance_m: round1_opt(active_distance_m),
         active_time_sec: round1_opt(active_time_sec),
-        rest_time_sec: round1_opt(rest_time_sec),
+        rest_time_sec: round1_opt(rest_time_sec_raw),
         avg_pace_sec_per_100m,
+        median_pace_sec_per_100m,
         best_pace_sec_per_100m,
         first_half_pace_sec_per_100m,
         second_half_pace_sec_per_100m,
         pace_drift_sec_per_100m,
         avg_swolf,
+        median_swolf,
+        outlier_lengths,
         avg_strokes_per_length,
         avg_stroke_rate_spm,
         primary_stroke,
@@ -1729,7 +1865,9 @@ pub fn parse_fit_track(
     let mut raw_pool_length: Option<f64> = None;
     let mut pool_length_unit: Option<String> = None;
     let mut session_num_active_lengths: Option<u32> = None;
+    let mut session_total_strokes: Option<u32> = None;
     let mut session_avg_stroke_count: Option<f64> = None;
+    let mut session_avg_cadence: Option<f64> = None;
     let mut session_swim_stroke: Option<String> = None;
     let mut session_distance_m: Option<f64> = None;
     let mut session_elapsed_sec: Option<f64> = None;
@@ -1739,9 +1877,11 @@ pub fn parse_fit_track(
     let mut session_calories: Option<f64> = None;
     let mut aerobic_te: Option<f64> = None;
     let mut anaerobic_te: Option<f64> = None;
+    let mut session_start_ts: Option<f64> = None;
     let mut earliest_ts: Option<f64> = None;
 
     // Pass 1: inspect DeviceInfo, Session metadata, and earliest timestamp
+    // (MesgNum::Hr is intentionally excluded here because Garmin buffers pre-session HR.)
     for msg in &records {
         match msg.kind() {
             fitparser::profile::MesgNum::DeviceInfo => {
@@ -1770,8 +1910,19 @@ pub fn parse_fit_track(
                             session_num_active_lengths =
                                 value_as_f64(field.value()).map(|v| v.max(0.0).round() as u32);
                         }
+                        "total_strokes" | "total_cycles" => {
+                            if session_total_strokes.is_none() {
+                                session_total_strokes =
+                                    value_as_f64(field.value()).map(|v| v.max(0.0).round() as u32);
+                            }
+                        }
                         "avg_stroke_count" => {
                             session_avg_stroke_count = value_as_f64(field.value());
+                        }
+                        "avg_cadence" | "avg_swimming_cadence" => {
+                            if session_avg_cadence.is_none() {
+                                session_avg_cadence = value_as_f64(field.value());
+                            }
                         }
                         "swim_stroke" => {
                             session_swim_stroke = parse_swim_stroke_name(field.value());
@@ -1789,6 +1940,7 @@ pub fn parse_fit_track(
                         "start_time" => {
                             if let fitparser::Value::Timestamp(dt) = field.value() {
                                 let t = dt.timestamp() as f64;
+                                session_start_ts = Some(session_start_ts.map_or(t, |e| e.min(t)));
                                 earliest_ts = Some(earliest_ts.map_or(t, |e| e.min(t)));
                             }
                         }
@@ -1807,6 +1959,14 @@ pub fn parse_fit_track(
                 }
             }
             _ => {}
+        }
+    }
+
+    if session_avg_stroke_count.is_none() {
+        if let (Some(ts), Some(nal)) = (session_total_strokes, session_num_active_lengths) {
+            if ts > 0 && nal > 0 {
+                session_avg_stroke_count = Some(round1_opt(ts as f64 / nal as f64));
+            }
         }
     }
 
@@ -1843,15 +2003,80 @@ pub fn parse_fit_track(
         SportFamily::Running
     };
 
-    // Pass 2: extract 1Hz Records, Lengths, and Laps
+    // Pass 2: extract 1Hz Records, Lengths, Laps, and fallback Hr messages
     let mut points = Vec::new();
     let mut laps = Vec::new();
     let mut swim_lengths = Vec::new();
+    let mut hr_samples: Vec<(f64, f64)> = Vec::new();
+    let mut hr_cursor_ts: Option<f64> = None;
+    let mut last_hr_event_ts: Option<f64> = None;
     let mut base_ts = earliest_ts;
     let mut last_distance_m = 0.0_f64;
     let mut length_cursor_sec = 0.0_f64;
 
     for msg in records {
+        if msg.kind() == fitparser::profile::MesgNum::Hr {
+            let mut msg_ts: Option<f64> = None;
+            let mut frac_ts: f64 = 0.0;
+            let mut bpms: Vec<f64> = Vec::new();
+            let mut evt_ts: Vec<f64> = Vec::new();
+            for field in msg.fields() {
+                match field.name() {
+                    "timestamp" => {
+                        if let fitparser::Value::Timestamp(dt) = field.value() {
+                            msg_ts = Some(dt.timestamp() as f64);
+                        }
+                    }
+                    "fractional_timestamp" => {
+                        frac_ts = value_as_f64(field.value()).unwrap_or(0.0);
+                    }
+                    "filtered_bpm" => {
+                        bpms = value_as_f64_list(field.value());
+                    }
+                    "event_timestamp" | "event_timestamp_12" => {
+                        evt_ts = value_as_f64_list(field.value());
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ts) = msg_ts {
+                hr_cursor_ts = Some(ts + frac_ts);
+            }
+            let valid_bpms: Vec<f64> = bpms
+                .into_iter()
+                .filter(|&b| (30.0..=240.0).contains(&b))
+                .collect();
+            for (idx, bpm) in valid_bpms.into_iter().enumerate() {
+                let mut advanced = false;
+                if let Some(&ev) = evt_ts.get(idx).filter(|&&v| v > 0.0 && v.is_finite()) {
+                    if let Some(prev_ev) = last_hr_event_ts {
+                        let raw_dt = if ev >= prev_ev {
+                            ev - prev_ev
+                        } else if ev < 1024.0 && prev_ev < 1024.0 {
+                            (1024.0 - prev_ev) + ev
+                        } else {
+                            -1.0
+                        };
+                        if (0.2..=30.0).contains(&raw_dt) {
+                            if let Some(ref mut cur) = hr_cursor_ts {
+                                *cur += raw_dt;
+                                advanced = true;
+                            }
+                        }
+                    }
+                    last_hr_event_ts = Some(ev);
+                }
+                if !advanced && !(idx == 0 && msg_ts.is_some()) {
+                    if let Some(ref mut cur) = hr_cursor_ts {
+                        *cur += 1.0;
+                    }
+                }
+                if let Some(cur) = hr_cursor_ts {
+                    hr_samples.push((cur, bpm));
+                }
+            }
+            continue;
+        }
         if msg.kind() == fitparser::profile::MesgNum::Length {
             let mut start_ts: Option<f64> = None;
             let mut end_ts: Option<f64> = None;
@@ -1948,6 +2173,7 @@ pub fn parse_fit_track(
                 pace_sec_per_100m,
                 swolf,
                 avg_hr_bpm: None,
+                is_outlier: false,
             });
             continue;
         }
@@ -2150,6 +2376,80 @@ pub fn parse_fit_track(
         });
     }
 
+    // Fallback HR extraction from MesgNum::Hr (e.g., HRM-Swim stored-and-forwarded beats)
+    // ONLY used if MesgNum::Record yielded zero valid heart_rate_bpm samples.
+    let has_record_hr = points
+        .iter()
+        .any(|p| p.heart_rate_bpm.map_or(false, |h| h > 30.0));
+    if !has_record_hr && !hr_samples.is_empty() {
+        let origin = session_start_ts
+            .or(earliest_ts)
+            .unwrap_or_else(|| hr_samples[0].0);
+        let max_dur = session_elapsed_sec
+            .or(session_timer_sec)
+            .filter(|&d| d > 0.0)
+            .unwrap_or(86_400.0);
+
+        let mut per_sec: std::collections::BTreeMap<i64, (f64, usize)> =
+            std::collections::BTreeMap::new();
+        for (abs_ts, bpm) in &hr_samples {
+            if *abs_ts >= origin - 5.0 && *abs_ts <= origin + max_dur + 5.0 {
+                let sec = (*abs_ts - origin).max(0.0).round() as i64;
+                let entry = per_sec.entry(sec).or_insert((0.0, 0));
+                entry.0 += *bpm;
+                entry.1 += 1;
+            }
+        }
+
+        if !per_sec.is_empty() {
+            if points.is_empty() {
+                for (sec, (sum, cnt)) in per_sec {
+                    let hr_bpm = round1_opt(sum / cnt as f64);
+                    let t = sec as f64;
+                    points.push(FitTrackPoint {
+                        timestamp_sec: t,
+                        time_sec: t,
+                        distance_m: 0.0,
+                        speed_mps: 0.0,
+                        pace_sec_per_km: None,
+                        heart_rate_bpm: Some(hr_bpm),
+                        cadence_spm: None,
+                        altitude_m: None,
+                        power_w: None,
+                        gct_ms: None,
+                        stance_time_pct: None,
+                        vertical_oscillation_mm: None,
+                        vertical_ratio_pct: None,
+                        step_length_mm: None,
+                        stance_balance_left_pct: None,
+                        temperature_c: None,
+                        respiration_brpm: None,
+                        latitude_deg: None,
+                        longitude_deg: None,
+                        impact_load: None,
+                    });
+                }
+            } else {
+                for pt in &mut points {
+                    let sec = pt.timestamp_sec.round() as i64;
+                    let matched = per_sec
+                        .get(&sec)
+                        .or_else(|| per_sec.get(&(sec - 1)))
+                        .or_else(|| per_sec.get(&(sec + 1)));
+                    if let Some(&(sum, cnt)) = matched {
+                        pt.heart_rate_bpm = Some(round1_opt(sum / cnt as f64));
+                    }
+                }
+            }
+        }
+    }
+
+    if session_swim_stroke.is_none() {
+        session_swim_stroke = laps.iter().find_map(|l| l.swim_stroke.clone());
+    }
+
+    mark_swim_length_outliers(&mut swim_lengths);
+
     for len in &mut swim_lengths {
         let start = len.start_time_sec;
         let end = start + len.elapsed_sec;
@@ -2177,6 +2477,7 @@ pub fn parse_fit_track(
             session_timer_sec,
             session_elapsed_sec,
             session_avg_stroke_count,
+            session_avg_cadence,
             session_swim_stroke.as_deref(),
             session_avg_hr,
             session_max_hr,
@@ -2204,7 +2505,7 @@ pub fn parse_fit_track(
     analysis.session_calories = session_calories;
     analysis.aerobic_te = aerobic_te;
     analysis.anaerobic_te = anaerobic_te;
-    analysis.parser_version = 2;
+    analysis.parser_version = 3;
     analysis.forensic_telemetry = Some(
         crate::forensic_extractor::extract_forensic_telemetry_sport_aware(
             &analysis.full_points,
@@ -2585,7 +2886,7 @@ pub fn analyze_fit_points(
         session_calories: None,
         aerobic_te: None,
         anaerobic_te: None,
-        parser_version: 2,
+        parser_version: 3,
     }
 }
 

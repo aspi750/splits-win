@@ -692,11 +692,14 @@ export interface SportTelemetrySummary {
   active_lengths?: number | null;
   pool_length_m?: number | null;
   avg_pace_sec_per_100m?: number | null;
+  median_pace_sec_per_100m?: number | null;
   best_pace_sec_per_100m?: number | null;
   first_half_pace_sec_per_100m?: number | null;
   second_half_pace_sec_per_100m?: number | null;
   pace_drift_sec_per_100m?: number | null;
   avg_swolf?: number | null;
+  median_swolf?: number | null;
+  outlier_lengths?: number;
   avg_stroke_rate_spm?: number | null;
   avg_speed_kmh?: number | null;
   avg_power_w?: number | null;
@@ -808,6 +811,7 @@ export interface SwimLength {
   pace_sec_per_100m?: number | null;
   swolf?: number | null;
   avg_hr_bpm?: number | null;
+  is_outlier?: boolean;
 }
 
 export interface SwimSummary {
@@ -820,11 +824,14 @@ export interface SwimSummary {
   active_time_sec: number;
   rest_time_sec: number;
   avg_pace_sec_per_100m?: number | null;
+  median_pace_sec_per_100m?: number | null;
   best_pace_sec_per_100m?: number | null;
   first_half_pace_sec_per_100m?: number | null;
   second_half_pace_sec_per_100m?: number | null;
   pace_drift_sec_per_100m?: number | null;
   avg_swolf?: number | null;
+  median_swolf?: number | null;
+  outlier_lengths?: number;
   avg_strokes_per_length?: number | null;
   avg_stroke_rate_spm?: number | null;
   primary_stroke?: string | null;
@@ -863,6 +870,7 @@ export interface FitBaselineProbe {
 export interface ActivityDetailPayload {
   activity: ActivityRecord;
   track: FitTrackAnalysis | null;
+  track_fetch_error?: string | null;
 }
 
 export interface NightHrvReading {

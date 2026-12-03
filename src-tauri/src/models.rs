@@ -2129,6 +2129,8 @@ pub struct SwimLength {
     pub swolf: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_hr_bpm: Option<f64>,
+    #[serde(default)]
+    pub is_outlier: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -2146,6 +2148,8 @@ pub struct SwimSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_pace_sec_per_100m: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_pace_sec_per_100m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub best_pace_sec_per_100m: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_half_pace_sec_per_100m: Option<f64>,
@@ -2155,6 +2159,10 @@ pub struct SwimSummary {
     pub pace_drift_sec_per_100m: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_swolf: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_swolf: Option<f64>,
+    #[serde(default)]
+    pub outlier_lengths: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_strokes_per_length: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2435,6 +2443,8 @@ pub struct FitTrackAnalysis {
 pub struct ActivityDetailPayload {
     pub activity: ActivityRecord,
     pub track: Option<FitTrackAnalysis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_fetch_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

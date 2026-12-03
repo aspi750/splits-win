@@ -719,7 +719,11 @@ fn reclassify_activity_as_hyrox(
         };
         let _ = db.upsert_fit_track(activity_id, t);
     }
-    Ok(ActivityDetailPayload { activity, track })
+    Ok(ActivityDetailPayload {
+        activity,
+        track,
+        track_fetch_error: None,
+    })
 }
 
 #[tauri::command]
@@ -775,7 +779,8 @@ async fn load_or_fetch_fit_track(
     store: &SharedStore,
     db: &Database,
     activity_id: i64,
-) -> Result<Option<FitTrackAnalysis>, String> {
+    force_refresh: bool,
+) -> Result<(Option<FitTrackAnalysis>, Option<String>), String> {
     let config = store.load_athlete_config().map_err(|e| e.to_string())?.unwrap_or_default();
     let activity_opt = db.get_activity(activity_id).map_err(|e| e.to_string())?;
     let sport_family = activity_opt
@@ -783,17 +788,30 @@ async fn load_or_fetch_fit_track(
         .map(|a| classify_sport_family(&a.type_key))
         .unwrap_or(SportFamily::Running);
 
+    let mut fetch_error: Option<String> = None;
+
     if let Some(mut track) = db.get_fit_track(activity_id).map_err(|e| e.to_string())? {
-        let needs_v2_upgrade = track.parser_version < 2
-            && (track.full_points.is_empty()
-                || (sport_family == SportFamily::Swimming && track.swim_summary.is_none()));
-        if needs_v2_upgrade {
+        let needs_upgrade = force_refresh
+            || (track.parser_version < 3
+                && (track.full_points.is_empty() || sport_family == SportFamily::Swimming));
+        if needs_upgrade {
             let client = garmin::GarminClient::new(None);
-            if let Ok(bytes) = client.download_fit_bytes(activity_id).await {
-                if let Ok(parsed) = garmin::parse_fit_track(activity_id, &bytes, &config) {
-                    let _ = db.upsert_fit_track(activity_id, &parsed);
-                    let _ = db.set_activity_fit_temp_source(activity_id, &parsed.temp_source);
-                    return Ok(Some(parsed));
+            match client.download_fit_bytes(activity_id).await {
+                Ok(bytes) => match garmin::parse_fit_track(activity_id, &bytes, &config) {
+                    Ok(parsed) => {
+                        let _ = db.upsert_fit_track(activity_id, &parsed);
+                        let _ = db.set_activity_fit_temp_source(activity_id, &parsed.temp_source);
+                        return Ok((Some(parsed), None));
+                    }
+                    Err(err) => {
+                        eprintln!("[fit_track] activity {activity_id} parse failed: {err}");
+                        fetch_error = Some(err);
+                    }
+                },
+                Err(err) => {
+                    let msg = err.to_string();
+                    eprintln!("[fit_track] activity {activity_id} download failed: {msg}");
+                    fetch_error = Some(msg);
                 }
             }
         }
@@ -813,7 +831,7 @@ async fn load_or_fetch_fit_track(
             let _ = db.upsert_fit_track(activity_id, &track);
         }
         let _ = db.set_activity_fit_temp_source(activity_id, &track.temp_source);
-        return Ok(Some(track));
+        return Ok((Some(track), fetch_error));
     }
 
     // Lazily fetch & decode .fit if Garmin key is available
@@ -825,26 +843,41 @@ async fn load_or_fetch_fit_track(
                 let _ = db.set_activity_fit_temp_source(activity_id, &parsed.temp_source);
                 Some(parsed)
             }
-            Err(_) => None,
+            Err(err) => {
+                eprintln!("[fit_track] activity {activity_id} parse failed: {err}");
+                fetch_error = Some(err);
+                None
+            }
         },
-        Err(_) => None,
+        Err(err) => {
+            let msg = err.to_string();
+            eprintln!("[fit_track] activity {activity_id} download failed: {msg}");
+            fetch_error = Some(msg);
+            None
+        }
     };
-    Ok(track)
+    Ok((track, fetch_error))
 }
 
 #[tauri::command]
 async fn get_activity_detail(
     state: State<'_, AppState>,
     activity_id: i64,
+    force_refresh: Option<bool>,
 ) -> Result<ActivityDetailPayload, String> {
     let store = state.load_store()?;
     let db = state.open_db()?;
-    let track = load_or_fetch_fit_track(&store, &db, activity_id).await?;
+    let (track, track_fetch_error) =
+        load_or_fetch_fit_track(&store, &db, activity_id, force_refresh.unwrap_or(false)).await?;
     let activity = db
         .get_activity(activity_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Activity {activity_id} not found"))?;
-    Ok(ActivityDetailPayload { activity, track })
+    Ok(ActivityDetailPayload {
+        activity,
+        track,
+        track_fetch_error,
+    })
 }
 
 #[tauri::command]
@@ -1213,9 +1246,10 @@ async fn export_1hz_csv(
     let target_pb = validate_path_extension(&target_path, &["csv"])?;
     let store = state.load_store()?;
     let db = state.open_db()?;
-    let track = load_or_fetch_fit_track(&store, &db, activity_id)
-        .await?
-        .ok_or_else(|| format!("No 1Hz FIT track available for activity {activity_id}."))?;
+    let (track_opt, track_err) = load_or_fetch_fit_track(&store, &db, activity_id, false).await?;
+    let track = track_opt.ok_or_else(|| {
+        track_err.unwrap_or_else(|| format!("No 1Hz FIT track available for activity {activity_id}."))
+    })?;
     if track.full_points.is_empty() {
         return Err("Track contains zero 1Hz points.".to_string());
     }

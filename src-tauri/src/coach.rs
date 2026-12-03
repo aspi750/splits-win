@@ -1278,6 +1278,14 @@ pub fn build_activity_detail_tool_payload(
     } else {
         None
     };
+    let median_pace_sec_per_100m = if sport_family == SportFamily::Swimming {
+        track
+            .as_ref()
+            .and_then(|t| t.swim_summary.as_ref())
+            .and_then(|s| s.median_pace_sec_per_100m)
+    } else {
+        None
+    };
     let avg_speed_kmh = if sport_family == SportFamily::Cycling && act.distance_m > 50.0 && dur_sec > 0.0 {
         Some(round1((act.distance_m / 1000.0) / (dur_sec / 3600.0)))
     } else {
@@ -1307,6 +1315,8 @@ pub fn build_activity_detail_tool_payload(
             "swim_hr_offset_bpm": swim_hr_offset_bpm,
             "avg_pace_sec_per_100m": avg_pace_sec_per_100m,
             "avg_pace_min_per_100m": avg_pace_sec_per_100m.map(format_swim_pace),
+            "median_pace_sec_per_100m": median_pace_sec_per_100m,
+            "median_pace_min_per_100m": median_pace_sec_per_100m.map(format_swim_pace),
             "forbidden_metrics": ["min/km", "km/h", "running_cadence_spm", "gct_ms", "stance_balance", "sweat_matrix", "tempe_sensor"],
         }),
         SportFamily::Cycling => json!({
@@ -1347,6 +1357,8 @@ pub fn build_activity_detail_tool_payload(
         "is_weight_provisional": resolved_weight.as_ref().map(|w| w.is_provisional),
         "temp_source": effective_temp_source,
         "fit_track_cached": track.is_some(),
+        "fit_parser_version": track.as_ref().map(|t| t.parser_version),
+        "fit_track_stale": track.as_ref().map_or(false, |t| t.parser_version < 3),
         "splits": if is_running { track.as_ref().map(|t| &t.splits) } else { None },
         "laps": track.as_ref().map(|t| &t.laps),
         "swim_summary": track.as_ref().and_then(|t| t.swim_summary.as_ref()),

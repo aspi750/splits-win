@@ -107,6 +107,8 @@ pub struct SportTelemetrySummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_pace_sec_per_100m: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_pace_sec_per_100m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub best_pace_sec_per_100m: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_half_pace_sec_per_100m: Option<f64>,
@@ -116,6 +118,10 @@ pub struct SportTelemetrySummary {
     pub pace_drift_sec_per_100m: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_swolf: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_swolf: Option<f64>,
+    #[serde(default)]
+    pub outlier_lengths: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_stroke_rate_spm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -785,11 +791,14 @@ pub fn extract_forensic_telemetry_sport_aware(
                 active_lengths: None,
                 pool_length_m: None,
                 avg_pace_sec_per_100m: None,
+                median_pace_sec_per_100m: None,
                 best_pace_sec_per_100m: None,
                 first_half_pace_sec_per_100m: None,
                 second_half_pace_sec_per_100m: None,
                 pace_drift_sec_per_100m: None,
                 avg_swolf: None,
+                median_swolf: None,
+                outlier_lengths: 0,
                 avg_stroke_rate_spm: None,
                 avg_speed_kmh: None,
                 avg_power_w: rep.power_w.as_ref().map(|p| p.mean),
@@ -856,6 +865,7 @@ pub fn extract_forensic_telemetry_sport_aware(
                 active_lengths: swim_summary.map(|s| s.active_lengths),
                 pool_length_m: swim_summary.and_then(|s| s.pool_length_m),
                 avg_pace_sec_per_100m: swim_summary.and_then(|s| s.avg_pace_sec_per_100m),
+                median_pace_sec_per_100m: swim_summary.and_then(|s| s.median_pace_sec_per_100m),
                 best_pace_sec_per_100m: swim_summary.and_then(|s| s.best_pace_sec_per_100m),
                 first_half_pace_sec_per_100m: swim_summary
                     .and_then(|s| s.first_half_pace_sec_per_100m),
@@ -863,6 +873,8 @@ pub fn extract_forensic_telemetry_sport_aware(
                     .and_then(|s| s.second_half_pace_sec_per_100m),
                 pace_drift_sec_per_100m: swim_summary.and_then(|s| s.pace_drift_sec_per_100m),
                 avg_swolf: swim_summary.and_then(|s| s.avg_swolf),
+                median_swolf: swim_summary.and_then(|s| s.median_swolf),
+                outlier_lengths: swim_summary.map_or(0, |s| s.outlier_lengths),
                 avg_stroke_rate_spm: swim_summary.and_then(|s| s.avg_stroke_rate_spm),
                 avg_speed_kmh: None,
                 avg_power_w: None,
@@ -908,11 +920,14 @@ pub fn extract_forensic_telemetry_sport_aware(
                 active_lengths: None,
                 pool_length_m: None,
                 avg_pace_sec_per_100m: None,
+                median_pace_sec_per_100m: None,
                 best_pace_sec_per_100m: None,
                 first_half_pace_sec_per_100m: None,
                 second_half_pace_sec_per_100m: None,
                 pace_drift_sec_per_100m: None,
                 avg_swolf: None,
+                median_swolf: None,
+                outlier_lengths: 0,
                 avg_stroke_rate_spm: None,
                 avg_speed_kmh,
                 avg_power_w: rep.power_w.as_ref().map(|p| p.mean),
@@ -960,11 +975,14 @@ pub fn extract_forensic_telemetry_sport_aware(
                 active_lengths: None,
                 pool_length_m: None,
                 avg_pace_sec_per_100m: None,
+                median_pace_sec_per_100m: None,
                 best_pace_sec_per_100m: None,
                 first_half_pace_sec_per_100m: None,
                 second_half_pace_sec_per_100m: None,
                 pace_drift_sec_per_100m: None,
                 avg_swolf: None,
+                median_swolf: None,
+                outlier_lengths: 0,
                 avg_stroke_rate_spm: None,
                 avg_speed_kmh,
                 avg_power_w: rep.power_w.as_ref().map(|p| p.mean),
@@ -1001,12 +1019,16 @@ impl ForensicTelemetryReport {
                         "- **Active Swim vs Rest**: {active_str} / {rest_str}{lengths_str}"
                     ));
                     if let Some(avg_p) = summary.avg_pace_sec_per_100m {
+                        let median_part = summary
+                            .median_pace_sec_per_100m
+                            .map(|m| format!(" | **Median**: {}", fmt_swim_pace(m)))
+                            .unwrap_or_default();
                         let best_part = summary
                             .best_pace_sec_per_100m
                             .map(|b| format!(" | **Best**: {}", fmt_swim_pace(b)))
                             .unwrap_or_default();
                         lines.push(format!(
-                            "- **Swim Pace**: {}{best_part}",
+                            "- **Swim Pace**: {}{median_part}{best_part}",
                             fmt_swim_pace(avg_p)
                         ));
                     }
@@ -1023,11 +1045,20 @@ impl ForensicTelemetryReport {
                         ));
                     }
                     if let Some(swolf) = summary.avg_swolf {
+                        let median_s = summary
+                            .median_swolf
+                            .map(|m| format!(" (median {:.1})", m))
+                            .unwrap_or_default();
                         let rate = summary
                             .avg_stroke_rate_spm
                             .map(|r| format!(" | **Stroke Rate**: {:.0} spm", r))
                             .unwrap_or_default();
-                        lines.push(format!("- **Avg SWOLF**: {:.1}{rate}", swolf));
+                        let outlier_note = if summary.outlier_lengths > 0 {
+                            format!(" | **Wall-Pause Outliers Excluded**: {}", summary.outlier_lengths)
+                        } else {
+                            String::new()
+                        };
+                        lines.push(format!("- **Avg SWOLF**: {:.1}{median_s}{rate}{outlier_note}", swolf));
                     } else if let Some(rate) = summary.avg_stroke_rate_spm {
                         lines.push(format!("- **Stroke Rate**: {:.0} spm", rate));
                     }

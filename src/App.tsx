@@ -475,6 +475,7 @@ export default function App() {
   const [selectedActivity, setSelectedActivity] = useState<ActivityDetailPayload | null>(null);
   const [detailReturnTab, setDetailReturnTab] = useState<NavTab>("activities");
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const [reloadingFit, setReloadingFit] = useState(false);
   const [analyticsData, setAnalyticsData] = useState<AnalyticsDatasetPayload | null>(null);
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const [recordsData, setRecordsData] = useState<RecordsPayload | null>(null);
@@ -1894,6 +1895,20 @@ export default function App() {
 
   async function analyzeInCoach(activity: ActivityRecord) {
     setTab("coach");
+    const loadedCurrent =
+      selectedActivity?.activity.garmin_id === activity.garmin_id ? selectedActivity.track : null;
+    if (!loadedCurrent || (loadedCurrent.parser_version ?? 0) < 3) {
+      try {
+        const refreshed = await invoke<ActivityDetailPayload>("get_activity_detail", {
+          activityId: activity.garmin_id,
+        });
+        if (selectedActivity?.activity.garmin_id === activity.garmin_id) {
+          setSelectedActivity(refreshed);
+        }
+      } catch {
+        // Non-fatal: proceed to Coach with cached or summary data
+      }
+    }
     const nameLabel = activity.name || activity.type_key;
     const dateLabel = activity.start_iso.slice(0, 10);
     const family = classifySportFamily(activity.type_key);
@@ -3283,6 +3298,20 @@ export default function App() {
               }
             }}
             onAnalyze={() => void analyzeInCoach(selectedActivity.activity)}
+            reloadingFit={reloadingFit}
+            onRefreshFit={async () => {
+              if (reloadingFit) return;
+              setReloadingFit(true);
+              try {
+                const refreshed = await invoke<ActivityDetailPayload>("get_activity_detail", {
+                  activityId: selectedActivity.activity.garmin_id,
+                  forceRefresh: true,
+                });
+                setSelectedActivity(refreshed);
+              } finally {
+                setReloadingFit(false);
+              }
+            }}
             onToggleHyrox={async (isHyrox: boolean) => {
               const updated = await invoke<ActivityDetailPayload>("reclassify_activity_as_hyrox", {
                 activityId: selectedActivity.activity.garmin_id,
@@ -6587,8 +6616,10 @@ function ActivityDetailView({
   hyroxEnabled,
   vt1Bpm,
   swimHrOffsetBpm,
+  reloadingFit,
   onBack,
   onAnalyze,
+  onRefreshFit,
   onToggleHyrox,
   onActivityUpdated,
 }: {
@@ -6596,8 +6627,10 @@ function ActivityDetailView({
   hyroxEnabled: boolean;
   vt1Bpm?: number | null;
   swimHrOffsetBpm?: number | null;
+  reloadingFit: boolean;
   onBack: () => void;
   onAnalyze: () => void;
+  onRefreshFit: () => Promise<void>;
   onToggleHyrox: (isHyrox: boolean) => Promise<void>;
   onActivityUpdated: (updated: ActivityRecord) => Promise<void>;
 }) {
@@ -6607,6 +6640,7 @@ function ActivityDetailView({
   const sportFamily = classifySportFamily(a.type_key);
   const waterSport = isWaterSport(a.type_key);
   const isSwimming = sportFamily === "swimming";
+  const isOpenWaterSwim = a.type_key.toLowerCase().includes("open_water");
   const isCycling = sportFamily === "cycling";
   const isStrengthOrNoGps =
     sportFamily === "strength_hiit" || (sportFamily === "other_cardio" && a.distance_m < 100);
@@ -6615,6 +6649,9 @@ function ActivityDetailView({
   const avgPace = km > 0.1 && a.moving_duration_sec > 0 ? a.moving_duration_sec / km : null;
   const swimSummary = track?.swim_summary ?? null;
   const swimLengths = track?.swim_lengths ?? [];
+  const showFitUpgradeNotice =
+    Boolean(detail.track_fetch_error) ||
+    (isSwimming && !isOpenWaterSwim && ((track?.parser_version ?? 0) < 3 || swimLengths.length === 0));
   const swimAvgPace100 =
     swimSummary?.avg_pace_sec_per_100m ??
     (a.distance_m > 20 && durSec > 0 ? durSec / (a.distance_m / 100) : null);
@@ -7032,6 +7069,36 @@ function ActivityDetailView({
             </div>
           </div>
         )}
+        {showFitUpgradeNotice && (
+          <div
+            style={{
+              marginBottom: 14,
+              padding: "10px 12px",
+              borderRadius: 8,
+              border: "1px solid var(--amber)",
+              background: "rgba(245, 158, 11, 0.10)",
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 10,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ fontSize: 12.5, lineHeight: 1.45 }}>
+              <strong>FIT Telemetry Notice:</strong>{" "}
+              {detail.track_fetch_error
+                ? detail.track_fetch_error
+                : "Detailed length & 1Hz HR FIT data needs a fresh download from Garmin Connect."}
+            </div>
+            <button
+              className="secondary"
+              disabled={reloadingFit}
+              onClick={() => void onRefreshFit()}
+            >
+              {reloadingFit ? "Re-fetching FIT…" : "Re-fetch FIT Telemetry"}
+            </button>
+          </div>
+        )}
         <div className="grid activity-stat-grid">
           {isSwimming ? (
             <>
@@ -7074,8 +7141,12 @@ function ActivityDetailView({
               <div className="card">
                 <div className="muted">Pool · Active Lengths</div>
                 <div className="metric-val">
-                  {swimSummary?.pool_length_m ? `${swimSummary.pool_length_m}m` : "Open Water"} ·{" "}
-                  {swimSummary ? swimSummary.active_lengths : track?.laps?.length ?? "–"}
+                  {swimSummary?.pool_length_m
+                    ? `${swimSummary.pool_length_m}m`
+                    : isOpenWaterSwim
+                      ? "Open Water"
+                      : "Pool Swim"}{" "}
+                  · {swimSummary ? swimSummary.active_lengths : track?.laps?.length ?? "–"}
                 </div>
               </div>
             </>
@@ -7250,11 +7321,20 @@ function ActivityDetailView({
               {swimSummary && (
                 <div className="grid activity-stat-grid" style={{ marginBottom: forensic?.hr_zones ? 14 : 0 }}>
                   <div className="card">
-                    <div className="muted">Best / Avg Pace</div>
-                    <div className="metric-val" style={{ fontSize: 16 }}>
-                      {formatSwimPace(swimSummary.best_pace_sec_per_100m)} /{" "}
-                      {formatSwimPace(swimSummary.avg_pace_sec_per_100m)}
+                    <div className="muted">
+                      {swimSummary.median_pace_sec_per_100m != null ? "Median / Avg / Best Pace" : "Best / Avg Pace"}
                     </div>
+                    <div className="metric-val" style={{ fontSize: 16 }}>
+                      {swimSummary.median_pace_sec_per_100m != null
+                        ? `${formatSwimPace(swimSummary.median_pace_sec_per_100m)} · ${formatSwimPace(swimSummary.avg_pace_sec_per_100m)}`
+                        : `${formatSwimPace(swimSummary.best_pace_sec_per_100m)} / ${formatSwimPace(swimSummary.avg_pace_sec_per_100m)}`}
+                    </div>
+                    {swimSummary.median_pace_sec_per_100m != null && swimSummary.best_pace_sec_per_100m != null && (
+                      <span className="pill">best {formatSwimPace(swimSummary.best_pace_sec_per_100m)}</span>
+                    )}
+                    {(swimSummary.outlier_lengths ?? 0) > 0 && (
+                      <span className="pill">{swimSummary.outlier_lengths} wall-pause outliers</span>
+                    )}
                   </div>
                   <div className="card">
                     <div className="muted">1st vs 2nd Half Pace</div>
@@ -7317,8 +7397,8 @@ function ActivityDetailView({
                       >
                         <td style={{ padding: 6 }}>{len.length_index}</td>
                         <td style={{ padding: 6 }}>
-                          <span className={`pill ${len.is_active ? "green" : ""}`}>
-                            {len.is_active ? "Active" : "Rest"}
+                          <span className={`pill ${len.is_outlier ? "amber" : len.is_active ? "green" : ""}`}>
+                            {len.is_outlier ? "Outlier" : len.is_active ? "Active" : "Rest"}
                           </span>
                         </td>
                         <td style={{ padding: 6 }}>{len.is_active ? len.stroke_type ?? "–" : "rest"}</td>
@@ -8047,6 +8127,7 @@ function SwimLengthsChart({
       ? lengths.map((l) => ({
           index: l.length_index,
           isActive: l.is_active,
+          isOutlier: Boolean(l.is_outlier),
           pace100: l.pace_sec_per_100m ?? null,
           swolf: l.swolf ?? null,
           strokes: l.strokes ?? null,
@@ -8058,6 +8139,7 @@ function SwimLengthsChart({
       : laps.map((lap, idx) => ({
           index: idx + 1,
           isActive: lap.distance_m > 0,
+          isOutlier: false,
           pace100:
             lap.pace_sec_per_100m ??
             (lap.distance_m > 0 && lap.moving_sec > 0 ? lap.moving_sec / (lap.distance_m / 100) : null),
@@ -8071,8 +8153,24 @@ function SwimLengthsChart({
 
   if (items.length === 0) return null;
 
-  const paces = items.map((i) => i.pace100).filter((v): v is number => v != null && v > 15 && v < 600);
-  const swolfs = items.map((i) => i.swolf).filter((v): v is number => v != null && v > 10 && v < 200);
+  const validPaces = items
+    .map((i) => i.pace100)
+    .filter((v): v is number => v != null && v > 15 && v < 600);
+  const nonOutlierPaces = items
+    .filter((i) => !i.isOutlier)
+    .map((i) => i.pace100)
+    .filter((v): v is number => v != null && v > 15 && v < 600);
+  const paces = nonOutlierPaces.length >= 3 ? nonOutlierPaces : validPaces;
+
+  const validSwolfs = items
+    .map((i) => i.swolf)
+    .filter((v): v is number => v != null && v > 10 && v < 200);
+  const nonOutlierSwolfs = items
+    .filter((i) => !i.isOutlier)
+    .map((i) => i.swolf)
+    .filter((v): v is number => v != null && v > 10 && v < 200);
+  const swolfs = nonOutlierSwolfs.length >= 3 ? nonOutlierSwolfs : validSwolfs;
+
   const minPace = paces.length ? Math.max(20, Math.floor((Math.min(...paces) - 5) / 5) * 5) : 60;
   const maxPace = paces.length ? Math.max(minPace + 20, Math.ceil((Math.max(...paces) + 5) / 5) * 5) : 160;
   const hasSwolf = swolfs.length >= 2;
@@ -8123,7 +8221,7 @@ function SwimLengthsChart({
         const item = items[idx];
         const xCenter = left + ((idx + 0.5) / items.length) * plotW;
         const primary = item.isActive
-          ? `${item.unitLabel} #${item.index} (${item.strokeType ?? "active"}) · ${formatSwimPace(item.pace100)}`
+          ? `${item.unitLabel} #${item.index} (${item.strokeType ?? "active"}${item.isOutlier ? ", outlier" : ""}) · ${formatSwimPace(item.pace100)}`
           : `${item.unitLabel} #${item.index} (Rest ${formatDuration(item.durSec)})`;
         const extras: string[] = [];
         if (item.isActive && item.swolf != null) extras.push(`SWOLF ${item.swolf.toFixed(0)}`);
@@ -8166,10 +8264,10 @@ function SwimLengthsChart({
           ? items
               .map((item, idx) => ({ item, idx }))
               .filter(({ item }) => item.isActive && item.swolf != null)
-              .map(
-                ({ item, idx }, i) =>
-                  `${i === 0 ? "M" : "L"}${(svgL + (idx + 0.5) * barSlot).toFixed(1)},${toSwolfY(item.swolf!).toFixed(1)}`
-              )
+              .map(({ item, idx }, i) => {
+                const clampedY = Math.min(bottom, Math.max(top, toSwolfY(item.swolf!)));
+                return `${i === 0 ? "M" : "L"}${(svgL + (idx + 0.5) * barSlot).toFixed(1)},${clampedY.toFixed(1)}`;
+              })
               .join(" ")
           : "";
 
@@ -8214,8 +8312,14 @@ function SwimLengthsChart({
                     width={barW}
                     height={h}
                     rx={2}
-                    fill={item.isActive ? "var(--accent-primary)" : "var(--muted)"}
-                    opacity={item.isActive ? 0.8 : 0.35}
+                    fill={
+                      !item.isActive
+                        ? "var(--muted)"
+                        : item.isOutlier
+                          ? "var(--amber)"
+                          : "var(--accent-primary)"
+                    }
+                    opacity={item.isActive ? (item.isOutlier ? 0.45 : 0.8) : 0.35}
                   />
                   {(idx % labelEvery === 0 || idx === items.length - 1) && (
                     <text
