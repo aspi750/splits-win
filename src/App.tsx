@@ -7283,7 +7283,7 @@ function ActivityDetailView({
                 vt1Bpm={vt1Bpm != null && swimHrOffsetBpm != null ? vt1Bpm + swimHrOffsetBpm : vt1Bpm}
                 vt1Label={
                   vt1Bpm != null && swimHrOffsetBpm != null
-                    ? `Swim VT1 (${vt1Bpm + swimHrOffsetBpm})`
+                    ? `Swim Z2 cap (${vt1Bpm + swimHrOffsetBpm} bpm)`
                     : vt1Bpm != null
                       ? `VT1 (${vt1Bpm})`
                       : undefined
@@ -7373,17 +7373,17 @@ function ActivityDetailView({
             <div className="card">
               <h3>Swim Lengths ({swimLengths.length})</h3>
               <div className="table-scroll">
-                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+                <table className="swim-lengths-table">
                   <thead>
                     <tr style={{ textAlign: "left", borderBottom: "1px solid var(--border)" }}>
-                      <th style={{ padding: 6 }}>#</th>
-                      <th style={{ padding: 6 }}>Type</th>
-                      <th style={{ padding: 6 }}>Stroke</th>
-                      <th style={{ padding: 6 }}>Time</th>
-                      <th style={{ padding: 6 }}>Pace (/100m)</th>
-                      <th style={{ padding: 6 }}>Strokes</th>
-                      <th style={{ padding: 6 }}>SWOLF</th>
-                      <th style={{ padding: 6 }}>Avg HR</th>
+                      <th>#</th>
+                      <th>Type</th>
+                      <th>Stroke</th>
+                      <th>Time</th>
+                      <th>Pace (/100m)</th>
+                      <th>Strokes</th>
+                      <th>SWOLF</th>
+                      <th>Avg HR</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -7395,20 +7395,18 @@ function ActivityDetailView({
                           opacity: len.is_active ? 1 : 0.65,
                         }}
                       >
-                        <td style={{ padding: 6 }}>{len.length_index}</td>
-                        <td style={{ padding: 6 }}>
+                        <td>{len.length_index}</td>
+                        <td>
                           <span className={`pill ${len.is_outlier ? "amber" : len.is_active ? "green" : ""}`}>
                             {len.is_outlier ? "Outlier" : len.is_active ? "Active" : "Rest"}
                           </span>
                         </td>
-                        <td style={{ padding: 6 }}>{len.is_active ? len.stroke_type ?? "–" : "rest"}</td>
-                        <td style={{ padding: 6 }}>{formatDuration(len.is_active ? len.timer_sec : len.elapsed_sec)}</td>
-                        <td style={{ padding: 6 }}>
-                          {len.is_active ? formatSwimPace(len.pace_sec_per_100m) : "–"}
-                        </td>
-                        <td style={{ padding: 6 }}>{len.is_active && len.strokes != null ? len.strokes : "–"}</td>
-                        <td style={{ padding: 6 }}>{len.is_active && len.swolf != null ? len.swolf.toFixed(0) : "–"}</td>
-                        <td style={{ padding: 6 }}>{len.avg_hr_bpm ? `${Math.round(len.avg_hr_bpm)} bpm` : "–"}</td>
+                        <td>{len.is_active ? len.stroke_type ?? "–" : "rest"}</td>
+                        <td>{formatDuration(len.is_active ? len.timer_sec : len.elapsed_sec)}</td>
+                        <td>{len.is_active ? formatSwimPace(len.pace_sec_per_100m) : "–"}</td>
+                        <td>{len.is_active && len.strokes != null ? len.strokes : "–"}</td>
+                        <td>{len.is_active && len.swolf != null ? len.swolf.toFixed(0) : "–"}</td>
+                        <td>{len.avg_hr_bpm ? `${Math.round(len.avg_hr_bpm)} bpm` : "–"}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -7942,12 +7940,42 @@ function HrZoneBreakdownCard({ zones }: { zones: HrZoneSeconds }) {
     1,
     zones.z1_sec + zones.z2_sec + zones.z3_sec + zones.z4_sec + zones.z5_sec
   );
+  const hasBounds =
+    zones.z1_max != null &&
+    zones.z2_max != null &&
+    zones.z3_max != null &&
+    zones.z4_max != null;
   const rows = [
-    { label: "Z1 Easy", sec: zones.z1_sec, color: "var(--muted)" },
-    { label: "Z2 Aero", sec: zones.z2_sec, color: "var(--accent-primary)" },
-    { label: "Z3 Tempo", sec: zones.z3_sec, color: "var(--chart-teal)" },
-    { label: "Z4 Thr", sec: zones.z4_sec, color: "var(--amber)" },
-    { label: "Z5 Max", sec: zones.z5_sec, color: "var(--red)" },
+    {
+      label: "Z1 Easy",
+      range: hasBounds ? `≤${zones.z1_max} bpm` : null,
+      sec: zones.z1_sec,
+      color: "var(--muted)",
+    },
+    {
+      label: "Z2 Aero",
+      range: hasBounds ? `${zones.z1_max! + 1}–${zones.z2_max} bpm` : null,
+      sec: zones.z2_sec,
+      color: "var(--accent-primary)",
+    },
+    {
+      label: "Z3 Tempo",
+      range: hasBounds ? `${zones.z2_max! + 1}–${zones.z3_max} bpm` : null,
+      sec: zones.z3_sec,
+      color: "var(--chart-teal)",
+    },
+    {
+      label: "Z4 Thr",
+      range: hasBounds ? `${zones.z3_max! + 1}–${zones.z4_max} bpm` : null,
+      sec: zones.z4_sec,
+      color: "var(--amber)",
+    },
+    {
+      label: "Z5 Max",
+      range: hasBounds ? `>${zones.z4_max} bpm` : null,
+      sec: zones.z5_sec,
+      color: "var(--red)",
+    },
   ];
   return (
     <div className="hr-zone-bars">
@@ -7955,7 +7983,10 @@ function HrZoneBreakdownCard({ zones }: { zones: HrZoneSeconds }) {
         const pct = Math.round((r.sec / total) * 100);
         return (
           <div key={r.label} className="hr-zone-row">
-            <strong>{r.label}</strong>
+            <div className="hr-zone-label">
+              <strong>{r.label}</strong>
+              {r.range && <span className="muted hr-zone-range">{r.range}</span>}
+            </div>
             <div className="hr-zone-track">
               <div
                 className="hr-zone-fill"
@@ -8180,7 +8211,7 @@ function SwimLengthsChart({
   const W = 640;
   const H = 220;
   const left = 48;
-  const right = 592;
+  const right = 586;
   const top = 22;
   const bottom = 186;
   const plotW = right - left;
@@ -8253,7 +8284,7 @@ function SwimLengthsChart({
         const useCompactBox = compact && !expanded;
         const svgW = useCompactBox ? 420 : W;
         const svgL = useCompactBox ? 46 : left;
-        const svgR = useCompactBox ? 378 : right;
+        const svgR = useCompactBox ? 370 : right;
         const svgPlotW = svgR - svgL;
         const axisFont = useCompactBox ? 13 : expanded && compact ? 12.5 : 10;
         const barSlot = svgPlotW / items.length;
@@ -8280,7 +8311,14 @@ function SwimLengthsChart({
               /100m
             </text>
             {rightTicks && (
-              <text x={svgR + 6} y={14} textAnchor="start" fontSize={axisFont} fontWeight={600} fill="var(--amber)">
+              <text
+                x={expanded ? svgR + 6 : svgR - 6}
+                y={14}
+                textAnchor={expanded ? "start" : "end"}
+                fontSize={axisFont}
+                fontWeight={600}
+                fill="var(--amber)"
+              >
                 SWOLF
               </text>
             )}

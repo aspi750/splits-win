@@ -6346,7 +6346,7 @@ fn test_pool_swim_fit_parsing_hr_only_records_lengths_and_swolf() {
     }];
 
     let track = parse_fit_track(99_001, &bytes, &cfg).expect("swim FIT should parse cleanly");
-    assert_eq!(track.parser_version, 3);
+    assert_eq!(track.parser_version, 4);
     assert_eq!(track.fit_sport.as_deref(), Some("swimming"));
     assert_eq!(track.fit_sub_sport.as_deref(), Some("lap_swimming"));
 
@@ -6841,7 +6841,7 @@ fn test_real_garmin_pool_swim_fit_structure_and_hr_fallback() {
     assert_eq!(unpacked, raw_fit);
 
     let track = parse_fit_track(25267652009, &raw_fit, &cfg).expect("multi-chunk swim FIT parses");
-    assert_eq!(track.parser_version, 3);
+    assert_eq!(track.parser_version, 4);
     let sw = track.swim_summary.as_ref().expect("swim_summary present");
     assert_eq!(sw.pool_length_m, Some(25.0));
     assert_eq!(sw.active_lengths, 10);
@@ -6877,6 +6877,48 @@ fn test_real_garmin_pool_swim_fit_structure_and_hr_fallback() {
 }
 
 #[test]
+fn test_swim_hr_zones_anchor_to_vt1_without_swim_offset_shift() {
+    let raw_fit = build_real_structure_pool_swim_fit(true, false);
+    let mut cfg = AthleteConfig::default();
+    cfg.specs.max_hr = Some(178);
+    cfg.specs.vt1_ceiling_bpm = Some(133);
+    cfg.availability.cross_training_profile = vec![CrossTrainingSlot {
+        modality: CrossTrainingModality::Swimming,
+        available_days: vec![1, 3, 5],
+        max_sessions_per_week: 3,
+        max_minutes_per_session: 60,
+        hr_offset_bpm: Some(-12),
+        impact_level: CrossTrainingImpactLevel::Zero,
+        equipment_notes: "25m pool".to_string(),
+    }];
+
+    let track = parse_fit_track(25267652011, &raw_fit, &cfg).expect("swim FIT parses");
+    let zones = track
+        .forensic_telemetry
+        .as_ref()
+        .and_then(|f| f.hr_zones.as_ref())
+        .expect("hr_zones populated");
+
+    // Must anchor Z2 upper bound to raw VT1 (133), NOT shifted down by swim hr_offset (-12 => 121)
+    assert_eq!(zones.z2_max, Some(133));
+    let (z1, z2, z3, z4) = (
+        zones.z1_max.expect("z1_max"),
+        zones.z2_max.expect("z2_max"),
+        zones.z3_max.expect("z3_max"),
+        zones.z4_max.expect("z4_max"),
+    );
+    assert!(z1 < z2 && z2 < z3 && z3 < z4);
+
+    let total = zones.z1_sec + zones.z2_sec + zones.z3_sec + zones.z4_sec + zones.z5_sec;
+    assert!(total > 0.0);
+    // Synthetic swim has 122 / 130 bpm HR -> 100% in Z2 (114..=133 bpm)
+    assert!(zones.z2_sec / total > 0.85, "expected >85% Z2, got {zones:?}");
+    assert_eq!(zones.z3_sec, 0.0);
+    assert!((zones.z4_sec + zones.z5_sec) / total < 0.01, "expected <1% Z4+Z5, got {zones:?}");
+    assert_eq!(zones.z5_sec, 0.0);
+}
+
+#[test]
 fn test_real_25267652009_pool_swim_fit_if_present() {
     let path = std::path::Path::new("/Users/aspirina/Library/Application Support/Activities/25267652009.fit");
     if !path.exists() {
@@ -6884,9 +6926,19 @@ fn test_real_25267652009_pool_swim_fit_if_present() {
     }
     let bytes = std::fs::read(path).expect("read real 25267652009.fit");
     let mut cfg = AthleteConfig::default();
-    cfg.specs.max_hr = Some(190);
+    cfg.specs.max_hr = Some(178);
+    cfg.specs.vt1_ceiling_bpm = Some(133);
+    cfg.availability.cross_training_profile = vec![CrossTrainingSlot {
+        modality: CrossTrainingModality::Swimming,
+        available_days: vec![1, 3, 5],
+        max_sessions_per_week: 3,
+        max_minutes_per_session: 60,
+        hr_offset_bpm: Some(-12),
+        impact_level: CrossTrainingImpactLevel::Zero,
+        equipment_notes: "25m pool".to_string(),
+    }];
     let track = parse_fit_track(25267652009, &bytes, &cfg).expect("real 25267652009.fit must parse");
-    assert_eq!(track.parser_version, 3);
+    assert_eq!(track.parser_version, 4);
     assert_eq!(track.full_points.len(), 3345);
     assert_eq!(track.swim_lengths.len(), 65);
     let sw = track.swim_summary.as_ref().expect("swim_summary must exist");
@@ -6895,9 +6947,16 @@ fn test_real_25267652009_pool_swim_fit_if_present() {
     assert!(sw.avg_swolf.is_some());
     assert!(sw.median_pace_sec_per_100m.is_some());
     assert!(sw.outlier_lengths >= 3);
-    assert!(track
+    let zones = track
         .forensic_telemetry
         .as_ref()
         .and_then(|f| f.hr_zones.as_ref())
-        .is_some());
+        .expect("hr_zones must exist");
+    assert_eq!(zones.z2_max, Some(133));
+    let total = zones.z1_sec + zones.z2_sec + zones.z3_sec + zones.z4_sec + zones.z5_sec;
+    assert!(zones.z2_sec / total > 0.85, "expected >85% Z2, got {zones:?}");
+    assert!(zones.z3_sec / total < 0.10, "expected <10% Z3, got {zones:?}");
+    assert!((zones.z4_sec + zones.z5_sec) / total < 0.01, "expected <1% Z4+Z5, got {zones:?}");
+    assert_eq!(zones.z5_sec, 0.0);
+    println!("25267652009.fit HR zones (total={total:.1}s): {zones:?}");
 }

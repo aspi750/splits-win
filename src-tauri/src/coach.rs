@@ -1199,25 +1199,33 @@ pub fn build_activity_detail_tool_payload(
             cfg.specs.weight_kg,
         )
     };
+    let user_profile = db.and_then(|d| d.get_user_profile().ok());
+    let runner_cfg = user_profile.as_ref().map(|p| &p.runner_config);
     let mut forensic = track.as_ref().and_then(|t| t.forensic_telemetry.clone());
+    let needs_zone_recompute = match forensic.as_ref() {
+        Some(f) => f.hr_zones.as_ref().map_or(false, |z| z.z2_max.is_none()),
+        None => true,
+    };
+    if let Some(ref t) = track {
+        if needs_zone_recompute && (!t.full_points.is_empty() || t.swim_summary.is_some()) {
+            forensic = Some(
+                crate::forensic_extractor::extract_forensic_telemetry_sport_aware_with_runner(
+                    &t.full_points,
+                    &t.laps,
+                    &t.temp_source,
+                    sport_family,
+                    t.swim_summary.as_ref(),
+                    &cfg,
+                    runner_cfg,
+                ),
+            );
+        }
+    }
     if let Some(ref mut f) = forensic {
         if let Some(ref ts) = effective_temp_source {
             f.temp_source = ts.clone();
         }
         f.garmin_notes = notes.clone();
-    } else if sport_family == SportFamily::Swimming {
-        if let Some(ref t) = track {
-            let mut rep = crate::forensic_extractor::extract_forensic_telemetry_sport_aware(
-                &t.full_points,
-                &t.laps,
-                &t.temp_source,
-                SportFamily::Swimming,
-                t.swim_summary.as_ref(),
-                &cfg,
-            );
-            rep.garmin_notes = notes.clone();
-            forensic = Some(rep);
-        }
     }
 
     let is_running = sport_family == SportFamily::Running;

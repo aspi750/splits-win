@@ -1,5 +1,5 @@
 use crate::models::{
-    AthleteConfig, CrossTrainingModality, FitLap, FitTrackPoint, SportFamily, SwimSummary,
+    AthleteConfig, FitLap, FitTrackPoint, RunnerConfig, SportFamily, SwimSummary,
 };
 use serde::{Deserialize, Serialize};
 
@@ -82,6 +82,14 @@ pub struct HrZoneSeconds {
     pub z3_sec: f64,
     pub z4_sec: f64,
     pub z5_sec: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z1_max: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z2_max: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z3_max: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z4_max: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -201,29 +209,89 @@ fn fmt_mm_ss(sec: f64) -> String {
     }
 }
 
+/// Resolves upper inclusive BPM bounds `(z1_max, z2_max, z3_max, z4_max)` anchored to the athlete's
+/// physiological thresholds (`vt1_ceiling_bpm`, `vt2_bpm`/`lthr_bpm`, `max_hr`).
+/// Does NOT shift raw HR zones by sport-specific HR offsets (e.g., swim offset applies only to Z2 cap guidance).
+pub fn resolve_hr_zone_bounds(
+    config: &AthleteConfig,
+    runner_cfg: Option<&RunnerConfig>,
+) -> (i32, i32, i32, i32) {
+    let max_hr = config
+        .specs
+        .max_hr
+        .or_else(|| runner_cfg.and_then(|r| r.max_hr_bpm))
+        .unwrap_or(185)
+        .clamp(130, 225);
+    let vt1 = config
+        .specs
+        .vt1_ceiling_bpm
+        .or(config.medical.easy_hr_ceiling_bpm)
+        .or_else(|| runner_cfg.and_then(|r| r.vt1_bpm))
+        .filter(|&v| (90..=200).contains(&v));
+
+    let (mut z1_max, z2_max, mut z3_max, mut z4_max) = if let Some(vt1_bpm) = vt1 {
+        let z2 = vt1_bpm;
+        let eff_max = max_hr.max(z2 + 20);
+        let z1 = runner_cfg
+            .and_then(|r| r.z2_range_bpm)
+            .map(|r| r[0])
+            .filter(|&floor| floor >= 70 && floor < z2)
+            .map(|floor| (floor - 1).max(60))
+            .unwrap_or_else(|| {
+                (z2 - ((eff_max - z2) as f64 * 0.45).round() as i32).clamp(80, z2 - 10)
+            });
+        let vt2 = runner_cfg
+            .and_then(|r| r.vt2_bpm.or(r.lthr_bpm))
+            .filter(|&v| v > z2 + 6 && v < eff_max);
+        let (z3, z4) = if let Some(vt2_bpm) = vt2 {
+            let z3_mid = ((z2 + vt2_bpm) as f64 / 2.0).round() as i32;
+            (z3_mid, vt2_bpm)
+        } else {
+            let span = (eff_max - z2) as f64;
+            (
+                z2 + (span / 3.0).round() as i32,
+                z2 + (span * 2.0 / 3.0).round() as i32,
+            )
+        };
+        (z1, z2, z3, z4)
+    } else {
+        (
+            (max_hr as f64 * 0.60).round() as i32,
+            (max_hr as f64 * 0.72).round() as i32,
+            (max_hr as f64 * 0.82).round() as i32,
+            (max_hr as f64 * 0.90).round() as i32,
+        )
+    };
+
+    if z1_max >= z2_max {
+        z1_max = z2_max - 1;
+    }
+    if z3_max <= z2_max {
+        z3_max = z2_max + 1;
+    }
+    if z4_max <= z3_max {
+        z4_max = z3_max + 1;
+    }
+    (z1_max, z2_max, z3_max, z4_max)
+}
+
 fn compute_hr_zones(
     points: &[FitTrackPoint],
-    sport_family: SportFamily,
     config: &AthleteConfig,
+    runner_cfg: Option<&RunnerConfig>,
 ) -> Option<HrZoneSeconds> {
     let has_hr = points.iter().any(|p| p.heart_rate_bpm.map_or(false, |h| h > 30.0));
     if !has_hr {
         return None;
     }
-    let base_max_hr = config.specs.max_hr.unwrap_or(185).clamp(130, 225) as f64;
-    let swim_offset = if sport_family == SportFamily::Swimming {
-        config
-            .availability
-            .cross_training_profile
-            .iter()
-            .find(|s| s.modality == CrossTrainingModality::Swimming)
-            .and_then(|s| s.hr_offset_bpm)
-            .unwrap_or(0) as f64
-    } else {
-        0.0
+    let (z1_max, z2_max, z3_max, z4_max) = resolve_hr_zone_bounds(config, runner_cfg);
+    let mut zones = HrZoneSeconds {
+        z1_max: Some(z1_max),
+        z2_max: Some(z2_max),
+        z3_max: Some(z3_max),
+        z4_max: Some(z4_max),
+        ..Default::default()
     };
-    let eff_max = (base_max_hr + swim_offset).max(120.0);
-    let mut zones = HrZoneSeconds::default();
     for i in 0..points.len() {
         let Some(hr) = points[i].heart_rate_bpm.filter(|&h| h > 30.0) else {
             continue;
@@ -237,14 +305,13 @@ fn compute_hr_zones(
         } else {
             (points[i].timestamp_sec - points[i - 1].timestamp_sec).clamp(0.5, 5.0)
         };
-        let pct = hr / eff_max;
-        if pct < 0.60 {
+        if hr <= z1_max as f64 {
             zones.z1_sec += dt;
-        } else if pct < 0.70 {
+        } else if hr <= z2_max as f64 {
             zones.z2_sec += dt;
-        } else if pct < 0.80 {
+        } else if hr <= z3_max as f64 {
             zones.z3_sec += dt;
-        } else if pct < 0.90 {
+        } else if hr <= z4_max as f64 {
             zones.z4_sec += dt;
         } else {
             zones.z5_sec += dt;
@@ -765,8 +832,28 @@ pub fn extract_forensic_telemetry_sport_aware(
     swim_summary: Option<&SwimSummary>,
     config: &AthleteConfig,
 ) -> ForensicTelemetryReport {
+    extract_forensic_telemetry_sport_aware_with_runner(
+        points,
+        laps,
+        temp_source,
+        sport_family,
+        swim_summary,
+        config,
+        None,
+    )
+}
+
+pub fn extract_forensic_telemetry_sport_aware_with_runner(
+    points: &[FitTrackPoint],
+    laps: &[FitLap],
+    temp_source: &str,
+    sport_family: SportFamily,
+    swim_summary: Option<&SwimSummary>,
+    config: &AthleteConfig,
+    runner_cfg: Option<&RunnerConfig>,
+) -> ForensicTelemetryReport {
     let mut rep = extract_forensic_telemetry_with_source(points, laps, temp_source);
-    let hr_zones = compute_hr_zones(points, sport_family, config);
+    let hr_zones = compute_hr_zones(points, config, runner_cfg);
     rep.hr_zones = hr_zones.clone();
 
     let total_duration_sec = if points.len() >= 2 {
@@ -994,6 +1081,30 @@ pub fn extract_forensic_telemetry_sport_aware(
     }
 }
 
+fn format_hr_zones_summary_line(z: &HrZoneSeconds) -> String {
+    match (z.z1_max, z.z2_max, z.z3_max, z.z4_max) {
+        (Some(z1), Some(z2), Some(z3), Some(z4)) => format!(
+            "- **HR Zones (Z1–Z5)**: Z1 (≤{z1}) {} / Z2 ({}–{z2}) {} / Z3 ({}–{z3}) {} / Z4 ({}–{z4}) {} / Z5 (>{z4}) {}",
+            fmt_mm_ss(z.z1_sec),
+            z1 + 1,
+            fmt_mm_ss(z.z2_sec),
+            z2 + 1,
+            fmt_mm_ss(z.z3_sec),
+            z3 + 1,
+            fmt_mm_ss(z.z4_sec),
+            fmt_mm_ss(z.z5_sec),
+        ),
+        _ => format!(
+            "- **HR Zones (Z1–Z5)**: Z1 {} / Z2 {} / Z3 {} / Z4 {} / Z5 {}",
+            fmt_mm_ss(z.z1_sec),
+            fmt_mm_ss(z.z2_sec),
+            fmt_mm_ss(z.z3_sec),
+            fmt_mm_ss(z.z4_sec),
+            fmt_mm_ss(z.z5_sec),
+        ),
+    }
+}
+
 impl ForensicTelemetryReport {
     pub fn to_markdown_summary(&self) -> String {
         if let Some(ref summary) = self.sport_summary {
@@ -1074,14 +1185,7 @@ impl ForensicTelemetryReport {
                         ));
                     }
                     if let Some(ref z) = summary.hr_zones {
-                        lines.push(format!(
-                            "- **HR Zones (Z1–Z5)**: Z1 {} / Z2 {} / Z3 {} / Z4 {} / Z5 {}",
-                            fmt_mm_ss(z.z1_sec),
-                            fmt_mm_ss(z.z2_sec),
-                            fmt_mm_ss(z.z3_sec),
-                            fmt_mm_ss(z.z4_sec),
-                            fmt_mm_ss(z.z5_sec),
-                        ));
+                        lines.push(format_hr_zones_summary_line(z));
                     }
                     if let Some(notes) = self.garmin_notes.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                         lines.push(format!("- **Garmin Connect Notes**: {notes}"));
@@ -1122,14 +1226,7 @@ impl ForensicTelemetryReport {
                         lines.push(format!("- **Pw:Hr Decoupling**: {pw_dec:.2}%"));
                     }
                     if let Some(ref z) = summary.hr_zones {
-                        lines.push(format!(
-                            "- **HR Zones (Z1–Z5)**: Z1 {} / Z2 {} / Z3 {} / Z4 {} / Z5 {}",
-                            fmt_mm_ss(z.z1_sec),
-                            fmt_mm_ss(z.z2_sec),
-                            fmt_mm_ss(z.z3_sec),
-                            fmt_mm_ss(z.z4_sec),
-                            fmt_mm_ss(z.z5_sec),
-                        ));
+                        lines.push(format_hr_zones_summary_line(z));
                     }
                     if let Some(notes) = self.garmin_notes.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                         lines.push(format!("- **Garmin Connect Notes**: {notes}"));
@@ -1160,14 +1257,7 @@ impl ForensicTelemetryReport {
                         lines.push(format!("- **Cadence**: {:.0} rpm", cad));
                     }
                     if let Some(ref z) = summary.hr_zones {
-                        lines.push(format!(
-                            "- **HR Zones (Z1–Z5)**: Z1 {} / Z2 {} / Z3 {} / Z4 {} / Z5 {}",
-                            fmt_mm_ss(z.z1_sec),
-                            fmt_mm_ss(z.z2_sec),
-                            fmt_mm_ss(z.z3_sec),
-                            fmt_mm_ss(z.z4_sec),
-                            fmt_mm_ss(z.z5_sec),
-                        ));
+                        lines.push(format_hr_zones_summary_line(z));
                     }
                     if let Some(notes) = self.garmin_notes.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                         lines.push(format!("- **Garmin Connect Notes**: {notes}"));

@@ -782,23 +782,69 @@ async fn load_or_fetch_fit_track(
     force_refresh: bool,
 ) -> Result<(Option<FitTrackAnalysis>, Option<String>), String> {
     let config = store.load_athlete_config().map_err(|e| e.to_string())?.unwrap_or_default();
+    let user_profile = db.get_user_profile().ok();
+    let runner_cfg = user_profile.as_ref().map(|p| &p.runner_config);
+    let expected_bounds = forensic_extractor::resolve_hr_zone_bounds(&config, runner_cfg);
     let activity_opt = db.get_activity(activity_id).map_err(|e| e.to_string())?;
     let sport_family = activity_opt
         .as_ref()
         .map(|a| classify_sport_family(&a.type_key))
         .unwrap_or(SportFamily::Running);
 
+    let recompute_forensics_if_needed = |track: &mut FitTrackAnalysis| -> bool {
+        if track.full_points.is_empty() && track.swim_summary.is_none() {
+            return false;
+        }
+        let has_hr_points = track
+            .full_points
+            .iter()
+            .any(|p| p.heart_rate_bpm.map_or(false, |h| h > 30.0));
+        let bounds_mismatch = if has_hr_points {
+            match track.forensic_telemetry.as_ref().and_then(|f| f.hr_zones.as_ref()) {
+                Some(z) => {
+                    (z.z1_max, z.z2_max, z.z3_max, z.z4_max)
+                        != (
+                            Some(expected_bounds.0),
+                            Some(expected_bounds.1),
+                            Some(expected_bounds.2),
+                            Some(expected_bounds.3),
+                        )
+                }
+                None => true,
+            }
+        } else {
+            false
+        };
+        if track.forensic_telemetry.is_none() || track.parser_version < 4 || bounds_mismatch {
+            track.forensic_telemetry = Some(
+                forensic_extractor::extract_forensic_telemetry_sport_aware_with_runner(
+                    &track.full_points,
+                    &track.laps,
+                    &track.temp_source,
+                    sport_family,
+                    track.swim_summary.as_ref(),
+                    &config,
+                    runner_cfg,
+                ),
+            );
+            track.parser_version = track.parser_version.max(4);
+            return true;
+        }
+        false
+    };
+
     let mut fetch_error: Option<String> = None;
 
     if let Some(mut track) = db.get_fit_track(activity_id).map_err(|e| e.to_string())? {
-        let needs_upgrade = force_refresh
+        let needs_download = force_refresh
             || (track.parser_version < 3
                 && (track.full_points.is_empty() || sport_family == SportFamily::Swimming));
-        if needs_upgrade {
+        if needs_download {
             let client = garmin::GarminClient::new(None);
             match client.download_fit_bytes(activity_id).await {
                 Ok(bytes) => match garmin::parse_fit_track(activity_id, &bytes, &config) {
-                    Ok(parsed) => {
+                    Ok(mut parsed) => {
+                        recompute_forensics_if_needed(&mut parsed);
                         let _ = db.upsert_fit_track(activity_id, &parsed);
                         let _ = db.set_activity_fit_temp_source(activity_id, &parsed.temp_source);
                         return Ok((Some(parsed), None));
@@ -815,19 +861,7 @@ async fn load_or_fetch_fit_track(
                 }
             }
         }
-        if track.forensic_telemetry.is_none()
-            && (!track.full_points.is_empty() || track.swim_summary.is_some())
-        {
-            track.forensic_telemetry = Some(
-                forensic_extractor::extract_forensic_telemetry_sport_aware(
-                    &track.full_points,
-                    &track.laps,
-                    &track.temp_source,
-                    sport_family,
-                    track.swim_summary.as_ref(),
-                    &config,
-                ),
-            );
+        if recompute_forensics_if_needed(&mut track) {
             let _ = db.upsert_fit_track(activity_id, &track);
         }
         let _ = db.set_activity_fit_temp_source(activity_id, &track.temp_source);
@@ -838,7 +872,8 @@ async fn load_or_fetch_fit_track(
     let client = garmin::GarminClient::new(None);
     let track = match client.download_fit_bytes(activity_id).await {
         Ok(bytes) => match garmin::parse_fit_track(activity_id, &bytes, &config) {
-            Ok(parsed) => {
+            Ok(mut parsed) => {
+                recompute_forensics_if_needed(&mut parsed);
                 let _ = db.upsert_fit_track(activity_id, &parsed);
                 let _ = db.set_activity_fit_temp_source(activity_id, &parsed.temp_source);
                 Some(parsed)

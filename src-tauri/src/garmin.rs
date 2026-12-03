@@ -2505,7 +2505,7 @@ pub fn parse_fit_track(
     analysis.session_calories = session_calories;
     analysis.aerobic_te = aerobic_te;
     analysis.anaerobic_te = anaerobic_te;
-    analysis.parser_version = 3;
+    analysis.parser_version = 4;
     analysis.forensic_telemetry = Some(
         crate::forensic_extractor::extract_forensic_telemetry_sport_aware(
             &analysis.full_points,
@@ -2886,7 +2886,7 @@ pub fn analyze_fit_points(
         session_calories: None,
         aerobic_te: None,
         anaerobic_te: None,
-        parser_version: 3,
+        parser_version: 4,
     }
 }
 

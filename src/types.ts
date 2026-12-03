@@ -678,6 +678,10 @@ export interface HrZoneSeconds {
   z3_sec: number;
   z4_sec: number;
   z5_sec: number;
+  z1_max?: number | null;
+  z2_max?: number | null;
+  z3_max?: number | null;
+  z4_max?: number | null;
 }
 
 export interface SportTelemetrySummary {
