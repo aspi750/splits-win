@@ -5769,3 +5769,29 @@ fn cloud_sync_refreshes_expired_token_resolves_conflicts_and_enforces_whitelist(
         let _ = std::fs::remove_dir_all(&dir2);
     });
 }
+
+#[test]
+fn mobile_oauth_reversed_client_id_and_deep_link_callback_parsing() {
+    use splits_win_lib::cloud_sync::{parse_oauth_redirect_url, reversed_client_id_redirect_uri};
+
+    let client_id = "973226741772-je4f4t8eq7ietfc2m8dtq1e8spj76nub.apps.googleusercontent.com";
+    let redirect = reversed_client_id_redirect_uri(client_id).unwrap();
+    assert_eq!(
+        redirect,
+        "com.googleusercontent.apps.973226741772-je4f4t8eq7ietfc2m8dtq1e8spj76nub:/oauth2redirect"
+    );
+
+    let ok_url = format!("{redirect}?code=auth-code-42&state=expected-state-123");
+    assert_eq!(
+        parse_oauth_redirect_url(&ok_url, "expected-state-123").unwrap(),
+        "auth-code-42"
+    );
+
+    let mismatch_url = format!("{redirect}?code=auth-code-42&state=wrong-state");
+    let mismatch_err = parse_oauth_redirect_url(&mismatch_url, "expected-state-123").unwrap_err();
+    assert!(mismatch_err.contains("state mismatch"));
+
+    let denied_url = format!("{redirect}?error=access_denied&error_description=User%20cancelled&state=expected-state-123");
+    let denied_err = parse_oauth_redirect_url(&denied_url, "expected-state-123").unwrap_err();
+    assert!(denied_err.contains("User cancelled"));
+}

@@ -285,7 +285,187 @@ fn open_auth_browser(auth_url: &str) -> Result<(), String> {
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
 fn open_auth_browser(_auth_url: &str) -> Result<(), String> {
-    Err("Desktop loopback OAuth is unavailable on mobile; native Android OAuth will be wired in Stage 4.2 Pass 2.".to_string())
+    Err("Desktop loopback OAuth is unavailable on mobile; use native mobile OAuth.".to_string())
+}
+
+// MARK: - Native Mobile OAuth 2.0 + PKCE (Deep Link)
+
+struct PendingMobileOAuth {
+    expected_state: String,
+    sender: tokio::sync::oneshot::Sender<Result<String, String>>,
+}
+
+static PENDING_MOBILE_OAUTH: OnceLock<Mutex<Option<PendingMobileOAuth>>> = OnceLock::new();
+
+fn pending_mobile_oauth_cell() -> &'static Mutex<Option<PendingMobileOAuth>> {
+    PENDING_MOBILE_OAUTH.get_or_init(|| Mutex::new(None))
+}
+
+struct MobileOAuthCleanupGuard;
+
+impl Drop for MobileOAuthCleanupGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = pending_mobile_oauth_cell().lock() {
+            *guard = None;
+        }
+    }
+}
+
+pub fn reversed_client_id_redirect_uri(client_id: &str) -> Result<String, String> {
+    let trimmed = client_id.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace()) {
+        return Err("Enter a valid Google OAuth Client ID.".to_string());
+    }
+    let segments: Vec<&str> = trimmed.split('.').filter(|s| !s.is_empty()).collect();
+    if segments.len() < 2 {
+        return Err("Google OAuth Client ID must contain dot-separated segments.".to_string());
+    }
+    let reversed: Vec<&str> = segments.into_iter().rev().collect();
+    Ok(format!("{}:/oauth2redirect", reversed.join(".")))
+}
+
+pub fn parse_oauth_redirect_url(redirect_url: &str, expected_state: &str) -> Result<String, String> {
+    let parsed = url::Url::parse(redirect_url.trim())
+        .map_err(|e| format!("Invalid OAuth redirect URL: {e}"))?;
+    let path = parsed.path();
+    if path != "/oauth2redirect" && path != "/oauth2/callback" {
+        return Err(format!("Unexpected OAuth redirect path '{path}'."));
+    }
+
+    let params: HashMap<String, String> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+
+    if let Some(err) = params.get("error").filter(|s| !s.is_empty()) {
+        let desc = params
+            .get("error_description")
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| err.clone());
+        return Err(format!("Google OAuth error: {desc}"));
+    }
+
+    if params.get("state").map(String::as_str) != Some(expected_state) {
+        return Err("OAuth state mismatch in callback.".to_string());
+    }
+
+    params
+        .get("code")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .ok_or_else(|| "OAuth callback did not include an authorization code.".to_string())
+}
+
+pub fn handle_mobile_oauth_redirect(url_str: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url_str.trim()) else {
+        return false;
+    };
+    let is_oauth_redirect = parsed.path() == "/oauth2redirect"
+        || parsed.scheme().starts_with("com.googleusercontent.apps.");
+    if !is_oauth_redirect {
+        return false;
+    }
+
+    let pending = pending_mobile_oauth_cell()
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    let Some(waiter) = pending else {
+        return false;
+    };
+
+    let result = parse_oauth_redirect_url(url_str, &waiter.expected_state);
+    let _ = waiter.sender.send(result);
+    true
+}
+
+pub async fn sign_in_mobile(app: &tauri::AppHandle, client_id: &str) -> Result<(), String> {
+    sign_in_mobile_at(
+        app,
+        client_id,
+        &CredentialStore::default_credentials_path(),
+        &GoogleDriveSyncEndpoints::default(),
+    )
+    .await
+}
+
+pub async fn sign_in_mobile_at(
+    app: &tauri::AppHandle,
+    client_id: &str,
+    creds_path: &Path,
+    endpoints: &GoogleDriveSyncEndpoints,
+) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+
+    let trimmed_id = client_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("Enter a Google OAuth Client ID before signing in.".to_string());
+    }
+    let redirect_uri = reversed_client_id_redirect_uri(trimmed_id)?;
+
+    CredentialStore::save_google_drive_client_config_at(creds_path, trimmed_id, Some(""))
+        .map_err(|e| e.to_string())?;
+
+    let verifier = generate_code_verifier();
+    let challenge = code_challenge_s256(&verifier);
+    let expected_state = generate_code_verifier();
+
+    let mut auth_url = url::Url::parse(&endpoints.auth_url)
+        .map_err(|e| format!("Invalid Google OAuth auth URL: {e}"))?;
+    auth_url
+        .query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", trimmed_id)
+        .append_pair("redirect_uri", &redirect_uri)
+        .append_pair("scope", DRIVE_APPDATA_SCOPE)
+        .append_pair("access_type", "offline")
+        .append_pair("prompt", "consent")
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", &expected_state);
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+    {
+        let mut guard = pending_mobile_oauth_cell()
+            .lock()
+            .map_err(|_| "OAuth state lock poisoned.".to_string())?;
+        *guard = Some(PendingMobileOAuth {
+            expected_state: expected_state.clone(),
+            sender: tx,
+        });
+    }
+    let _cleanup = MobileOAuthCleanupGuard;
+
+    app.opener()
+        .open_url(auth_url.as_str(), None::<&str>)
+        .map_err(|e| format!("Failed to open browser for Google sign-in: {e}"))?;
+
+    let code = tokio::time::timeout(std::time::Duration::from_secs(180), rx)
+        .await
+        .map_err(|_| "Google sign-in timed out after 180 seconds.".to_string())?
+        .map_err(|_| "OAuth redirect listener was cancelled.".to_string())??;
+
+    let client = reqwest::Client::new();
+    let form_params: Vec<(&str, &str)> = vec![
+        ("code", code.as_str()),
+        ("client_id", trimmed_id),
+        ("redirect_uri", redirect_uri.as_str()),
+        ("grant_type", "authorization_code"),
+        ("code_verifier", verifier.as_str()),
+    ];
+
+    let token = post_token_request(&client, &endpoints.token_url, &form_params).await?;
+    let expiry = Utc::now() + Duration::seconds(token.expires_in.unwrap_or(3600));
+    CredentialStore::save_google_drive_tokens_at(
+        creds_path,
+        token.refresh_token.as_deref(),
+        &token.access_token,
+        &expiry.to_rfc3339(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
 }
 
 async fn wait_for_loopback_code(

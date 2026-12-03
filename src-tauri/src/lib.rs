@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use storage::{AppSettings, CredentialStore, Database, SharedStore};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_deep_link::DeepLinkExt;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri::{
     menu::{Menu, MenuItem},
@@ -1775,12 +1776,22 @@ fn save_google_drive_client_config(
 
 #[tauri::command]
 async fn sign_in_google_drive(
+    app: AppHandle,
     state: State<'_, AppState>,
     client_id: String,
     client_secret: Option<String>,
 ) -> Result<cloud_sync::CloudSyncStatus, String> {
     let store = state.load_store()?;
-    cloud_sync::sign_in_desktop(&client_id, client_secret.as_deref()).await?;
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = &client_secret;
+        cloud_sync::sign_in_mobile(&app, &client_id).await?;
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = &app;
+        cloud_sync::sign_in_desktop(&client_id, client_secret.as_deref()).await?;
+    }
     let _ = cloud_sync::sync_now(&store).await;
     Ok(cloud_sync::get_cloud_sync_status())
 }
@@ -1805,7 +1816,9 @@ pub fn run() {
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_notification::init());
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_deep_link::init());
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -1823,6 +1836,11 @@ pub fn run() {
             settings: Mutex::new(AppSettings::default()),
         })
         .setup(|app| {
+            app.deep_link().on_open_url(|event| {
+                for url in event.urls() {
+                    let _ = cloud_sync::handle_mobile_oauth_redirect(url.as_str());
+                }
+            });
             #[cfg(any(target_os = "android", target_os = "ios"))]
             {
                 if let Ok(dir) = app.path().app_data_dir() {

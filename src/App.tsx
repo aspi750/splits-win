@@ -482,8 +482,12 @@ export default function App() {
   const [updateProgress, setUpdateProgress] = useState<{ downloaded: number; total: number | null } | null>(null);
   const isMobileViewport =
     typeof navigator !== "undefined" && /Android|iPhone|iPad/i.test(navigator.userAgent);
+  const ANDROID_DEFAULT_GOOGLE_CLIENT_ID =
+    "973226741772-je4f4t8eq7ietfc2m8dtq1e8spj76nub.apps.googleusercontent.com";
   const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus | null>(null);
-  const [googleClientIdInput, setGoogleClientIdInput] = useState("");
+  const [googleClientIdInput, setGoogleClientIdInput] = useState(() =>
+    isMobileViewport ? ANDROID_DEFAULT_GOOGLE_CLIENT_ID : ""
+  );
   const [googleClientSecretInput, setGoogleClientSecretInput] = useState("");
   const [cloudSyncBusy, setCloudSyncBusy] = useState(false);
   const [cloudSyncActionMsg, setCloudSyncActionMsg] = useState<string | null>(null);
@@ -570,6 +574,8 @@ export default function App() {
         setCloudSyncStatus(csStatus);
         if (csStatus.client_id) {
           setGoogleClientIdInput((prev) => (prev.trim() ? prev : csStatus.client_id ?? ""));
+        } else if (isMobileViewport) {
+          setGoogleClientIdInput((prev) => (prev.trim() ? prev : ANDROID_DEFAULT_GOOGLE_CLIENT_ID));
         }
       } catch {
         // Cloud sync status should not block app bootstrap
@@ -3515,22 +3521,24 @@ export default function App() {
                       }}
                     />
                   </div>
-                  <div>
-                    <label className="muted" style={{ fontSize: 12 }}>Client Secret (Desktop)</label>
-                    <input
-                      type="password"
-                      placeholder={
-                        cloudSyncStatus?.has_client_secret
-                          ? "Saved (enter new secret to replace)"
-                          : "Optional for PKCE desktop clients"
-                      }
-                      value={googleClientSecretInput}
-                      onChange={(e) => {
-                        setGoogleClientSecretInput(e.target.value);
-                        setCloudSyncError(null);
-                      }}
-                    />
-                  </div>
+                  {!isMobileViewport && (
+                    <div>
+                      <label className="muted" style={{ fontSize: 12 }}>Client Secret (Desktop)</label>
+                      <input
+                        type="password"
+                        placeholder={
+                          cloudSyncStatus?.has_client_secret
+                            ? "Saved (enter new secret to replace)"
+                            : "Optional for PKCE desktop clients"
+                        }
+                        value={googleClientSecretInput}
+                        onChange={(e) => {
+                          setGoogleClientSecretInput(e.target.value);
+                          setCloudSyncError(null);
+                        }}
+                      />
+                    </div>
+                  )}
                   <div>
                     <button
                       type="button"
@@ -3543,7 +3551,11 @@ export default function App() {
                         try {
                           const nextStatus = await invoke<CloudSyncStatus>("save_google_drive_client_config", {
                             clientId: googleClientIdInput.trim(),
-                            clientSecret: googleClientSecretInput.trim() ? googleClientSecretInput.trim() : null,
+                            clientSecret: isMobileViewport
+                              ? null
+                              : googleClientSecretInput.trim()
+                              ? googleClientSecretInput.trim()
+                              : null,
                           });
                           setCloudSyncStatus(nextStatus);
                           setGoogleClientSecretInput("");
@@ -3573,7 +3585,11 @@ export default function App() {
                     try {
                       const nextStatus = await invoke<CloudSyncStatus>("sign_in_google_drive", {
                         clientId: googleClientIdInput.trim(),
-                        clientSecret: googleClientSecretInput.trim() ? googleClientSecretInput.trim() : null,
+                        clientSecret: isMobileViewport
+                          ? null
+                          : googleClientSecretInput.trim()
+                          ? googleClientSecretInput.trim()
+                          : null,
                       });
                       setCloudSyncStatus(nextStatus);
                       setGoogleClientSecretInput("");
