@@ -445,6 +445,7 @@ export interface BootstrapState {
     custom_shared_coach_directory_path: string | null;
     execution_mode: ExecutionMode;
     profile_onboarded: boolean;
+    sync_api_keys?: boolean;
   };
   athlete_config: AthleteConfig;
   user_profile?: UserProfile;
@@ -917,8 +918,17 @@ export interface CloudSyncStatus {
   has_client_id: boolean;
   client_id: string | null;
   has_client_secret: boolean;
+  sync_api_keys: boolean;
   last_sync_at: string | null;
   last_report: CloudSyncReport | null;
+}
+
+export type ActivitySportFilter = "all" | "running" | "swimming" | "cycling" | "other";
+
+export interface ActivitiesPagePayload {
+  activities: ActivityRecord[];
+  total_count: number;
+  has_more: boolean;
 }
 
 export function isHyroxDisciplineEnabled(

@@ -37,6 +37,15 @@
     "copyright": "© 2026 A750LABS. Based on Splits by Bytefabrika."
   },
   "plugins": {
+    "deep-link": {
+      "mobile": [
+        {
+          "scheme": [
+            "com.googleusercontent.apps.973226741772-je4f4t8eq7ietfc2m8dtq1e8spj76nub"
+          ]
+        }
+      ]
+    },
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IERGNDQ3REM0QUM4MTE5NjgKUldSb0dZR3N4SDFFMzVyOWZmMDBJODk3NXE5ZWRoM0hvWk93Tnc2NStlQVVmWlpjV2lqSkNLTVgK",
       "endpoints": [

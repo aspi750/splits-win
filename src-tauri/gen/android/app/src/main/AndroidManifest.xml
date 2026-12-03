@@ -11,8 +11,9 @@
         android:theme="@style/Theme.splits_win"
         android:usesCleartextTraffic="${usesCleartextTraffic}">
         <activity
-            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
             android:launchMode="singleTask"
+            android:resizeableActivity="true"
             android:label="@string/main_activity_title"
             android:name=".MainActivity"
             android:exported="true">
@@ -26,9 +27,7 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data
-                    android:scheme="com.googleusercontent.apps.973226741772-je4f4t8eq7ietfc2m8dtq1e8spj76nub"
-                    android:path="/oauth2redirect" />
+                <data android:scheme="com.googleusercontent.apps.973226741772-je4f4t8eq7ietfc2m8dtq1e8spj76nub" />
             </intent-filter>
         </activity>
 

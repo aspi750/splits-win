@@ -70,7 +70,7 @@ export function OnboardingWizard({
   hasGarminKey,
   hasGeminiKey,
   canDismiss,
-  isMobileViewport,
+  isMobilePlatform,
   defaultMobileGoogleClientId,
   cloudSyncStatus,
   googleClientIdInput,
@@ -81,6 +81,7 @@ export function OnboardingWizard({
   onReload,
   onDismiss,
   onComplete,
+  onCloudRestoreComplete,
 }: {
   initialConfig: AthleteConfig;
   initialProfile: UserProfile;
@@ -89,7 +90,7 @@ export function OnboardingWizard({
   hasGarminKey: boolean;
   hasGeminiKey: boolean;
   canDismiss: boolean;
-  isMobileViewport: boolean;
+  isMobilePlatform: boolean;
   defaultMobileGoogleClientId: string;
   cloudSyncStatus: CloudSyncStatus | null;
   googleClientIdInput: string;
@@ -100,6 +101,7 @@ export function OnboardingWizard({
   onReload: () => Promise<BootstrapState | null>;
   onDismiss: () => void;
   onComplete: () => Promise<void>;
+  onCloudRestoreComplete: (fresh: BootstrapState | null, nextStatus: CloudSyncStatus) => Promise<void>;
 }) {
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [busy, setBusy] = useState(false);
@@ -255,7 +257,7 @@ export function OnboardingWizard({
     const effectiveClientId = (
       googleClientIdInput.trim() ||
       cloudSyncStatus?.client_id?.trim() ||
-      (isMobileViewport ? defaultMobileGoogleClientId : "")
+      (isMobilePlatform ? defaultMobileGoogleClientId : "")
     ).trim();
     if (!effectiveClientId && !cloudSyncStatus?.has_client_id) {
       setCloudRestoreError("Open Advanced · Custom OAuth Client (Optional) above and enter your Google OAuth Client ID first.");
@@ -268,7 +270,7 @@ export function OnboardingWizard({
     try {
       const nextStatus = await invoke<CloudSyncStatus>("sign_in_google_drive", {
         clientId: effectiveClientId,
-        clientSecret: isMobileViewport
+        clientSecret: isMobilePlatform
           ? null
           : googleClientSecretInput.trim()
           ? googleClientSecretInput.trim()
@@ -281,30 +283,45 @@ export function OnboardingWizard({
         return;
       }
 
+      const pulled = nextStatus.last_report?.pulled ?? [];
+      const equal = nextStatus.last_report?.equal ?? [];
+      const coreFiles = [
+        "athlete_config.json",
+        "plan.json",
+        "COACH_PROFILE.md",
+        "TRAINING_PLAN.md",
+        "api_keys.json",
+      ];
+      let hasCloudData = pulled.length > 0 || coreFiles.some((f) => equal.includes(f));
+      if (!hasCloudData) {
+        const probe = await onReload();
+        if (probe) {
+          hydrateFromBootstrap(probe);
+        }
+        hasCloudData = Boolean(
+          probe?.has_garmin_key ||
+            probe?.has_gemini_key ||
+            probe?.athlete_config.specs.displayName?.trim()
+        );
+        if (!hasCloudData) {
+          setCloudRestoreNotice(
+            "Connected to Google Drive, but no existing Splits Coach backup was found. Continue setup below."
+          );
+          return;
+        }
+      }
+
+      await invoke("complete_onboarding_from_cloud_restore");
       const fresh = await onReload();
       if (fresh) {
         hydrateFromBootstrap(fresh);
       }
-
-      const pulled = nextStatus.last_report?.pulled ?? [];
-      const equal = nextStatus.last_report?.equal ?? [];
-      const coreFiles = ["athlete_config.json", "plan.json", "COACH_PROFILE.md"];
-      if (pulled.length > 0 || coreFiles.some((f) => equal.includes(f))) {
-        const syncedCount = pulled.length > 0 ? pulled.length : equal.length;
-        setCloudRestoredPill(
-          `Restored from Google Drive · ${syncedCount} ${syncedCount === 1 ? "file" : "files"} synced`
-        );
-        setRestoredProfileFromCloud(
-          pulled.includes("athlete_config.json") ||
-            equal.includes("athlete_config.json") ||
-            Boolean(fresh?.athlete_config.specs.displayName?.trim())
-        );
-        setStep(2);
-      } else {
-        setCloudRestoreNotice(
-          "Connected to Google Drive, but no existing Splits Coach backup was found. Continue setup below."
-        );
-      }
+      const syncedCount = pulled.length > 0 ? pulled.length : equal.length;
+      setCloudRestoredPill(
+        `Restored from Google Drive · ${syncedCount} ${syncedCount === 1 ? "file" : "files"} synced`
+      );
+      setRestoredProfileFromCloud(true);
+      await onCloudRestoreComplete(fresh, nextStatus);
     } catch (err) {
       setCloudRestoreError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -515,6 +532,7 @@ export function OnboardingWizard({
 
   return (
     <div
+      className="onboarding-backdrop"
       style={{
         position: "fixed",
         inset: 0,
@@ -526,7 +544,7 @@ export function OnboardingWizard({
         padding: 24,
       }}
     >
-      <div className="card" style={{ width: "min(760px, 100%)", maxHeight: "90vh", overflowY: "auto" }}>
+      <div className="card onboarding-card" style={{ maxHeight: "90vh", overflowY: "auto" }}>
         <div className="card-header">
           <div>
             <strong>Splits Coach Onboarding · Step {step} of 4</strong>
@@ -566,7 +584,7 @@ export function OnboardingWizard({
             >
               <strong style={{ fontSize: 14 }}>Already using Splits Coach on another device?</strong>
               <p className="muted" style={{ fontSize: 12.5, margin: "4px 0 10px" }}>
-                Sign in with Google Drive to restore your profile, training plan, and gear from the cloud. You'll only need to enter your local Garmin &amp; Gemini keys.
+                Sign in with Google Drive to restore your profile, training plan, gear, and synced API keys and jump straight to Today.
               </p>
 
               <details style={{ marginBottom: 10 }}>
@@ -586,7 +604,7 @@ export function OnboardingWizard({
                       }}
                     />
                   </div>
-                  {!isMobileViewport && (
+                  {!isMobilePlatform && (
                     <div>
                       <label className="muted" style={{ fontSize: 12 }}>Client Secret (Desktop)</label>
                       <input
@@ -625,7 +643,7 @@ export function OnboardingWizard({
             </div>
 
             <h3>Step 1 — Discipline & Biometrics</h3>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10, marginBottom: 14 }}>
+            <div className="onboarding-discipline-grid" style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10, marginBottom: 14 }}>
               {(
                 [
                   { id: "runner", title: "Running", desc: "Road, trail & marathon aerobic/VT1 progression." },

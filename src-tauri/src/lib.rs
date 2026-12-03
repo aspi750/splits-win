@@ -79,6 +79,7 @@ pub fn build_bootstrap_state(
         || user_profile.onboarding_completed
         || has_stored_config
         || !activities.is_empty();
+    effective_settings.sync_api_keys = CredentialStore::read_sync_api_keys();
 
     Ok(serde_json::json!({
         "has_garmin_key": has_garmin_key,
@@ -111,7 +112,20 @@ fn get_bootstrap_state(state: State<'_, AppState>) -> Result<serde_json::Value, 
 }
 
 #[tauri::command]
-fn save_garmin_key(key: String) -> Result<(), String> {
+fn list_activities_page(
+    state: State<'_, AppState>,
+    limit: usize,
+    offset: usize,
+    search: Option<String>,
+    sport: Option<String>,
+) -> Result<storage::ActivitiesPage, String> {
+    let db = state.open_db()?;
+    db.list_activities_page(limit, offset, search.as_deref(), sport.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_garmin_key(state: State<'_, AppState>, key: String) -> Result<(), String> {
     let trimmed = key.trim();
     if trimmed.is_empty() {
         CredentialStore::delete_garmin_key().map_err(|e| e.to_string())
@@ -120,12 +134,20 @@ fn save_garmin_key(key: String) -> Result<(), String> {
         if CredentialStore::read_garmin_key().as_deref() != Some(trimmed) {
             return Err("Garmin key could not be verified on read-back from credentials.json.".to_string());
         }
+        if CredentialStore::read_sync_api_keys() {
+            if let Ok(store) = state.load_store() {
+                spawn_cloud_sync_if_connected(store.root().to_path_buf());
+            }
+        }
         Ok(())
     }
 }
 
 #[tauri::command]
-async fn verify_garmin_key(key: String) -> Result<serde_json::Value, String> {
+async fn verify_garmin_key(
+    state: State<'_, AppState>,
+    key: String,
+) -> Result<serde_json::Value, String> {
     let trimmed = key.trim().to_string();
     if trimmed.is_empty() {
         return Err("Garmin Personal API key cannot be empty.".to_string());
@@ -144,11 +166,17 @@ async fn verify_garmin_key(key: String) -> Result<serde_json::Value, String> {
     if read_back.as_deref() != Some(trimmed.as_str()) {
         return Err("Garmin key saved but could not be verified on read-back from credentials.json.".to_string());
     }
+    if CredentialStore::read_sync_api_keys() {
+        if let Ok(store) = state.load_store() {
+            spawn_cloud_sync_if_connected(store.root().to_path_buf());
+        }
+    }
     Ok(serde_json::json!({ "ok": true, "http_status": 200, "token_cached": true, "persisted": true }))
 }
 
 #[tauri::command]
 async fn verify_gemini_key(
+    state: State<'_, AppState>,
     key: Option<String>,
     persist: Option<bool>,
 ) -> Result<serde_json::Value, String> {
@@ -167,6 +195,11 @@ async fn verify_gemini_key(
             return Err("Gemini API key could not be verified on read-back from credentials.json.".to_string());
         }
         persisted = true;
+        if CredentialStore::read_sync_api_keys() {
+            if let Ok(store) = state.load_store() {
+                spawn_cloud_sync_if_connected(store.root().to_path_buf());
+            }
+        }
     } else if CredentialStore::read_gemini_key().as_deref() == Some(candidate.as_str()) {
         persisted = true;
     }
@@ -229,7 +262,7 @@ fn probe_fit_baseline(folder_path: String) -> Result<FitBaselineProbe, String> {
 }
 
 #[tauri::command]
-fn save_gemini_key(key: String) -> Result<(), String> {
+fn save_gemini_key(state: State<'_, AppState>, key: String) -> Result<(), String> {
     let trimmed = key.trim();
     if trimmed.is_empty() {
         CredentialStore::delete_gemini_key().map_err(|e| e.to_string())
@@ -237,6 +270,11 @@ fn save_gemini_key(key: String) -> Result<(), String> {
         CredentialStore::save_gemini_key(trimmed).map_err(|e| e.to_string())?;
         if CredentialStore::read_gemini_key().as_deref() != Some(trimmed) {
             return Err("Gemini API key could not be verified on read-back from credentials.json.".to_string());
+        }
+        if CredentialStore::read_sync_api_keys() {
+            if let Ok(store) = state.load_store() {
+                spawn_cloud_sync_if_connected(store.root().to_path_buf());
+            }
         }
         Ok(())
     }
@@ -1811,6 +1849,99 @@ fn disconnect_google_drive() -> Result<cloud_sync::CloudSyncStatus, String> {
     Ok(cloud_sync::get_cloud_sync_status())
 }
 
+#[tauri::command]
+fn set_cloud_sync_api_keys(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<cloud_sync::CloudSyncStatus, String> {
+    CredentialStore::set_sync_api_keys(enabled).map_err(|e| e.to_string())?;
+    state.settings.lock().unwrap().sync_api_keys = enabled;
+    if enabled {
+        if let Ok(store) = state.load_store() {
+            spawn_cloud_sync_if_connected(store.root().to_path_buf());
+        }
+    }
+    Ok(cloud_sync::get_cloud_sync_status())
+}
+
+pub fn complete_onboarding_from_cloud_restore_with(
+    store: &SharedStore,
+    db: &Database,
+) -> Result<UserProfile, String> {
+    let mut profile = db.get_user_profile().unwrap_or_default();
+    if let Ok(Some(cfg)) = store.load_athlete_config() {
+        profile.athlete_type = AthleteType::from_training_discipline(cfg.resolved_discipline());
+        if let Some(race_name) = cfg
+            .objective
+            .race_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            profile.runner_config.primary_distance = Some(race_name.to_string());
+        }
+        profile.runner_config.hr_first_governor = cfg.medical.enforce_easy_hr_ceiling;
+        if cfg.medical.min_pace_sec_per_km.is_some() {
+            profile.runner_config.pace_floor_sec_per_km = cfg.medical.min_pace_sec_per_km;
+        }
+        if cfg.specs.max_hr.is_some() {
+            profile.runner_config.max_hr_bpm = cfg.specs.max_hr;
+        }
+        if cfg.specs.resting_hr_baseline.is_some() {
+            profile.runner_config.resting_hr_bpm = cfg.specs.resting_hr_baseline;
+        }
+        if cfg.specs.vt1_ceiling_bpm.is_some() {
+            profile.runner_config.vt1_bpm = cfg.specs.vt1_ceiling_bpm;
+        }
+        if let Some(hybrid) = cfg.objective.hybrid_profile {
+            if let Some(div) = hybrid
+                .division
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                profile.hyrox_config.division = Some(div.to_string());
+            }
+            if !hybrid.focus_stations.is_empty() {
+                profile.hyrox_config.weak_stations = hybrid.focus_stations;
+            }
+        }
+    }
+    profile.onboarding_completed = true;
+    db.save_user_profile(&profile).map_err(|e| e.to_string())?;
+
+    let has_profile_md = store
+        .read_text("COACH_PROFILE.md")
+        .map_err(|e| e.to_string())?
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_plan_md = store
+        .read_text("TRAINING_PLAN.md")
+        .map_err(|e| e.to_string())?
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if has_profile_md || has_plan_md {
+        let mut flow = store.load_first_use_state().unwrap_or_default();
+        flow.stage = FirstUseStage::Active;
+        store
+            .save_first_use_state(&flow)
+            .map_err(|e| e.to_string())?;
+    }
+
+    Ok(profile)
+}
+
+#[tauri::command]
+fn complete_onboarding_from_cloud_restore(
+    state: State<'_, AppState>,
+) -> Result<UserProfile, String> {
+    let store = state.load_store()?;
+    let db = state.open_db()?;
+    let profile = complete_onboarding_from_cloud_restore_with(&store, &db)?;
+    state.settings.lock().unwrap().profile_onboarded = true;
+    Ok(profile)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[allow(unused_mut)]
@@ -1838,6 +1969,10 @@ pub fn run() {
         .setup(|app| {
             app.deep_link().on_open_url(|event| {
                 for url in event.urls() {
+                    eprintln!(
+                        "[SplitsOAuth] deep_link on_open_url: {}",
+                        cloud_sync::redact_oauth_url_for_log(url.as_str())
+                    );
                     let _ = cloud_sync::handle_mobile_oauth_redirect(url.as_str());
                 }
             });
@@ -1870,6 +2005,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_state,
+            list_activities_page,
             save_garmin_key,
             verify_garmin_key,
             verify_gemini_key,
@@ -1922,6 +2058,8 @@ pub fn run() {
             sign_in_google_drive,
             sync_google_drive_now,
             disconnect_google_drive,
+            set_cloud_sync_api_keys,
+            complete_onboarding_from_cloud_restore,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Splits Coach");

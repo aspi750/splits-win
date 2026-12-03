@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ChevronLeft, ChevronRight, Moon, RefreshCw, Sparkles } from "lucide-react";
 import type { DailyBriefingRecord, DayRecord } from "../types";
+import { ExpandableChart } from "./ExpandableChart";
 
 type SleepRange = 30 | 90 | 365;
 
@@ -546,43 +547,105 @@ export function SleepView({
             </div>
           </div>
         </div>
-        <svg viewBox="0 0 860 175" style={{ width: "100%", height: "auto", display: "block" }}>
-          <line x1={44} y1={88} x2={840} y2={88} stroke="var(--muted)" strokeOpacity={0.55} />
-          <text x={38} y={91} textAnchor="end" fontSize={9.5} fill="var(--muted)">
-            need
-          </text>
-          <text x={38} y={24} textAnchor="end" fontSize={9.5} fill="var(--muted)">
-            +2h
-          </text>
-          <text x={38} y={156} textAnchor="end" fontSize={9.5} fill="var(--muted)">
-            -2h
-          </text>
-          {sleepDebt14.rows.map((r, idx) => {
-            const slotW = (840 - 48) / Math.max(1, sleepDebt14.rows.length);
-            const barW = Math.min(34, slotW * 0.68);
-            const x = 48 + idx * slotW + (slotW - barW) / 2;
-            const clamped = Math.max(-2.5, Math.min(2.5, r.diffHours));
-            const px = (Math.abs(clamped) / 2.5) * 68;
-            const y = clamped >= 0 ? 88 - px : 88;
-            return (
-              <g key={r.date}>
-                <rect
-                  x={x}
-                  y={y}
-                  width={barW}
-                  height={Math.max(2, px)}
-                  rx={3}
-                  fill={clamped < 0 ? "var(--amber)" : "var(--chart-indigo)"}
-                >
-                  <title>{`${r.date}: ${clamped >= 0 ? "+" : ""}${r.diffHours.toFixed(1)} h vs need`}</title>
-                </rect>
-                <text x={x + barW / 2} y={169} textAnchor="middle" fontSize={8.5} fill="var(--muted)">
-                  {r.date.slice(5)}
-                </text>
-              </g>
+        <ExpandableChart
+          title="Sleep Need vs. Actual (Last 14 Nights)"
+          subtitle="Hours above or below nightly sleep need"
+          plotLeftFrac={48 / 860}
+          plotRightFrac={840 / 860}
+          leftAxis={[
+            { label: "+2h", yFrac: 24 / 175 },
+            { label: "+1h", yFrac: (88 - (1 / 2.5) * 68) / 175 },
+            { label: "need", yFrac: 88 / 175 },
+            { label: "-1h", yFrac: (88 + (1 / 2.5) * 68) / 175 },
+            { label: "-2h", yFrac: 156 / 175 },
+          ]}
+          resolveScrub={(xNorm) => {
+            if (sleepDebt14.rows.length === 0) return null;
+            const idx = Math.min(
+              sleepDebt14.rows.length - 1,
+              Math.max(0, Math.round(xNorm * (sleepDebt14.rows.length - 1)))
             );
-          })}
-        </svg>
+            const r = sleepDebt14.rows[idx];
+            const slotW = (840 - 48) / Math.max(1, sleepDebt14.rows.length);
+            const x = 48 + idx * slotW + slotW / 2;
+            const diffSign = r.diffHours >= 0 ? "+" : "";
+            return {
+              xFrac: x / 860,
+              primary: `${r.date} · ${diffSign}${r.diffHours.toFixed(1)} h vs need`,
+            };
+          }}
+        >
+          {({ expanded, compact }) => {
+            const useCompact = compact && !expanded;
+            const svgW = useCompact ? 440 : 860;
+            const svgL = useCompact ? 46 : 48;
+            const svgR = useCompact ? 428 : 840;
+            const axisFont = useCompact ? 13 : expanded && compact ? 12.5 : 9.5;
+            const slotW = (svgR - svgL) / Math.max(1, sleepDebt14.rows.length);
+            return (
+              <svg viewBox={`0 0 ${svgW} 175`} style={{ width: "100%", height: "auto", display: "block" }}>
+                <line x1={svgL - 4} y1={88 - (1 / 2.5) * 68} x2={svgR} y2={88 - (1 / 2.5) * 68} stroke="var(--border)" strokeDasharray="3 3" />
+                <line x1={svgL - 4} y1={88 + (1 / 2.5) * 68} x2={svgR} y2={88 + (1 / 2.5) * 68} stroke="var(--border)" strokeDasharray="3 3" />
+                <line x1={svgL - 4} y1={88} x2={svgR} y2={88} stroke="var(--muted)" strokeOpacity={0.55} />
+                <text x={svgL - 8} y={92} textAnchor="end" fontSize={axisFont} fill="var(--muted)">
+                  need
+                </text>
+                <text x={svgL - 8} y={24} textAnchor="end" fontSize={axisFont} fill="var(--muted)">
+                  +2h
+                </text>
+                <text x={svgL - 8} y={88 - (1 / 2.5) * 68 + 4} textAnchor="end" fontSize={axisFont} fill="var(--muted)">
+                  +1h
+                </text>
+                <text x={svgL - 8} y={88 + (1 / 2.5) * 68 + 4} textAnchor="end" fontSize={axisFont} fill="var(--muted)">
+                  -1h
+                </text>
+                <text x={svgL - 8} y={156} textAnchor="end" fontSize={axisFont} fill="var(--muted)">
+                  -2h
+                </text>
+                {sleepDebt14.rows.map((r, idx) => {
+                  const barW = Math.min(34, slotW * 0.68);
+                  const x = svgL + idx * slotW + (slotW - barW) / 2;
+                  const clamped = Math.max(-2.5, Math.min(2.5, r.diffHours));
+                  const px = (Math.abs(clamped) / 2.5) * 68;
+                  const y = clamped >= 0 ? 88 - px : 88;
+                  const showDateLabel =
+                    !useCompact || idx % 3 === 0 || idx === sleepDebt14.rows.length - 1;
+                  return (
+                    <g key={r.date}>
+                      <rect
+                        x={x}
+                        y={y}
+                        width={barW}
+                        height={Math.max(2, px)}
+                        rx={3}
+                        fill={clamped < 0 ? "var(--amber)" : "var(--chart-indigo)"}
+                      >
+                        <title>{`${r.date}: ${clamped >= 0 ? "+" : ""}${r.diffHours.toFixed(1)} h vs need`}</title>
+                      </rect>
+                      {showDateLabel && (
+                        <text
+                          x={x + barW / 2}
+                          y={169}
+                          textAnchor={
+                            useCompact && idx === 0
+                              ? "start"
+                              : useCompact && idx === sleepDebt14.rows.length - 1
+                              ? "end"
+                              : "middle"
+                          }
+                          fontSize={useCompact ? 11.5 : 8.5}
+                          fill="var(--muted)"
+                        >
+                          {r.date.slice(5)}
+                        </text>
+                      )}
+                    </g>
+                  );
+                })}
+              </svg>
+            );
+          }}
+        </ExpandableChart>
       </div>
 
       {/* Nightly Stacked Stages & Score */}
@@ -603,100 +666,175 @@ export function SleepView({
           const avgH = shownAvgAsleep ? shownAvgAsleep / 3600 : null;
           return (
             <div className="svg-chart-wrap">
-              <svg viewBox="0 0 880 215" style={{ width: "100%", height: "auto", display: "block" }}>
-                {[2, 4, 6, 8, 10]
+              <ExpandableChart
+                title="Nightly Sleep Duration & Stages"
+                subtitle={`Average ${formatHm(shownAvgAsleep)} asleep across ${shownNights.length} nights`}
+                plotLeftFrac={42 / 880}
+                plotRightFrac={842 / 880}
+                leftAxis={[2, 4, 6, 8, 10]
                   .filter((h) => h <= maxH + 0.5)
-                  .map((h) => {
-                    const y = 180 - (h / maxH) * 155;
-                    return (
-                      <g key={h}>
-                        <line x1={38} y1={y} x2={855} y2={y} stroke="var(--border)" strokeDasharray="3 3" />
-                        <text x={32} y={y + 3} textAnchor="end" fontSize={9.5} fill="var(--muted)">
-                          {h}h
-                        </text>
-                      </g>
-                    );
-                  })}
-                {shownNights.map((n, idx) => {
-                  const slotW = (855 - 42) / Math.max(1, shownNights.length);
-                  const barW = Math.max(2, Math.min(20, slotW * 0.72));
-                  const x = 42 + idx * slotW + (slotW - barW) / 2;
-                  const hasStages = n.deepSec + n.lightSec + n.remSec > 0;
-                  const segments = hasStages
-                    ? [
-                        { sec: n.deepSec, color: "var(--chart-indigo)" },
-                        { sec: n.lightSec, color: "var(--chart-blue)" },
-                        { sec: n.remSec, color: "var(--chart-purple)" },
-                        { sec: n.awakeSec, color: "var(--chart-pink)" },
-                      ]
-                    : [{ sec: n.asleepSec, color: "var(--chart-indigo)" }];
-                  let curY = 180;
+                  .map((h) => ({
+                    label: `${h}h`,
+                    yFrac: (180 - (h / maxH) * 155) / 215,
+                  }))}
+                rightAxis={[0, 50, 100].map((sc) => ({
+                  label: `${sc}`,
+                  yFrac: (180 - (sc / 100) * 155) / 215,
+                  color: "var(--accent-primary)",
+                }))}
+                resolveScrub={(xNorm) => {
+                  if (shownNights.length === 0) return null;
+                  const idx = Math.min(
+                    shownNights.length - 1,
+                    Math.max(0, Math.round(xNorm * (shownNights.length - 1)))
+                  );
+                  const n = shownNights[idx];
+                  const slotW = (842 - 42) / Math.max(1, shownNights.length);
+                  const x = 42 + idx * slotW + slotW / 2;
+                  return {
+                    xFrac: x / 880,
+                    primary: `${n.date} · ${formatHm(n.asleepSec)}${n.score != null ? ` · Score ${n.score}` : ""}`,
+                    secondary:
+                      n.deepSec + n.lightSec + n.remSec > 0
+                        ? `Deep ${formatHm(n.deepSec)} · Light ${formatHm(n.lightSec)} · REM ${formatHm(n.remSec)}`
+                        : undefined,
+                  };
+                }}
+                legend={
+                  <div className="chart-legend" style={{ marginTop: 0 }}>
+                    <span className="legend-item">
+                      <span className="legend-swatch" style={{ background: "var(--chart-indigo)" }} /> Deep
+                    </span>
+                    <span className="legend-item">
+                      <span className="legend-swatch" style={{ background: "var(--chart-blue)" }} /> Light
+                    </span>
+                    <span className="legend-item">
+                      <span className="legend-swatch" style={{ background: "var(--chart-purple)" }} /> REM
+                    </span>
+                    <span className="legend-item">
+                      <span className="legend-swatch" style={{ background: "var(--chart-pink)" }} /> Awake
+                    </span>
+                    <span className="legend-item">
+                      <span className="legend-line" style={{ background: "var(--accent-primary)" }} /> Sleep Score (0–100)
+                    </span>
+                  </div>
+                }
+              >
+                {({ expanded, compact }) => {
+                  const useCompact = compact && !expanded;
+                  const svgW = useCompact ? 440 : 880;
+                  const svgL = useCompact ? 40 : 42;
+                  const svgR = useCompact ? 404 : 842;
+                  const axisFont = useCompact ? 13 : expanded && compact ? 12.5 : 9.5;
+                  const slotW = (svgR - svgL) / Math.max(1, shownNights.length);
                   return (
-                    <g key={n.date}>
-                      {segments.map((seg, si) => {
-                        if (seg.sec <= 0) return null;
-                        const h = (seg.sec / 3600 / maxH) * 155;
-                        curY -= h;
+                    <svg viewBox={`0 0 ${svgW} 215`} style={{ width: "100%", height: "auto", display: "block" }}>
+                      {[2, 4, 6, 8, 10]
+                        .filter((h) => h <= maxH + 0.5)
+                        .map((h) => {
+                          const y = 180 - (h / maxH) * 155;
+                          return (
+                            <g key={h}>
+                              <line x1={svgL - 4} y1={y} x2={svgR} y2={y} stroke="var(--border)" strokeDasharray="3 3" />
+                              <text x={svgL - 8} y={y + 4} textAnchor="end" fontSize={axisFont} fill="var(--muted)">
+                                {h}h
+                              </text>
+                            </g>
+                          );
+                        })}
+                      {[0, 50, 100].map((sc) => {
+                        const y = 180 - (sc / 100) * 155;
                         return (
-                          <rect
-                            key={si}
-                            x={x}
-                            y={curY}
-                            width={barW}
-                            height={Math.max(1, h)}
-                            fill={seg.color}
-                            rx={1}
-                          >
-                            <title>{`${n.date}: ${formatHm(n.asleepSec)}${
-                              n.score != null ? ` · Score ${n.score}` : ""
-                            }`}</title>
-                          </rect>
+                          <text key={sc} x={svgR + 6} y={y + 4} fontSize={axisFont} fill="var(--accent-primary)" opacity={0.88}>
+                            {sc}
+                          </text>
                         );
                       })}
-                    </g>
+                      {shownNights.map((n, idx) => {
+                        const barW = Math.max(2, Math.min(20, slotW * 0.72));
+                        const x = svgL + idx * slotW + (slotW - barW) / 2;
+                        const hasStages = n.deepSec + n.lightSec + n.remSec > 0;
+                        const segments = hasStages
+                          ? [
+                              { sec: n.deepSec, color: "var(--chart-indigo)" },
+                              { sec: n.lightSec, color: "var(--chart-blue)" },
+                              { sec: n.remSec, color: "var(--chart-purple)" },
+                              { sec: n.awakeSec, color: "var(--chart-pink)" },
+                            ]
+                          : [{ sec: n.asleepSec, color: "var(--chart-indigo)" }];
+                        let curY = 180;
+                        return (
+                          <g key={n.date}>
+                            {segments.map((seg, si) => {
+                              if (seg.sec <= 0) return null;
+                              const h = (seg.sec / 3600 / maxH) * 155;
+                              curY -= h;
+                              return (
+                                <rect
+                                  key={si}
+                                  x={x}
+                                  y={curY}
+                                  width={barW}
+                                  height={Math.max(1, h)}
+                                  fill={seg.color}
+                                  rx={1}
+                                >
+                                  <title>{`${n.date}: ${formatHm(n.asleepSec)}${
+                                    n.score != null ? ` · Score ${n.score}` : ""
+                                  }`}</title>
+                                </rect>
+                              );
+                            })}
+                          </g>
+                        );
+                      })}
+                      {avgH != null && (
+                        <line
+                          x1={svgL}
+                          y1={180 - (avgH / maxH) * 155}
+                          x2={svgR}
+                          y2={180 - (avgH / maxH) * 155}
+                          stroke="var(--text)"
+                          strokeOpacity={0.55}
+                          strokeDasharray="4 3"
+                        />
+                      )}
+                      {shownNights.filter((n) => n.score != null).length > 1 && (
+                        <polyline
+                          fill="none"
+                          stroke="var(--accent-primary)"
+                          strokeWidth={1.8}
+                          opacity={0.85}
+                          points={shownNights
+                            .map((n, idx) => {
+                              if (n.score == null) return null;
+                              const x = svgL + idx * slotW + slotW / 2;
+                              const y = 180 - (n.score / 100) * 155;
+                              return `${x.toFixed(1)},${y.toFixed(1)}`;
+                            })
+                            .filter(Boolean)
+                            .join(" ")}
+                        />
+                      )}
+                      {shownNights.length > 0 && (
+                        <>
+                          <text x={svgL} y={202} fontSize={axisFont} fill="var(--muted)">
+                            {shownNights[0].date}
+                          </text>
+                          {!useCompact && shownNights.length > 4 && (
+                            <text x={(svgL + svgR) / 2} y={202} textAnchor="middle" fontSize={axisFont} fill="var(--muted)">
+                              {shownNights[Math.floor(shownNights.length / 2)].date}
+                            </text>
+                          )}
+                          <text x={svgR} y={202} textAnchor="end" fontSize={axisFont} fill="var(--muted)">
+                            {shownNights[shownNights.length - 1].date}
+                          </text>
+                        </>
+                      )}
+                    </svg>
                   );
-                })}
-                {avgH != null && (
-                  <line
-                    x1={42}
-                    y1={180 - (avgH / maxH) * 155}
-                    x2={855}
-                    y2={180 - (avgH / maxH) * 155}
-                    stroke="var(--text)"
-                    strokeOpacity={0.55}
-                    strokeDasharray="4 3"
-                  />
-                )}
-                {/* Score line overlay (0..100 mapped onto chart height) */}
-                {shownNights.filter((n) => n.score != null).length > 1 && (
-                  <polyline
-                    fill="none"
-                    stroke="var(--accent-primary)"
-                    strokeWidth={1.8}
-                    opacity={0.85}
-                    points={shownNights
-                      .map((n, idx) => {
-                        if (n.score == null) return null;
-                        const slotW = (855 - 42) / Math.max(1, shownNights.length);
-                        const x = 42 + idx * slotW + slotW / 2;
-                        const y = 180 - (n.score / 100) * 155;
-                        return `${x.toFixed(1)},${y.toFixed(1)}`;
-                      })
-                      .filter(Boolean)
-                      .join(" ")}
-                  />
-                )}
-                {shownNights.length > 0 && (
-                  <>
-                    <text x={42} y={200} fontSize={9.5} fill="var(--muted)">
-                      {shownNights[0].date}
-                    </text>
-                    <text x={855} y={200} textAnchor="end" fontSize={9.5} fill="var(--muted)">
-                      {shownNights[shownNights.length - 1].date}
-                    </text>
-                  </>
-                )}
-              </svg>
+                }}
+              </ExpandableChart>
               <div className="chart-legend">
                 <span className="legend-item">
                   <span className="legend-swatch" style={{ background: "var(--chart-indigo)" }} /> Deep
@@ -745,74 +883,112 @@ export function SleepView({
             const high = Math.ceil(Math.max(...windowed.map((n) => n.wakeHours!))) + 0.5;
             const span = Math.max(4, high - low);
             const toY = (h: number) => 16 + ((h - low) / span) * 155;
+            const clockTicks = Array.from(
+              { length: Math.ceil(high) - Math.floor(low) + 1 },
+              (_, i) => Math.floor(low) + i
+            ).filter((h) => h % 2 === 0);
             return (
-              <svg viewBox="0 0 640 195" style={{ width: "100%", height: "auto", display: "block" }}>
-                {Array.from(
-                  { length: Math.ceil(high) - Math.floor(low) + 1 },
-                  (_, i) => Math.floor(low) + i
-                )
-                  .filter((h) => h % 2 === 0)
-                  .map((h) => {
-                    const y = toY(h);
-                    return (
-                      <g key={h}>
-                        <line x1={46} y1={y} x2={624} y2={y} stroke="var(--border)" strokeDasharray="3 3" />
-                        <text x={40} y={y + 3} textAnchor="end" fontSize={9.5} fill="var(--muted)">
-                          {formatClock(h)}
-                        </text>
-                      </g>
-                    );
-                  })}
-                {windowed.map((n, idx) => {
-                  const slotW = (624 - 50) / Math.max(1, windowed.length);
-                  const barW = Math.max(3, Math.min(16, slotW * 0.68));
-                  const x = 50 + idx * slotW + (slotW - barW) / 2;
-                  const y1 = toY(n.bedtimeHours!);
-                  const y2 = toY(n.wakeHours!);
-                  return (
-                    <rect
-                      key={n.date}
-                      x={x}
-                      y={y1}
-                      width={barW}
-                      height={Math.max(3, y2 - y1)}
-                      rx={2.5}
-                      fill={n.isWeekend ? "var(--chart-purple)" : "var(--chart-indigo)"}
-                      opacity={n.isWeekend ? 0.78 : 0.92}
-                    >
-                      <title>{`${n.date}: ${formatClock(n.bedtimeHours)}–${formatClock(n.wakeHours)}`}</title>
-                    </rect>
+              <ExpandableChart
+                title="When You Sleep"
+                subtitle="Bedtime & wake-up consistency"
+                plotLeftFrac={50 / 640}
+                plotRightFrac={624 / 640}
+                leftAxis={clockTicks.map((h) => ({
+                  label: formatClock(h),
+                  yFrac: toY(h) / 195,
+                }))}
+                resolveScrub={(xNorm) => {
+                  const idx = Math.min(
+                    windowed.length - 1,
+                    Math.max(0, Math.round(xNorm * (windowed.length - 1)))
                   );
-                })}
-                {regularity && (
-                  <>
-                    <line
-                      x1={50}
-                      y1={toY(regularity.medBed)}
-                      x2={624}
-                      y2={toY(regularity.medBed)}
-                      stroke="var(--text)"
-                      strokeOpacity={0.5}
-                      strokeDasharray="4 3"
-                    />
-                    <line
-                      x1={50}
-                      y1={toY(regularity.medWake)}
-                      x2={624}
-                      y2={toY(regularity.medWake)}
-                      stroke="var(--text)"
-                      strokeOpacity={0.5}
-                      strokeDasharray="4 3"
-                    />
-                  </>
-                )}
-                <text x={50} y={187} fontSize={9.5} fill="var(--muted)">
-                  {windowed[0].date}
-                </text>
-                <text x={624} y={187} textAnchor="end" fontSize={9.5} fill="var(--muted)">
-                  {windowed[windowed.length - 1].date}
-                </text>
-              </svg>
+                  const n = windowed[idx];
+                  const slotW = (624 - 50) / Math.max(1, windowed.length);
+                  const x = 50 + idx * slotW + slotW / 2;
+                  return {
+                    xFrac: x / 640,
+                    primary: `${n.date} · ${formatClock(n.bedtimeHours)} – ${formatClock(n.wakeHours)}`,
+                    secondary: `${formatHm(n.asleepSec)} asleep${n.isWeekend ? " · Weekend" : ""}`,
+                  };
+                }}
+              >
+                {({ expanded, compact }) => {
+                  const useCompact = compact && !expanded;
+                  const svgW = useCompact ? 420 : 640;
+                  const svgL = useCompact ? 50 : 50;
+                  const svgR = useCompact ? 408 : 624;
+                  const axisFont = useCompact ? 13 : expanded && compact ? 12.5 : 9.5;
+                  const slotW = (svgR - svgL) / Math.max(1, windowed.length);
+                  return (
+                    <svg viewBox={`0 0 ${svgW} 195`} style={{ width: "100%", height: "auto", display: "block" }}>
+                      {clockTicks.map((h) => {
+                        const y = toY(h);
+                        return (
+                          <g key={h}>
+                            <line x1={svgL - 4} y1={y} x2={svgR} y2={y} stroke="var(--border)" strokeDasharray="3 3" />
+                            <text x={svgL - 8} y={y + 4} textAnchor="end" fontSize={axisFont} fill="var(--muted)">
+                              {formatClock(h)}
+                            </text>
+                          </g>
+                        );
+                      })}
+                      {windowed.map((n, idx) => {
+                        const barW = Math.max(3, Math.min(16, slotW * 0.68));
+                        const x = svgL + idx * slotW + (slotW - barW) / 2;
+                        const y1 = toY(n.bedtimeHours!);
+                        const y2 = toY(n.wakeHours!);
+                        return (
+                          <rect
+                            key={n.date}
+                            x={x}
+                            y={y1}
+                            width={barW}
+                            height={Math.max(3, y2 - y1)}
+                            rx={2.5}
+                            fill={n.isWeekend ? "var(--chart-purple)" : "var(--chart-indigo)"}
+                            opacity={n.isWeekend ? 0.78 : 0.92}
+                          >
+                            <title>{`${n.date}: ${formatClock(n.bedtimeHours)}–${formatClock(n.wakeHours)}`}</title>
+                          </rect>
+                        );
+                      })}
+                      {regularity && (
+                        <>
+                          <line
+                            x1={svgL}
+                            y1={toY(regularity.medBed)}
+                            x2={svgR}
+                            y2={toY(regularity.medBed)}
+                            stroke="var(--text)"
+                            strokeOpacity={0.5}
+                            strokeDasharray="4 3"
+                          />
+                          <line
+                            x1={svgL}
+                            y1={toY(regularity.medWake)}
+                            x2={svgR}
+                            y2={toY(regularity.medWake)}
+                            stroke="var(--text)"
+                            strokeOpacity={0.5}
+                            strokeDasharray="4 3"
+                          />
+                        </>
+                      )}
+                      <text x={svgL} y={189} fontSize={axisFont} fill="var(--muted)">
+                        {windowed[0].date}
+                      </text>
+                      {!useCompact && windowed.length > 4 && (
+                        <text x={(svgL + svgR) / 2} y={189} textAnchor="middle" fontSize={axisFont} fill="var(--muted)">
+                          {windowed[Math.floor(windowed.length / 2)].date}
+                        </text>
+                      )}
+                      <text x={svgR} y={189} textAnchor="end" fontSize={axisFont} fill="var(--muted)">
+                        {windowed[windowed.length - 1].date}
+                      </text>
+                    </svg>
+                  );
+                }}
+              </ExpandableChart>
             );
           })()}
         </div>
@@ -832,7 +1008,7 @@ export function SleepView({
             </div>
           ) : (
             <div>
-              <div className="kpi-grid" style={{ gridTemplateColumns: "1fr 1fr", marginBottom: 12 }}>
+              <div className="kpi-grid" style={{ gridTemplateColumns: "repeat(2, minmax(0, 1fr))", marginBottom: 12 }}>
                 <div className="kpi-tile">
                   <span className="kpi-tile-label">Social Jetlag</span>
                   <span className="kpi-tile-val" style={{ fontSize: 21 }}>

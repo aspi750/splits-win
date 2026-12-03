@@ -1,6 +1,6 @@
 use crate::models::*;
 use chrono::{Datelike, Duration, Local, NaiveDate};
-use rusqlite::{params, Connection};
+use rusqlite::{params, params_from_iter, types::Value, Connection};
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -21,7 +21,11 @@ pub enum StorageError {
     Keyring(String),
 }
 
-#[derive(Debug, Clone, Serialize, serde::Deserialize, Default)]
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct AppSettings {
     pub custom_shared_coach_directory_path: Option<String>,
     pub execution_mode: ExecutionMode,
@@ -32,6 +36,25 @@ pub struct AppSettings {
     pub daily_brief_text: Option<String>,
     pub daily_brief_had_sleep: bool,
     pub profile_onboarded: bool,
+    #[serde(default = "default_true_bool")]
+    pub sync_api_keys: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            custom_shared_coach_directory_path: None,
+            execution_mode: ExecutionMode::default(),
+            uiserver_endpoint_url: None,
+            morning_notification_enabled: false,
+            daily_brief_notified_date: None,
+            daily_brief_date: None,
+            daily_brief_text: None,
+            daily_brief_had_sleep: false,
+            profile_onboarded: false,
+            sync_api_keys: true,
+        }
+    }
 }
 
 static APP_DATA_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -344,6 +367,10 @@ pub struct CredentialsFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemini_api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_keys_updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_api_keys: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uiserver_auth_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub google_drive_client_id: Option<String>,
@@ -455,10 +482,15 @@ impl CredentialStore {
         let mut creds = Self::read_file_unlocked(path);
         let cleaned = value.trim().to_string();
         let opt = if cleaned.is_empty() { None } else { Some(cleaned) };
+        let bump_api_keys_ts =
+            matches!(field, CredentialField::Garmin | CredentialField::Gemini) && opt.is_some();
         match field {
             CredentialField::Garmin => creds.garmin_personal_api_key = opt,
             CredentialField::Gemini => creds.gemini_api_key = opt,
             CredentialField::UIServer => creds.uiserver_auth_token = opt,
+        }
+        if bump_api_keys_ts {
+            creds.api_keys_updated_at = Some(chrono::Utc::now().to_rfc3339());
         }
         Self::write_file_unlocked(path, &creds)
     }
@@ -801,6 +833,132 @@ impl CredentialStore {
         let path = Self::default_credentials_path();
         Self::clear_all_google_drive_credentials_at(&path)
     }
+
+    pub fn read_api_keys_bundle_at(
+        path: &Path,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        let _guard = CREDENTIALS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let creds = Self::read_file_unlocked(path);
+        let clean = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        (
+            clean(creds.garmin_personal_api_key),
+            clean(creds.gemini_api_key),
+            clean(creds.api_keys_updated_at),
+        )
+    }
+
+    pub fn set_api_keys_updated_at_at(
+        path: &Path,
+        updated_at_iso: &str,
+    ) -> Result<(), StorageError> {
+        let _guard = CREDENTIALS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut creds = Self::read_file_unlocked(path);
+        let cleaned = updated_at_iso.trim().to_string();
+        creds.api_keys_updated_at = if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned)
+        };
+        Self::write_file_unlocked(path, &creds)
+    }
+
+    pub fn hydrate_api_keys_at(
+        path: &Path,
+        garmin: Option<&str>,
+        gemini: Option<&str>,
+        updated_at_iso: &str,
+    ) -> Result<bool, StorageError> {
+        let _guard = CREDENTIALS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut creds = Self::read_file_unlocked(path);
+        let mut changed = false;
+
+        if let Some(g) = garmin.map(str::trim).filter(|s| !s.is_empty()) {
+            if creds.garmin_personal_api_key.as_deref() != Some(g) {
+                creds.garmin_personal_api_key = Some(g.to_string());
+                changed = true;
+            }
+        }
+        if let Some(gem) = gemini.map(str::trim).filter(|s| !s.is_empty()) {
+            if creds.gemini_api_key.as_deref() != Some(gem) {
+                creds.gemini_api_key = Some(gem.to_string());
+                changed = true;
+            }
+        }
+
+        let cleaned_ts = updated_at_iso.trim();
+        let ts_changed = if !cleaned_ts.is_empty() {
+            let differs = creds.api_keys_updated_at.as_deref() != Some(cleaned_ts);
+            if differs {
+                creds.api_keys_updated_at = Some(cleaned_ts.to_string());
+            }
+            differs
+        } else {
+            false
+        };
+
+        if changed || ts_changed {
+            Self::write_file_unlocked(path, &creds)?;
+        }
+        Ok(changed)
+    }
+
+    pub fn read_sync_api_keys_at(path: &Path) -> bool {
+        let _guard = CREDENTIALS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let creds = Self::read_file_unlocked(path);
+        creds.sync_api_keys.unwrap_or(true)
+    }
+
+    pub fn read_sync_api_keys() -> bool {
+        let path = Self::default_credentials_path();
+        Self::read_sync_api_keys_at(&path)
+    }
+
+    pub fn set_sync_api_keys_at(path: &Path, enabled: bool) -> Result<(), StorageError> {
+        let _guard = CREDENTIALS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut creds = Self::read_file_unlocked(path);
+        creds.sync_api_keys = Some(enabled);
+        Self::write_file_unlocked(path, &creds)
+    }
+
+    pub fn set_sync_api_keys(enabled: bool) -> Result<(), StorageError> {
+        let path = Self::default_credentials_path();
+        Self::set_sync_api_keys_at(&path, enabled)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct ActivitiesPage {
+    pub activities: Vec<ActivityRecord>,
+    pub total_count: usize,
+    pub has_more: bool,
+}
+
+fn map_activity_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ActivityRecord> {
+    let hyrox_opt: Option<i64> = r.get(13)?;
+    let post_run_str: Option<String> = r.get(14)?;
+    let is_pr_opt: Option<i64> = r.get(17)?;
+    Ok(ActivityRecord {
+        garmin_id: r.get(0)?,
+        name: r.get(1)?,
+        type_key: r.get(2)?,
+        start_iso: r.get(3)?,
+        distance_m: r.get(4)?,
+        duration_sec: r.get(5)?,
+        moving_duration_sec: r.get(6)?,
+        elevation_gain_m: r.get(7)?,
+        average_hr: r.get(8)?,
+        max_hr: r.get(9)?,
+        cadence_spm: r.get(10)?,
+        training_load: r.get(11)?,
+        shoe_name: r.get(12)?,
+        is_hyrox: hyrox_opt.map(|v| v != 0),
+        post_run_context: post_run_str.and_then(|s| serde_json::from_str(&s).ok()),
+        fit_temp_source: r.get(15)?,
+        garmin_notes: r.get(16)?,
+        is_pr: is_pr_opt.map(|v| v != 0),
+        start_latitude: r.get(18)?,
+        start_longitude: r.get(19)?,
+    })
 }
 
 pub struct Database {
@@ -1345,36 +1503,91 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT garmin_id, name, type_key, start_iso, distance_m, duration_sec, moving_duration_sec,
                     elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude
-             FROM activities ORDER BY start_iso DESC LIMIT ?1",
+             FROM activities ORDER BY start_iso DESC, garmin_id DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |r| {
-            let hyrox_opt: Option<i64> = r.get(13)?;
-            let post_run_str: Option<String> = r.get(14)?;
-            let is_pr_opt: Option<i64> = r.get(17)?;
-            Ok(ActivityRecord {
-                garmin_id: r.get(0)?,
-                name: r.get(1)?,
-                type_key: r.get(2)?,
-                start_iso: r.get(3)?,
-                distance_m: r.get(4)?,
-                duration_sec: r.get(5)?,
-                moving_duration_sec: r.get(6)?,
-                elevation_gain_m: r.get(7)?,
-                average_hr: r.get(8)?,
-                max_hr: r.get(9)?,
-                cadence_spm: r.get(10)?,
-                training_load: r.get(11)?,
-                shoe_name: r.get(12)?,
-                is_hyrox: hyrox_opt.map(|v| v != 0),
-                post_run_context: post_run_str.and_then(|s| serde_json::from_str(&s).ok()),
-                fit_temp_source: r.get(15)?,
-                garmin_notes: r.get(16)?,
-                is_pr: is_pr_opt.map(|v| v != 0),
-                start_latitude: r.get(18)?,
-                start_longitude: r.get(19)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![limit as i64], map_activity_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_activities_page(
+        &self,
+        limit: usize,
+        offset: usize,
+        search: Option<&str>,
+        sport: Option<&str>,
+    ) -> Result<ActivitiesPage, StorageError> {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut filter_params: Vec<Value> = Vec::new();
+
+        if let Some(raw_q) = search.map(str::trim).filter(|s| !s.is_empty()) {
+            let like = format!("%{}%", raw_q.to_lowercase());
+            clauses.push(
+                "(LOWER(COALESCE(name, '')) LIKE ? OR LOWER(COALESCE(type_key, '')) LIKE ? OR LOWER(COALESCE(garmin_notes, '')) LIKE ? OR LOWER(COALESCE(start_iso, '')) LIKE ?)".to_string(),
+            );
+            for _ in 0..4 {
+                filter_params.push(Value::Text(like.clone()));
+            }
+        }
+
+        if let Some(raw_sport) = sport.map(str::trim).filter(|s| !s.is_empty()) {
+            let s = raw_sport.to_lowercase();
+            match s.as_str() {
+                "all" => {}
+                "running" => {
+                    clauses.push("LOWER(COALESCE(type_key, '')) LIKE '%run%'".to_string());
+                }
+                "swimming" => {
+                    clauses.push("LOWER(COALESCE(type_key, '')) LIKE '%swim%'".to_string());
+                }
+                "cycling" => {
+                    clauses.push(
+                        "(LOWER(COALESCE(type_key, '')) LIKE '%cycl%' OR LOWER(COALESCE(type_key, '')) LIKE '%bik%' OR LOWER(COALESCE(type_key, '')) LIKE '%ride%')".to_string(),
+                    );
+                }
+                "other" => {
+                    clauses.push(
+                        "NOT (LOWER(COALESCE(type_key, '')) LIKE '%run%' OR LOWER(COALESCE(type_key, '')) LIKE '%swim%' OR LOWER(COALESCE(type_key, '')) LIKE '%cycl%' OR LOWER(COALESCE(type_key, '')) LIKE '%bik%' OR LOWER(COALESCE(type_key, '')) LIKE '%ride%')".to_string(),
+                    );
+                }
+                _ => {
+                    clauses.push("LOWER(COALESCE(type_key, '')) LIKE ?".to_string());
+                    filter_params.push(Value::Text(format!("%{s}%")));
+                }
+            }
+        }
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+
+        let conn = self.conn.lock().unwrap();
+        let count_sql = format!("SELECT COUNT(*) FROM activities {where_sql}");
+        let total_i64: i64 =
+            conn.query_row(&count_sql, params_from_iter(filter_params.iter()), |r| r.get(0))?;
+        let total_count = usize::try_from(total_i64.max(0)).unwrap_or(0);
+
+        let clamped_limit = limit.clamp(1, 200);
+        let mut page_params = filter_params;
+        page_params.push(Value::Integer(clamped_limit as i64));
+        page_params.push(Value::Integer(offset as i64));
+
+        let page_sql = format!(
+            "SELECT garmin_id, name, type_key, start_iso, distance_m, duration_sec, moving_duration_sec,
+                    elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude
+             FROM activities {where_sql} ORDER BY start_iso DESC, garmin_id DESC LIMIT ? OFFSET ?"
+        );
+        let mut stmt = conn.prepare(&page_sql)?;
+        let rows = stmt.query_map(params_from_iter(page_params.iter()), map_activity_row)?;
+        let activities = rows.collect::<Result<Vec<_>, _>>()?;
+        let has_more = offset.saturating_add(activities.len()) < total_count;
+
+        Ok(ActivitiesPage {
+            activities,
+            total_count,
+            has_more,
+        })
     }
 
     pub fn upsert_day(&self, day: &DayRecord) -> Result<(), StorageError> {

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Activity as ActivityIcon, ChevronLeft, ChevronRight, RefreshCw, Sparkles } from "lucide-react";
 import type { ActivityRecord, DailyBriefingRecord, DayRecord, NightHrvDetail } from "../types";
+import { ExpandableChart } from "./ExpandableChart";
 
 type HrvRange = 30 | 90 | 180 | 365;
 
@@ -473,54 +474,109 @@ export function HRVView({
 
             return (
               <div className="svg-chart-wrap">
-                <svg viewBox="0 0 880 215" style={{ width: "100%", height: "auto", display: "block" }}>
-                  {[0, 0.25, 0.5, 0.75, 1].map((f) => {
+                <ExpandableChart
+                  title="Overnight HRV & Baseline Band"
+                  subtitle="7-day rolling average, nightly readings & balanced band"
+                  plotLeftFrac={44 / 880}
+                  plotRightFrac={844 / 880}
+                  leftAxis={[0, 0.25, 0.5, 0.75, 1].map((f) => {
                     const v = lo + f * span;
-                    const y = toY(v);
+                    return { label: `${Math.round(v)}`, yFrac: toY(v) / 215 };
+                  })}
+                  resolveScrub={(xNorm) => {
+                    const idx = Math.min(
+                      shownSeries.length - 1,
+                      Math.max(0, Math.round(xNorm * (shownSeries.length - 1)))
+                    );
+                    const pt = shownSeries[idx];
+                    return {
+                      xFrac: toX(idx) / 880,
+                      primary: `${pt.date} · ${pt.ms} ms (7d avg ${Math.round(pt.mean7Ms)} ms)`,
+                      secondary:
+                        pt.bandLowMs != null && pt.bandHighMs != null
+                          ? `Balanced band ${pt.bandLowMs}–${pt.bandHighMs} ms`
+                          : undefined,
+                    };
+                  }}
+                  legend={
+                    <div className="chart-legend" style={{ marginTop: 0 }}>
+                      <span className="legend-item">
+                        <span className="legend-line" style={{ background: "var(--chart-teal)" }} /> 7-day average
+                      </span>
+                      <span className="legend-item">
+                        <span className="legend-swatch" style={{ background: "var(--chart-teal)", opacity: 0.45 }} /> Nightly reading
+                      </span>
+                      <span className="legend-item">
+                        <span className="legend-swatch" style={{ background: "var(--chart-teal)", opacity: 0.18 }} /> Balanced baseline band
+                      </span>
+                    </div>
+                  }
+                >
+                  {({ expanded, compact }) => {
+                    const useCompact = compact && !expanded;
+                    const svgW = useCompact ? 440 : 880;
+                    const svgL = useCompact ? 42 : 44;
+                    const svgR = useCompact ? 426 : 844;
+                    const axisFont = useCompact ? 13 : expanded && compact ? 12.5 : 9.5;
+                    const xFor = (i: number) =>
+                      svgL + (i / Math.max(1, shownSeries.length - 1)) * (svgR - svgL);
                     return (
-                      <g key={f}>
-                        <line x1={44} y1={y} x2={844} y2={y} stroke="var(--border)" strokeDasharray="3 3" />
-                        <text x={38} y={y + 3} textAnchor="end" fontSize={9.5} fill="var(--muted)">
-                          {Math.round(v)}
+                      <svg viewBox={`0 0 ${svgW} 215`} style={{ width: "100%", height: "auto", display: "block" }}>
+                        {[0, 0.25, 0.5, 0.75, 1].map((f) => {
+                          const v = lo + f * span;
+                          const y = toY(v);
+                          return (
+                            <g key={f}>
+                              <line x1={svgL} y1={y} x2={svgR} y2={y} stroke="var(--border)" strokeDasharray="3 3" />
+                              <text x={svgL - 6} y={y + 4} textAnchor="end" fontSize={axisFont} fill="var(--muted)">
+                                {Math.round(v)}
+                              </text>
+                            </g>
+                          );
+                        })}
+                        {segIdx.map((seg, si) => {
+                          if (seg.length < 2) return null;
+                          const topPts = seg.map((p) => `${xFor(p.idx).toFixed(1)},${toY(p.bandHighMs!).toFixed(1)}`);
+                          const botPts = [...seg]
+                            .reverse()
+                            .map((p) => `${xFor(p.idx).toFixed(1)},${toY(p.bandLowMs!).toFixed(1)}`);
+                          return (
+                            <polygon
+                              key={si}
+                              points={[...topPts, ...botPts].join(" ")}
+                              fill="var(--chart-teal)"
+                              fillOpacity={0.16}
+                            />
+                          );
+                        })}
+                        {shownSeries.map((p, i) => (
+                          <circle key={p.date} cx={xFor(i)} cy={toY(p.ms)} r={2.8} fill="var(--chart-teal)" fillOpacity={0.45}>
+                            <title>{`${p.date}: ${p.ms} ms (7d avg ${Math.round(p.mean7Ms)} ms)`}</title>
+                          </circle>
+                        ))}
+                        <polyline
+                          fill="none"
+                          stroke="var(--chart-teal)"
+                          strokeWidth={2.6}
+                          points={shownSeries
+                            .map((p, i) => `${xFor(i).toFixed(1)},${toY(p.mean7Ms).toFixed(1)}`)
+                            .join(" ")}
+                        />
+                        <text x={svgL} y={207} fontSize={axisFont} fill="var(--muted)">
+                          {shownSeries[0].date}
                         </text>
-                      </g>
+                        {!useCompact && shownSeries.length > 4 && (
+                          <text x={(svgL + svgR) / 2} y={207} textAnchor="middle" fontSize={axisFont} fill="var(--muted)">
+                            {shownSeries[Math.floor(shownSeries.length / 2)].date}
+                          </text>
+                        )}
+                        <text x={svgR} y={207} textAnchor="end" fontSize={axisFont} fill="var(--muted)">
+                          {shownSeries[shownSeries.length - 1].date}
+                        </text>
+                      </svg>
                     );
-                  })}
-                  {segIdx.map((seg, si) => {
-                    if (seg.length < 2) return null;
-                    const topPts = seg.map((p) => `${toX(p.idx).toFixed(1)},${toY(p.bandHighMs!).toFixed(1)}`);
-                    const botPts = [...seg]
-                      .reverse()
-                      .map((p) => `${toX(p.idx).toFixed(1)},${toY(p.bandLowMs!).toFixed(1)}`);
-                    return (
-                      <polygon
-                        key={si}
-                        points={[...topPts, ...botPts].join(" ")}
-                        fill="var(--chart-teal)"
-                        fillOpacity={0.16}
-                      />
-                    );
-                  })}
-                  {shownSeries.map((p, i) => (
-                    <circle key={p.date} cx={toX(i)} cy={toY(p.ms)} r={2.8} fill="var(--chart-teal)" fillOpacity={0.45}>
-                      <title>{`${p.date}: ${p.ms} ms (7d avg ${Math.round(p.mean7Ms)} ms)`}</title>
-                    </circle>
-                  ))}
-                  <polyline
-                    fill="none"
-                    stroke="var(--chart-teal)"
-                    strokeWidth={2.6}
-                    points={shownSeries
-                      .map((p, i) => `${toX(i).toFixed(1)},${toY(p.mean7Ms).toFixed(1)}`)
-                      .join(" ")}
-                  />
-                  <text x={44} y={205} fontSize={9.5} fill="var(--muted)">
-                    {shownSeries[0].date}
-                  </text>
-                  <text x={844} y={205} textAnchor="end" fontSize={9.5} fill="var(--muted)">
-                    {shownSeries[shownSeries.length - 1].date}
-                  </text>
-                </svg>
+                  }}
+                </ExpandableChart>
                 <div className="chart-legend">
                   <span className="legend-item">
                     <span className="legend-line" style={{ background: "var(--chart-teal)" }} /> 7-day average
@@ -585,35 +641,73 @@ export function HRVView({
             const toX = (i: number) => 42 + (i / (pts.length - 1)) * 800;
             const toY = (v: number) => 170 - ((v - lo) / span) * 145;
             const avgY = toY(selectedNight.ms);
-            const linePts = pts.map((p, i) => `${toX(i).toFixed(1)},${toY(p.value_ms).toFixed(1)}`).join(" ");
-            const areaPts = `${linePts} ${toX(pts.length - 1).toFixed(1)},170 ${toX(0).toFixed(1)},170`;
             return (
-              <svg viewBox="0 0 880 195" style={{ width: "100%", height: "auto", display: "block" }}>
-                {[0, 0.5, 1].map((f) => {
+              <ExpandableChart
+                title={`5-Min Overnight HRV (${selectedNight.date})`}
+                subtitle={`Night average ${selectedNight.ms} ms`}
+                plotLeftFrac={42 / 880}
+                plotRightFrac={842 / 880}
+                leftAxis={[0, 0.25, 0.5, 0.75, 1].map((f) => {
                   const v = lo + f * span;
-                  const y = toY(v);
-                  return (
-                    <g key={f}>
-                      <line x1={42} y1={y} x2={842} y2={y} stroke="var(--border)" strokeDasharray="3 3" />
-                      <text x={36} y={y + 3} textAnchor="end" fontSize={9.5} fill="var(--muted)">
-                        {Math.round(v)}
-                      </text>
-                    </g>
-                  );
+                  return { label: `${Math.round(v)}`, yFrac: toY(v) / 195 };
                 })}
-                <polygon points={areaPts} fill="var(--chart-teal)" fillOpacity={0.18} />
-                <polyline fill="none" stroke="var(--chart-teal)" strokeWidth={2.2} points={linePts} />
-                <line x1={42} y1={avgY} x2={842} y2={avgY} stroke="var(--muted)" strokeDasharray="4 3" />
-                <text x={46} y={avgY - 4} fontSize={9.5} fill="var(--muted)">
-                  Avg {selectedNight.ms} ms
-                </text>
-                <text x={42} y={187} fontSize={9.5} fill="var(--muted)">
-                  {pts[0].timestamp_iso.slice(11, 16)}
-                </text>
-                <text x={842} y={187} textAnchor="end" fontSize={9.5} fill="var(--muted)">
-                  {pts[pts.length - 1].timestamp_iso.slice(11, 16)}
-                </text>
-              </svg>
+                resolveScrub={(xNorm) => {
+                  const idx = Math.min(
+                    pts.length - 1,
+                    Math.max(0, Math.round(xNorm * (pts.length - 1)))
+                  );
+                  const pt = pts[idx];
+                  return {
+                    xFrac: toX(idx) / 880,
+                    primary: `${pt.timestamp_iso.slice(11, 16)} · ${Math.round(pt.value_ms)} ms`,
+                    secondary: `Night avg ${selectedNight.ms} ms`,
+                  };
+                }}
+              >
+                {({ expanded, compact }) => {
+                  const useCompact = compact && !expanded;
+                  const svgW = useCompact ? 440 : 880;
+                  const svgL = useCompact ? 42 : 42;
+                  const svgR = useCompact ? 426 : 842;
+                  const axisFont = useCompact ? 13 : expanded && compact ? 12.5 : 9.5;
+                  const xFor = (i: number) => svgL + (i / (pts.length - 1)) * (svgR - svgL);
+                  const drawLine = pts.map((p, i) => `${xFor(i).toFixed(1)},${toY(p.value_ms).toFixed(1)}`).join(" ");
+                  const drawArea = `${drawLine} ${xFor(pts.length - 1).toFixed(1)},170 ${xFor(0).toFixed(1)},170`;
+                  return (
+                    <svg viewBox={`0 0 ${svgW} 195`} style={{ width: "100%", height: "auto", display: "block" }}>
+                      {[0, 0.25, 0.5, 0.75, 1].map((f) => {
+                        const v = lo + f * span;
+                        const y = toY(v);
+                        return (
+                          <g key={f}>
+                            <line x1={svgL} y1={y} x2={svgR} y2={y} stroke="var(--border)" strokeDasharray="3 3" />
+                            <text x={svgL - 6} y={y + 4} textAnchor="end" fontSize={axisFont} fill="var(--muted)">
+                              {Math.round(v)}
+                            </text>
+                          </g>
+                        );
+                      })}
+                      <polygon points={drawArea} fill="var(--chart-teal)" fillOpacity={0.18} />
+                      <polyline fill="none" stroke="var(--chart-teal)" strokeWidth={2.2} points={drawLine} />
+                      <line x1={svgL} y1={avgY} x2={svgR} y2={avgY} stroke="var(--muted)" strokeDasharray="4 3" />
+                      <text x={svgL + 4} y={avgY - 4} fontSize={axisFont} fill="var(--muted)">
+                        Avg {selectedNight.ms} ms
+                      </text>
+                      <text x={svgL} y={189} fontSize={axisFont} fill="var(--muted)">
+                        {pts[0].timestamp_iso.slice(11, 16)}
+                      </text>
+                      {pts.length > 4 && (
+                        <text x={(svgL + svgR) / 2} y={189} textAnchor="middle" fontSize={axisFont} fill="var(--muted)">
+                          {pts[Math.floor(pts.length / 2)].timestamp_iso.slice(11, 16)}
+                        </text>
+                      )}
+                      <text x={svgR} y={189} textAnchor="end" fontSize={axisFont} fill="var(--muted)">
+                        {pts[pts.length - 1].timestamp_iso.slice(11, 16)}
+                      </text>
+                    </svg>
+                  );
+                }}
+              </ExpandableChart>
             );
           })()
         ) : (
@@ -644,46 +738,86 @@ export function HRVView({
               const toX = (i: number) => 40 + (i / Math.max(1, shownSeries.length - 1)) * 580;
               const toY = (v: number) => 165 - (v / maxCv) * 145;
               return (
-                <svg viewBox="0 0 640 190" style={{ width: "100%", height: "auto", display: "block" }}>
-                  {[0, 0.5, 1].map((f) => {
+                <ExpandableChart
+                  title="Day-to-Day Swing (CV%)"
+                  subtitle="7-day coefficient of variation in ln(rMSSD)"
+                  plotLeftFrac={40 / 640}
+                  plotRightFrac={620 / 640}
+                  leftAxis={[0, 0.25, 0.5, 0.75, 1].map((f) => {
                     const v = f * maxCv;
-                    const y = toY(v);
-                    return (
-                      <g key={f}>
-                        <line x1={40} y1={y} x2={620} y2={y} stroke="var(--border)" strokeDasharray="3 3" />
-                        <text x={34} y={y + 3} textAnchor="end" fontSize={9.5} fill="var(--muted)">
-                          {v.toFixed(1)}%
-                        </text>
-                      </g>
-                    );
+                    return { label: `${v.toFixed(1)}%`, yFrac: toY(v) / 190 };
                   })}
-                  <polyline
-                    fill="none"
-                    stroke="var(--chart-indigo)"
-                    strokeWidth={2.2}
-                    points={shownSeries.map((p, i) => `${toX(i).toFixed(1)},${toY(p.cvPct).toFixed(1)}`).join(" ")}
-                  />
-                  {shownSeries.filter((p) => p.usualCvPct != null).length > 1 && (
-                    <polyline
-                      fill="none"
-                      stroke="var(--muted)"
-                      strokeDasharray="4 3"
-                      strokeWidth={1.3}
-                      points={shownSeries
-                        .map((p, i) =>
-                          p.usualCvPct != null ? `${toX(i).toFixed(1)},${toY(p.usualCvPct).toFixed(1)}` : null
-                        )
-                        .filter(Boolean)
-                        .join(" ")}
-                    />
-                  )}
-                  <text x={40} y={182} fontSize={9.5} fill="var(--muted)">
-                    {shownSeries[0].date}
-                  </text>
-                  <text x={620} y={182} textAnchor="end" fontSize={9.5} fill="var(--muted)">
-                    {shownSeries[shownSeries.length - 1].date}
-                  </text>
-                </svg>
+                  resolveScrub={(xNorm) => {
+                    const idx = Math.min(
+                      shownSeries.length - 1,
+                      Math.max(0, Math.round(xNorm * (shownSeries.length - 1)))
+                    );
+                    const pt = shownSeries[idx];
+                    return {
+                      xFrac: toX(idx) / 640,
+                      primary: `${pt.date} · CV ${pt.cvPct.toFixed(1)}%`,
+                      secondary:
+                        pt.usualCvPct != null ? `Usual ${pt.usualCvPct.toFixed(1)}%` : undefined,
+                    };
+                  }}
+                >
+                  {({ expanded, compact }) => {
+                    const useCompact = compact && !expanded;
+                    const svgW = useCompact ? 420 : 640;
+                    const svgL = useCompact ? 46 : 40;
+                    const svgR = useCompact ? 408 : 620;
+                    const axisFont = useCompact ? 13 : expanded && compact ? 12.5 : 9.5;
+                    const xFor = (i: number) =>
+                      svgL + (i / Math.max(1, shownSeries.length - 1)) * (svgR - svgL);
+                    return (
+                      <svg viewBox={`0 0 ${svgW} 190`} style={{ width: "100%", height: "auto", display: "block" }}>
+                        {[0, 0.25, 0.5, 0.75, 1].map((f) => {
+                          const v = f * maxCv;
+                          const y = toY(v);
+                          return (
+                            <g key={f}>
+                              <line x1={svgL} y1={y} x2={svgR} y2={y} stroke="var(--border)" strokeDasharray="3 3" />
+                              <text x={svgL - 6} y={y + 4} textAnchor="end" fontSize={axisFont} fill="var(--muted)">
+                                {v.toFixed(1)}%
+                              </text>
+                            </g>
+                          );
+                        })}
+                        <polyline
+                          fill="none"
+                          stroke="var(--chart-indigo)"
+                          strokeWidth={2.2}
+                          points={shownSeries.map((p, i) => `${xFor(i).toFixed(1)},${toY(p.cvPct).toFixed(1)}`).join(" ")}
+                        />
+                        {shownSeries.filter((p) => p.usualCvPct != null).length > 1 && (
+                          <polyline
+                            fill="none"
+                            stroke="var(--muted)"
+                            strokeDasharray="4 3"
+                            strokeWidth={1.3}
+                            points={shownSeries
+                              .map((p, i) =>
+                                p.usualCvPct != null ? `${xFor(i).toFixed(1)},${toY(p.usualCvPct).toFixed(1)}` : null
+                              )
+                              .filter(Boolean)
+                              .join(" ")}
+                          />
+                        )}
+                        <text x={svgL} y={184} fontSize={axisFont} fill="var(--muted)">
+                          {shownSeries[0].date}
+                        </text>
+                        {!useCompact && shownSeries.length > 4 && (
+                          <text x={(svgL + svgR) / 2} y={184} textAnchor="middle" fontSize={axisFont} fill="var(--muted)">
+                            {shownSeries[Math.floor(shownSeries.length / 2)].date}
+                          </text>
+                        )}
+                        <text x={svgR} y={184} textAnchor="end" fontSize={axisFont} fill="var(--muted)">
+                          {shownSeries[shownSeries.length - 1].date}
+                        </text>
+                      </svg>
+                    );
+                  }}
+                </ExpandableChart>
               );
             })()
           )}
@@ -701,38 +835,101 @@ export function HRVView({
           {quadrantPairs.length === 0 ? (
             <div className="muted">Needs ~3 weeks of paired HRV & resting HR nights.</div>
           ) : (
-            <svg viewBox="0 0 640 200" style={{ width: "100%", height: "auto", display: "block" }}>
-              <line x1={320} y1={16} x2={320} y2={176} stroke="var(--border)" />
-              <line x1={40} y1={96} x2={600} y2={96} stroke="var(--border)" />
-              <text x={48} y={28} fontSize={10} fill="var(--accent-primary)">
-                Recovered (High HRV, Low RHR)
-              </text>
-              <text x={592} y={168} textAnchor="end" fontSize={10} fill="var(--amber)">
-                Under strain (Low HRV, High RHR)
-              </text>
-              {quadrantPairs.map((p, idx) => {
-                const isLast = idx === quadrantPairs.length - 1;
-                const x = 320 + (p.rhrZ / 3) * 265;
-                const y = 96 - (p.hrvZ / 3) * 76;
+            <ExpandableChart
+              title="HRV & Resting HR Quadrant"
+              subtitle="Last 4 weeks vs 60-day normal (z-scores)"
+              plotLeftFrac={40 / 640}
+              plotRightFrac={600 / 640}
+              leftAxis={[
+                { label: "+2σ", yFrac: (96 - (2 / 3) * 76) / 200 },
+                { label: "0", yFrac: 96 / 200 },
+                { label: "-2σ", yFrac: (96 + (2 / 3) * 76) / 200 },
+              ]}
+              resolveScrub={(xNorm) => {
+                const targetRhrZ = -3 + xNorm * 6;
+                let best = quadrantPairs[0];
+                let bestDiff = Math.abs(best.rhrZ - targetRhrZ);
+                for (const pt of quadrantPairs) {
+                  const d = Math.abs(pt.rhrZ - targetRhrZ);
+                  if (d < bestDiff) {
+                    bestDiff = d;
+                    best = pt;
+                  }
+                }
+                const x = 320 + (best.rhrZ / 3) * 265;
+                return {
+                  xFrac: x / 640,
+                  primary: `${best.date} · HRV z=${best.hrvZ.toFixed(2)} · RHR z=${best.rhrZ.toFixed(2)}`,
+                };
+              }}
+            >
+              {({ expanded, compact }) => {
+                const useCompact = compact && !expanded;
+                const svgW = useCompact ? 420 : 640;
+                const svgL = useCompact ? 42 : 40;
+                const svgR = useCompact ? 404 : 600;
+                const midX = (svgL + svgR) / 2;
+                const halfSpan = (svgR - svgL) / 2 - 12;
+                const axisFont = useCompact ? 13 : expanded && compact ? 12.5 : 9.5;
                 return (
-                  <circle
-                    key={p.date}
-                    cx={x}
-                    cy={y}
-                    r={isLast ? 6 : 3.5}
-                    fill="var(--chart-teal)"
-                    fillOpacity={isLast ? 1 : 0.2 + 0.55 * (idx / quadrantPairs.length)}
-                    stroke={isLast ? "var(--text)" : "none"}
-                    strokeWidth={isLast ? 1.5 : 0}
-                  >
-                    <title>{`${p.date}: HRV z=${p.hrvZ.toFixed(1)}, RHR z=${p.rhrZ.toFixed(1)}`}</title>
-                  </circle>
+                  <svg viewBox={`0 0 ${svgW} 200`} style={{ width: "100%", height: "auto", display: "block" }}>
+                    {[-2, 0, 2].map((z) => {
+                      const y = 96 - (z / 3) * 76;
+                      return (
+                        <g key={z}>
+                          <line
+                            x1={svgL}
+                            y1={y}
+                            x2={svgR}
+                            y2={y}
+                            stroke="var(--border)"
+                            strokeDasharray={z === 0 ? undefined : "3 3"}
+                          />
+                          <text x={svgL - 6} y={y + 4} textAnchor="end" fontSize={axisFont} fill="var(--muted)">
+                            {z > 0 ? `+${z}σ` : z === 0 ? "0" : `${z}σ`}
+                          </text>
+                        </g>
+                      );
+                    })}
+                    <line x1={midX} y1={16} x2={midX} y2={176} stroke="var(--border)" />
+                    <text x={svgL + 6} y={28} fontSize={useCompact ? 11.5 : 10} fill="var(--accent-primary)">
+                      Recovered (High HRV, Low RHR)
+                    </text>
+                    <text x={svgR - 6} y={168} textAnchor="end" fontSize={useCompact ? 11.5 : 10} fill="var(--amber)">
+                      Under strain (Low HRV, High RHR)
+                    </text>
+                    {quadrantPairs.map((p, idx) => {
+                      const isLast = idx === quadrantPairs.length - 1;
+                      const x = midX + (p.rhrZ / 3) * halfSpan;
+                      const y = 96 - (p.hrvZ / 3) * 76;
+                      return (
+                        <circle
+                          key={p.date}
+                          cx={x}
+                          cy={y}
+                          r={isLast ? 6 : 3.5}
+                          fill="var(--chart-teal)"
+                          fillOpacity={isLast ? 1 : 0.2 + 0.55 * (idx / quadrantPairs.length)}
+                          stroke={isLast ? "var(--text)" : "none"}
+                          strokeWidth={isLast ? 1.5 : 0}
+                        >
+                          <title>{`${p.date}: HRV z=${p.hrvZ.toFixed(1)}, RHR z=${p.rhrZ.toFixed(1)}`}</title>
+                        </circle>
+                      );
+                    })}
+                    <text x={svgL} y={193} fontSize={axisFont} fill="var(--muted)">
+                      -3σ
+                    </text>
+                    <text x={midX} y={193} textAnchor="middle" fontSize={axisFont} fill="var(--muted)">
+                      {useCompact ? "RHR (lower ↔ higher)" : "Resting Heart Rate (lower ← normal → higher)"}
+                    </text>
+                    <text x={svgR} y={193} textAnchor="end" fontSize={axisFont} fill="var(--muted)">
+                      +3σ
+                    </text>
+                  </svg>
                 );
-              })}
-              <text x={320} y={192} textAnchor="middle" fontSize={9.5} fill="var(--muted)">
-                Resting Heart Rate (lower ← normal → higher)
-              </text>
-            </svg>
+              }}
+            </ExpandableChart>
           )}
         </div>
       </div>

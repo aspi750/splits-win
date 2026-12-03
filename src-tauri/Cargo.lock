@@ -4162,6 +4162,7 @@ dependencies = [
  "dirs 5.0.1",
  "fitparser",
  "futures-util",
+ "jni 0.21.1",
  "keyring",
  "md-5",
  "open",

@@ -518,7 +518,7 @@ export function RecordsView({
                   </div>
                   <div
                     className="record-grid"
-                    style={{ gridTemplateColumns: "repeat(auto-fill, minmax(175px, 1fr))" }}
+                    style={{ gridTemplateColumns: "repeat(auto-fill, minmax(min(175px, 100%), 1fr))" }}
                   >
                     {hyroxRecords.best_station_splits.map((st) => (
                       <button

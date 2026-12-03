@@ -13,6 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 pub const DRIVE_APPDATA_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
+pub const API_KEYS_FILENAME: &str = "api_keys.json";
 pub const DEFAULT_DESKTOP_GOOGLE_CLIENT_ID: &str =
     "973226741772-reh5493nsk5coku698les1c0jbpcrr0r.apps.googleusercontent.com";
 pub const DEFAULT_ANDROID_GOOGLE_CLIENT_ID: &str =
@@ -148,12 +149,24 @@ pub struct CloudSyncReport {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudApiKeysPayload {
+    pub schema_version: u32,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub garmin_personal_api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_api_key: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudSyncStatus {
     pub connected: bool,
     pub has_client_id: bool,
     pub client_id: Option<String>,
     pub has_client_secret: bool,
+    pub sync_api_keys: bool,
     pub last_sync_at: Option<String>,
     pub last_report: Option<CloudSyncReport>,
 }
@@ -219,6 +232,7 @@ pub fn get_cloud_sync_status_at(creds_path: &Path) -> CloudSyncStatus {
         has_client_id: !effective_client_id.is_empty(),
         client_id: Some(effective_client_id),
         has_client_secret: has_effective_secret,
+        sync_api_keys: CredentialStore::read_sync_api_keys_at(creds_path),
         last_sync_at,
         last_report,
     }
@@ -441,6 +455,33 @@ pub fn parse_oauth_redirect_url(redirect_url: &str, expected_state: &str) -> Res
         .ok_or_else(|| "OAuth callback did not include an authorization code.".to_string())
 }
 
+pub fn redact_oauth_url_for_log(url_str: &str) -> String {
+    let trimmed = url_str.trim();
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| {
+                if k == "code" {
+                    (k.into_owned(), "<redacted>".to_string())
+                } else {
+                    (k.into_owned(), v.into_owned())
+                }
+            })
+            .collect();
+        if !pairs.is_empty() {
+            parsed.query_pairs_mut().clear().extend_pairs(pairs);
+        }
+        return parsed.to_string();
+    }
+    if let Some(pos) = trimmed.find("code=") {
+        let prefix = &trimmed[..pos + 5];
+        let rest = &trimmed[pos + 5..];
+        let suffix = rest.find('&').map(|idx| &rest[idx..]).unwrap_or("");
+        return format!("{prefix}<redacted>{suffix}");
+    }
+    trimmed.to_string()
+}
+
 pub fn handle_mobile_oauth_redirect(url_str: &str) -> bool {
     let Ok(parsed) = url::Url::parse(url_str.trim()) else {
         return false;
@@ -451,17 +492,45 @@ pub fn handle_mobile_oauth_redirect(url_str: &str) -> bool {
         return false;
     }
 
+    let redacted = redact_oauth_url_for_log(url_str);
+    eprintln!("[SplitsOAuth] handle_mobile_oauth_redirect received: {redacted}");
+
     let pending = pending_mobile_oauth_cell()
         .lock()
         .ok()
         .and_then(|mut g| g.take());
     let Some(waiter) = pending else {
+        eprintln!("[SplitsOAuth] handle_mobile_oauth_redirect: no pending waiter (already delivered or idle)");
         return false;
     };
 
     let result = parse_oauth_redirect_url(url_str, &waiter.expected_state);
+    match &result {
+        Ok(_) => eprintln!("[SplitsOAuth] handle_mobile_oauth_redirect: parsed authorization code and signaled waiter"),
+        Err(err) => eprintln!("[SplitsOAuth] handle_mobile_oauth_redirect: callback parse error: {err}"),
+    }
     let _ = waiter.sender.send(result);
     true
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_aspi_splits_1coach_MainActivity_nativeHandleOAuthRedirect<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _this: jni::objects::JObject<'local>,
+    url: jni::objects::JString<'local>,
+) -> jni::sys::jboolean {
+    let Ok(url_str) = env.get_string(&url) else {
+        eprintln!("[SplitsOAuth] JNI nativeHandleOAuthRedirect failed to read URL string");
+        return jni::sys::JNI_FALSE;
+    };
+    let url_rust: String = url_str.into();
+    let delivered = handle_mobile_oauth_redirect(&url_rust);
+    if delivered {
+        jni::sys::JNI_TRUE
+    } else {
+        jni::sys::JNI_FALSE
+    }
 }
 
 pub async fn sign_in_mobile(app: &tauri::AppHandle, client_id: &str) -> Result<(), String> {
@@ -528,6 +597,8 @@ pub async fn sign_in_mobile_at(
     }
     let _cleanup = MobileOAuthCleanupGuard;
 
+    eprintln!("[SplitsOAuth] sign_in_mobile waiting for OAuth redirect (redirect_uri={redirect_uri})");
+
     app.opener()
         .open_url(auth_url.as_str(), None::<&str>)
         .map_err(|e| format!("Failed to open browser for Google sign-in: {e}"))?;
@@ -536,6 +607,8 @@ pub async fn sign_in_mobile_at(
         .await
         .map_err(|_| "Google sign-in timed out after 180 seconds.".to_string())?
         .map_err(|_| "OAuth redirect listener was cancelled.".to_string())??;
+
+    eprintln!("[SplitsOAuth] sign_in_mobile received authorization code; exchanging token...");
 
     let client = reqwest::Client::new();
     let form_params: Vec<(&str, &str)> = vec![
@@ -555,6 +628,8 @@ pub async fn sign_in_mobile_at(
         &expiry.to_rfc3339(),
     )
     .map_err(|e| e.to_string())?;
+
+    eprintln!("[SplitsOAuth] sign_in_mobile token exchange completed successfully");
 
     Ok(())
 }
@@ -960,7 +1035,198 @@ async fn sync_now_inner(
         }
     }
 
+    if CredentialStore::read_sync_api_keys_at(creds_path) {
+        sync_api_keys_inner(
+            &client,
+            endpoints,
+            &access_token,
+            creds_path,
+            remote_files.get(API_KEYS_FILENAME),
+            pulled,
+            pushed,
+            equal,
+        )
+        .await?;
+    }
+
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_api_keys_inner(
+    client: &reqwest::Client,
+    endpoints: &GoogleDriveSyncEndpoints,
+    access_token: &str,
+    creds_path: &Path,
+    remote_entry: Option<&DriveFile>,
+    pulled: &mut Vec<String>,
+    pushed: &mut Vec<String>,
+    equal: &mut Vec<String>,
+) -> Result<(), String> {
+    let (local_garmin, local_gemini, local_updated_at) =
+        CredentialStore::read_api_keys_bundle_at(creds_path);
+    let local_has_any = local_garmin.is_some() || local_gemini.is_some();
+
+    match (local_has_any, remote_entry) {
+        (false, None) => Ok(()),
+        (true, None) => {
+            let ts = match local_updated_at {
+                Some(ts) => ts,
+                None => {
+                    let now_iso = Utc::now().to_rfc3339();
+                    CredentialStore::set_api_keys_updated_at_at(creds_path, &now_iso)
+                        .map_err(|e| e.to_string())?;
+                    now_iso
+                }
+            };
+            let payload = CloudApiKeysPayload {
+                schema_version: 1,
+                updated_at: ts,
+                garmin_personal_api_key: local_garmin,
+                gemini_api_key: local_gemini,
+            };
+            let bytes = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
+            create_remote_file(
+                client,
+                endpoints,
+                access_token,
+                API_KEYS_FILENAME,
+                &bytes,
+                "application/json",
+            )
+            .await?;
+            pushed.push(API_KEYS_FILENAME.to_string());
+            Ok(())
+        }
+        (false, Some(remote)) => {
+            let remote_bytes =
+                download_remote_file(client, endpoints, access_token, &remote.id).await?;
+            let payload: CloudApiKeysPayload = serde_json::from_slice(&remote_bytes)
+                .map_err(|e| format!("Failed decoding remote {API_KEYS_FILENAME}: {e}"))?;
+            let remote_garmin = non_empty_trimmed(payload.garmin_personal_api_key.as_deref());
+            let remote_gemini = non_empty_trimmed(payload.gemini_api_key.as_deref());
+            if remote_garmin.is_none() && remote_gemini.is_none() {
+                equal.push(API_KEYS_FILENAME.to_string());
+                return Ok(());
+            }
+            let ts = non_empty_trimmed(Some(&payload.updated_at))
+                .or_else(|| remote.modified_time.clone())
+                .unwrap_or_else(|| Utc::now().to_rfc3339());
+            CredentialStore::hydrate_api_keys_at(
+                creds_path,
+                remote_garmin.as_deref(),
+                remote_gemini.as_deref(),
+                &ts,
+            )
+            .map_err(|e| e.to_string())?;
+            pulled.push(API_KEYS_FILENAME.to_string());
+            Ok(())
+        }
+        (true, Some(remote)) => {
+            let remote_bytes =
+                download_remote_file(client, endpoints, access_token, &remote.id).await?;
+            let payload: CloudApiKeysPayload = serde_json::from_slice(&remote_bytes)
+                .map_err(|e| format!("Failed decoding remote {API_KEYS_FILENAME}: {e}"))?;
+            let remote_garmin = non_empty_trimmed(payload.garmin_personal_api_key.as_deref());
+            let remote_gemini = non_empty_trimmed(payload.gemini_api_key.as_deref());
+
+            if local_garmin == remote_garmin && local_gemini == remote_gemini {
+                if local_updated_at.is_none() {
+                    let ts = non_empty_trimmed(Some(&payload.updated_at))
+                        .or_else(|| remote.modified_time.clone())
+                        .unwrap_or_else(|| Utc::now().to_rfc3339());
+                    CredentialStore::set_api_keys_updated_at_at(creds_path, &ts)
+                        .map_err(|e| e.to_string())?;
+                }
+                equal.push(API_KEYS_FILENAME.to_string());
+                return Ok(());
+            }
+
+            let local_ts = local_updated_at
+                .as_deref()
+                .and_then(parse_iso8601_utc)
+                .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+            let remote_ts = parse_iso8601_utc(&payload.updated_at)
+                .or_else(|| remote.modified_at())
+                .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+            let delta_ms = (local_ts - remote_ts).num_milliseconds();
+            let remote_is_newer = delta_ms < -500;
+            let local_is_newer = delta_ms > 500;
+
+            let merge_key = |local: &Option<String>, remote: &Option<String>| -> Option<String> {
+                match (local, remote) {
+                    (Some(l), Some(r)) => {
+                        if remote_is_newer {
+                            Some(r.clone())
+                        } else {
+                            Some(l.clone())
+                        }
+                    }
+                    (Some(l), None) => Some(l.clone()),
+                    (None, Some(r)) => Some(r.clone()),
+                    (None, None) => None,
+                }
+            };
+
+            let merged_garmin = merge_key(&local_garmin, &remote_garmin);
+            let merged_gemini = merge_key(&local_gemini, &remote_gemini);
+            let effective_dt = {
+                let m = local_ts.max(remote_ts);
+                if m == DateTime::<Utc>::UNIX_EPOCH {
+                    Utc::now()
+                } else {
+                    m
+                }
+            };
+            let effective_ts = effective_dt.to_rfc3339();
+
+            let mut did_pull = false;
+            let mut did_push = false;
+
+            if merged_garmin != local_garmin || merged_gemini != local_gemini {
+                CredentialStore::hydrate_api_keys_at(
+                    creds_path,
+                    merged_garmin.as_deref(),
+                    merged_gemini.as_deref(),
+                    &effective_ts,
+                )
+                .map_err(|e| e.to_string())?;
+                pulled.push(API_KEYS_FILENAME.to_string());
+                did_pull = true;
+            }
+
+            let remote_missing_merged_key = (merged_garmin.is_some() && remote_garmin.is_none())
+                || (merged_gemini.is_some() && remote_gemini.is_none());
+            if (merged_garmin != remote_garmin || merged_gemini != remote_gemini)
+                && (local_is_newer || remote_missing_merged_key)
+            {
+                let next_payload = CloudApiKeysPayload {
+                    schema_version: 1,
+                    updated_at: effective_ts,
+                    garmin_personal_api_key: merged_garmin,
+                    gemini_api_key: merged_gemini,
+                };
+                let next_bytes =
+                    serde_json::to_vec_pretty(&next_payload).map_err(|e| e.to_string())?;
+                update_remote_file(
+                    client,
+                    endpoints,
+                    access_token,
+                    &remote.id,
+                    &next_bytes,
+                    "application/json",
+                )
+                .await?;
+                pushed.push(API_KEYS_FILENAME.to_string());
+                did_push = true;
+            }
+
+            if !did_pull && !did_push {
+                equal.push(API_KEYS_FILENAME.to_string());
+            }
+            Ok(())
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -21,18 +21,23 @@ import {
   MessageSquare,
   Moon,
   MoreHorizontal,
+  Paperclip,
   Plus,
   RefreshCw,
+  Search,
   Settings,
   Sparkles,
+  Square,
   SquarePen,
   Sun,
   Trash2,
   TrendingUp,
   Trophy,
   Upload,
+  X,
 } from "lucide-react";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { ExpandableChart, closeActiveExpandedChart } from "./components/ExpandableChart";
 import { ExplorerView } from "./components/ExplorerView";
 import { HRVView } from "./components/HRVView";
 import { OnboardingWizard } from "./components/OnboardingWizard";
@@ -49,8 +54,10 @@ import {
   presetDistanceKm,
   presetFromDistanceKm,
   sanitizeHrInput,
+  type ActivitiesPagePayload,
   type ActivityDetailPayload,
   type ActivityRecord,
+  type ActivitySportFilter,
   type AnalyticsDatasetPayload,
   type AthleteConfig,
   type AthleteType,
@@ -105,6 +112,53 @@ const SIDEBAR_TABS: NavTab[] = [
   "explorer",
   "coach",
 ];
+
+type LayoutTier = "compact" | "medium" | "expanded";
+
+declare global {
+  interface Window {
+    __splitsHandleBack?: () => "consumed" | "root";
+  }
+}
+
+const ACTIVITIES_PAGE_SIZE = 50;
+
+const ACTIVITY_SPORT_FILTERS: { id: ActivitySportFilter; label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "running", label: "Running" },
+  { id: "swimming", label: "Swimming" },
+  { id: "cycling", label: "Cycling" },
+  { id: "other", label: "Other" },
+];
+
+const INSIGHTS_TABS: { id: NavTab; label: string }[] = [
+  { id: "trends", label: "Trends" },
+  { id: "sleep", label: "Sleep" },
+  { id: "hrv", label: "HRV" },
+  { id: "records", label: "Records" },
+  { id: "explorer", label: "Explorer" },
+];
+
+const INSIGHTS_TAB_SET = new Set<NavTab>(["trends", "sleep", "hrv", "records", "explorer"]);
+
+function computeLayoutTier(): LayoutTier {
+  if (typeof window === "undefined") return "expanded";
+  const w = window.innerWidth;
+  if (w < 600) return "compact";
+  if (w < 960) return "medium";
+  return "expanded";
+}
+
+function thinkingShortLabel(level: ThinkingLevel): string {
+  switch (level) {
+    case "LOW":
+      return "Low";
+    case "HIGH":
+      return "High";
+    default:
+      return "Med";
+  }
+}
 
 interface ChatMessage {
   role: "user" | "assistant";
@@ -331,24 +385,26 @@ function MarkdownPreview({ markdown }: { markdown: string }) {
       if (rows.length > 0) {
         const [header, ...body] = rows;
         blocks.push(
-          <table key={`tbl-${i}`}>
-            <thead>
-              <tr>
-                {header.map((cell, ci) => (
-                  <th key={ci}>{renderInlineMarkdown(cell)}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {body.map((row, ri) => (
-                <tr key={ri}>
-                  {row.map((cell, ci) => (
-                    <td key={ci}>{renderInlineMarkdown(cell)}</td>
+          <div key={`tbl-${i}`} className="md-table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  {header.map((cell, ci) => (
+                    <th key={ci}>{renderInlineMarkdown(cell)}</th>
                   ))}
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {body.map((row, ri) => (
+                  <tr key={ri}>
+                    {row.map((cell, ci) => (
+                      <td key={ci}>{renderInlineMarkdown(cell)}</td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         );
         continue;
       }
@@ -480,18 +536,37 @@ export default function App() {
   const [updateInstalling, setUpdateInstalling] = useState(false);
   const [updateReadyToRestart, setUpdateReadyToRestart] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<{ downloaded: number; total: number | null } | null>(null);
-  const isMobileViewport =
-    typeof navigator !== "undefined" && /Android|iPhone|iPad/i.test(navigator.userAgent);
+  const isMobilePlatform =
+    typeof navigator !== "undefined" && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  const [layoutTier, setLayoutTier] = useState<LayoutTier>(computeLayoutTier);
+  const [lastInsightsTab, setLastInsightsTab] = useState<NavTab>("trends");
+  const navHistoryRef = useRef<NavTab[]>([]);
+  const prevTabRef = useRef<NavTab>("today");
+  const skipHistoryPushRef = useRef(false);
+  const handleBackRef = useRef<() => "consumed" | "root">(() => "root");
+  const [activitiesList, setActivitiesList] = useState<ActivityRecord[]>([]);
+  const [activitiesTotalCount, setActivitiesTotalCount] = useState<number>(0);
+  const [activitiesHasMore, setActivitiesHasMore] = useState<boolean>(false);
+  const [activitiesLoading, setActivitiesLoading] = useState<boolean>(false);
+  const [activitiesLoadingMore, setActivitiesLoadingMore] = useState<boolean>(false);
+  const [activitiesSearch, setActivitiesSearch] = useState<string>("");
+  const [debouncedActivitiesSearch, setDebouncedActivitiesSearch] = useState<string>("");
+  const [activitiesSportFilter, setActivitiesSportFilter] = useState<ActivitySportFilter>("all");
+  const activitiesReqIdRef = useRef(0);
+  const activitiesSentinelRef = useRef<HTMLDivElement | null>(null);
+  const activeCoachTurnRef = useRef(0);
+  const coachBusyTurnRef = useRef<number | null>(null);
   const ANDROID_DEFAULT_GOOGLE_CLIENT_ID =
     "973226741772-je4f4t8eq7ietfc2m8dtq1e8spj76nub.apps.googleusercontent.com";
   const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus | null>(null);
   const [googleClientIdInput, setGoogleClientIdInput] = useState(() =>
-    isMobileViewport ? ANDROID_DEFAULT_GOOGLE_CLIENT_ID : ""
+    isMobilePlatform ? ANDROID_DEFAULT_GOOGLE_CLIENT_ID : ""
   );
   const [googleClientSecretInput, setGoogleClientSecretInput] = useState("");
   const [cloudSyncBusy, setCloudSyncBusy] = useState(false);
   const [cloudSyncActionMsg, setCloudSyncActionMsg] = useState<string | null>(null);
   const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
+  const [dismissedMissingKeysBanner, setDismissedMissingKeysBanner] = useState(false);
   const startupCloudSyncTriggeredRef = useRef(false);
 
   function applyThemeMode(mode: ThemeMode) {
@@ -574,7 +649,7 @@ export default function App() {
         setCloudSyncStatus(csStatus);
         if (csStatus.client_id) {
           setGoogleClientIdInput((prev) => (prev.trim() ? prev : csStatus.client_id ?? ""));
-        } else if (isMobileViewport) {
+        } else if (isMobilePlatform) {
           setGoogleClientIdInput((prev) => (prev.trim() ? prev : ANDROID_DEFAULT_GOOGLE_CLIENT_ID));
         }
       } catch {
@@ -588,7 +663,7 @@ export default function App() {
   }
 
   async function runUpdateCheck(silent: boolean) {
-    if (isMobileViewport) return;
+    if (isMobilePlatform) return;
     if (!silent) {
       setUpdateChecking(true);
       setUpdateStatus("Checking…");
@@ -615,7 +690,7 @@ export default function App() {
   }
 
   async function handleRelaunchApp() {
-    if (isMobileViewport) return;
+    if (isMobilePlatform) return;
     try {
       const { relaunch } = await import("@tauri-apps/plugin-process");
       await relaunch();
@@ -655,10 +730,103 @@ export default function App() {
   useEffect(() => {
     void reload();
     void getVersion().then(setAppVersion).catch(() => {});
-    if (!isMobileViewport) {
+    if (!isMobilePlatform) {
       void runUpdateCheck(true);
     }
   }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const updateTier = () => setLayoutTier(computeLayoutTier());
+    updateTier();
+    const compactMq = window.matchMedia("(max-width: 599px)");
+    const mediumMq = window.matchMedia("(min-width: 600px) and (max-width: 959px)");
+    compactMq.addEventListener("change", updateTier);
+    mediumMq.addEventListener("change", updateTier);
+    window.addEventListener("resize", updateTier);
+    return () => {
+      compactMq.removeEventListener("change", updateTier);
+      mediumMq.removeEventListener("change", updateTier);
+      window.removeEventListener("resize", updateTier);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (INSIGHTS_TAB_SET.has(tab)) {
+      setLastInsightsTab(tab);
+    }
+  }, [tab]);
+
+  useEffect(() => {
+    const prev = prevTabRef.current;
+    if (prev !== tab) {
+      if (skipHistoryPushRef.current) {
+        skipHistoryPushRef.current = false;
+      } else {
+        const stack = navHistoryRef.current;
+        if (stack[stack.length - 1] !== prev) {
+          stack.push(prev);
+          if (stack.length > 25) stack.shift();
+        }
+      }
+      prevTabRef.current = tab;
+    }
+  }, [tab]);
+
+  useEffect(() => {
+    window.__splitsHandleBack = () => handleBackRef.current();
+    return () => {
+      if (window.__splitsHandleBack) {
+        delete window.__splitsHandleBack;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedActivitiesSearch(activitiesSearch.trim());
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [activitiesSearch]);
+
+  async function loadActivitiesPage(offset: number, append: boolean) {
+    const reqId = ++activitiesReqIdRef.current;
+    if (append) {
+      setActivitiesLoadingMore(true);
+    } else {
+      setActivitiesLoading(true);
+    }
+    try {
+      const page = await invoke<ActivitiesPagePayload>("list_activities_page", {
+        limit: ACTIVITIES_PAGE_SIZE,
+        offset,
+        search: debouncedActivitiesSearch || null,
+        sport: activitiesSportFilter === "all" ? null : activitiesSportFilter,
+      });
+      if (activitiesReqIdRef.current !== reqId) return;
+      setActivitiesList((prev) => {
+        if (!append) return page.activities;
+        const seen = new Set(prev.map((a) => a.garmin_id));
+        const next = [...prev];
+        for (const item of page.activities) {
+          if (!seen.has(item.garmin_id)) {
+            seen.add(item.garmin_id);
+            next.push(item);
+          }
+        }
+        return next;
+      });
+      setActivitiesTotalCount(page.total_count);
+      setActivitiesHasMore(page.has_more);
+    } catch {
+      // Non-fatal fallback; keep existing rows
+    } finally {
+      if (activitiesReqIdRef.current === reqId) {
+        setActivitiesLoading(false);
+        setActivitiesLoadingMore(false);
+      }
+    }
+  }
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -687,6 +855,27 @@ export default function App() {
       (state.settings.profile_onboarded || state.user_profile?.onboarding_completed !== false) &&
       !showOnboarding
   );
+
+  useEffect(() => {
+    if (!isOnboarded || tab !== "activities" || selectedActivity) return;
+    void loadActivitiesPage(0, false);
+  }, [isOnboarded, tab, selectedActivity, debouncedActivitiesSearch, activitiesSportFilter, syncEpoch]);
+
+  useEffect(() => {
+    if (!isOnboarded || tab !== "activities" || selectedActivity) return;
+    const node = activitiesSentinelRef.current;
+    if (!node || !activitiesHasMore || activitiesLoading || activitiesLoadingMore) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          void loadActivitiesPage(activitiesList.length, true);
+        }
+      },
+      { rootMargin: "240px" }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [isOnboarded, tab, selectedActivity, activitiesHasMore, activitiesLoading, activitiesLoadingMore, activitiesList.length]);
 
   useEffect(() => {
     if (!isOnboarded) return;
@@ -805,6 +994,32 @@ export default function App() {
     }
   }
 
+  async function triggerGarminWatchSync() {
+    if (syncWatchBusy || backfillBusy) return;
+    setBusy(true);
+    setSyncWatchBusy(true);
+    setBackfillProgress({
+      phase: "fetching",
+      page: 1,
+      fetched: 0,
+      message: "Syncing watch activities & wellness…",
+    });
+    try {
+      await invoke("sync_garmin_now");
+      setAnalyticsData(null);
+      setRecordsData(null);
+      setExplorerData(null);
+      setSleepTake(null);
+      setHrvTake(null);
+      setSyncEpoch((e) => e + 1);
+      await reload();
+    } finally {
+      setBusy(false);
+      setSyncWatchBusy(false);
+      setTimeout(() => setBackfillProgress(null), 1200);
+    }
+  }
+
   useEffect(() => {
     if (!isOnboarded || !state?.has_garmin_key) return;
     if (state.lifetime_backfill_completed !== false) return;
@@ -815,6 +1030,9 @@ export default function App() {
 
   useEffect(() => {
     const unlistenDelta = listen<{ delta: string }>("coach:delta", (event) => {
+      if (coachBusyTurnRef.current == null || coachBusyTurnRef.current !== activeCoachTurnRef.current) {
+        return;
+      }
       const delta = event.payload?.delta ?? "";
       if (!delta) return;
       setLiveToolLabel(null);
@@ -832,6 +1050,9 @@ export default function App() {
     const unlistenTool = listen<{ tool: string; label: string; active: boolean }>(
       "coach:tool_status",
       (event) => {
+        if (coachBusyTurnRef.current == null || coachBusyTurnRef.current !== activeCoachTurnRef.current) {
+          return;
+        }
         setLiveToolLabel(event.payload?.active ? event.payload.label : null);
       }
     );
@@ -1037,6 +1258,56 @@ export default function App() {
   const shouldShowOnboarding =
     showOnboarding || state.user_profile?.onboarding_completed === false;
 
+  handleBackRef.current = () => {
+    if (closeActiveExpandedChart()) return "consumed";
+    if (showToolsMenu) {
+      setShowToolsMenu(false);
+      return "consumed";
+    }
+    if (showModelPopover) {
+      setShowModelPopover(false);
+      return "consumed";
+    }
+    if (Object.values(expandedDiffIds).some(Boolean)) {
+      setExpandedDiffIds({});
+      return "consumed";
+    }
+    if (envelopeModalOpen) {
+      if (!envelopeBusy) setEnvelopeModalOpen(false);
+      return "consumed";
+    }
+    if (confirmCleanSlate) {
+      if (!cleanSlateBusy) setConfirmCleanSlate(false);
+      return "consumed";
+    }
+    if (showOnboarding && state.user_profile?.onboarding_completed) {
+      setShowOnboarding(false);
+      return "consumed";
+    }
+    if (selectedActivity) {
+      setSelectedActivity(null);
+      if (detailReturnTab !== "activities") {
+        skipHistoryPushRef.current = true;
+        setTab(detailReturnTab);
+      }
+      return "consumed";
+    }
+    while (navHistoryRef.current.length > 0) {
+      const prev = navHistoryRef.current.pop()!;
+      if (prev !== tab) {
+        skipHistoryPushRef.current = true;
+        setTab(prev);
+        return "consumed";
+      }
+    }
+    if (tab !== "today") {
+      skipHistoryPushRef.current = true;
+      setTab("today");
+      return "consumed";
+    }
+    return "root";
+  };
+
   if (shouldShowOnboarding) {
     const defaultProfile = state.user_profile ?? {
       athlete_type: "runner" as const,
@@ -1068,7 +1339,7 @@ export default function App() {
         hasGarminKey={state.has_garmin_key}
         hasGeminiKey={state.has_gemini_key}
         canDismiss={Boolean(state.user_profile?.onboarding_completed)}
-        isMobileViewport={isMobileViewport}
+        isMobilePlatform={isMobilePlatform}
         defaultMobileGoogleClientId={ANDROID_DEFAULT_GOOGLE_CLIENT_ID}
         cloudSyncStatus={cloudSyncStatus}
         googleClientIdInput={googleClientIdInput}
@@ -1084,6 +1355,24 @@ export default function App() {
           setCoachError(null);
           await reload();
           setTab("coach");
+        }}
+        onCloudRestoreComplete={async (fresh) => {
+          setShowOnboarding(false);
+          setMessages([]);
+          setCoachError(null);
+          setDismissedMissingKeysBanner(false);
+          const resolved = fresh ?? (await reload());
+          setTab("today");
+          const activityCount =
+            resolved?.total_activities_count ?? resolved?.activities.length ?? 0;
+          if (resolved?.has_garmin_key && activityCount === 0) {
+            if (resolved.lifetime_backfill_completed === false) {
+              autoBackfillTriggeredRef.current = true;
+              void handleFullHistoryBackfill();
+            } else {
+              void triggerGarminWatchSync();
+            }
+          }
         }}
       />
     );
@@ -1341,11 +1630,42 @@ export default function App() {
     ? `Override: ${shortModelName(effectiveCoachModelId)} ${thinkingLabel(effectiveCoachThinking)}`
     : `Global (${shortModelName(modelSettings.global_model_id)} ${thinkingLabel(modelSettings.global_thinking_level)})`;
 
+  async function handleGoogleDriveSignIn() {
+    setCloudSyncBusy(true);
+    setCloudSyncError(null);
+    setCloudSyncActionMsg(null);
+    try {
+      const nextStatus = await invoke<CloudSyncStatus>("sign_in_google_drive", {
+        clientId: googleClientIdInput.trim() || cloudSyncStatus?.client_id?.trim() || "",
+        clientSecret: isMobilePlatform
+          ? null
+          : googleClientSecretInput.trim()
+          ? googleClientSecretInput.trim()
+          : null,
+      });
+      setCloudSyncStatus(nextStatus);
+      setGoogleClientSecretInput("");
+      setCloudSyncActionMsg("Connected to Google Drive appDataFolder.");
+      await reload();
+    } catch (err) {
+      setCloudSyncError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCloudSyncBusy(false);
+    }
+  }
+
   async function handleCopyPacket() {
     const packet = await invoke<string>("build_coach_packet", { draftPrompt: chatInput });
     await navigator.clipboard.writeText(packet);
     setCopiedPacket(true);
     setTimeout(() => setCopiedPacket(false), 1500);
+  }
+
+  function handleStopCoach() {
+    activeCoachTurnRef.current += 1;
+    coachBusyTurnRef.current = null;
+    setBusy(false);
+    setLiveToolLabel(null);
   }
 
   async function sendPrompt(
@@ -1354,6 +1674,8 @@ export default function App() {
   ) {
     const trimmed = promptText.trim();
     if (!trimmed || busy) return;
+    const turnId = ++activeCoachTurnRef.current;
+    coachBusyTurnRef.current = turnId;
     setCoachError(null);
     const historySnapshot = messages
       .filter((m) => m.text.trim().length > 0)
@@ -1380,6 +1702,10 @@ export default function App() {
         planningMode: Boolean(opts?.planningMode),
         priorThreadPromptTokens: threadPromptTokens,
       });
+
+      if (activeCoachTurnRef.current !== turnId) {
+        return;
+      }
 
       if (typeof res.last_turn_prompt_tokens === "number" && res.last_turn_prompt_tokens > 0) {
         setLastTurnPromptTokens(res.last_turn_prompt_tokens);
@@ -1423,6 +1749,9 @@ export default function App() {
         });
       }
     } catch (err) {
+      if (activeCoachTurnRef.current !== turnId) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       setCoachError(msg);
       setMessages((prev) => {
@@ -1434,8 +1763,11 @@ export default function App() {
         return next;
       });
     } finally {
-      setBusy(false);
-      setLiveToolLabel(null);
+      if (activeCoachTurnRef.current === turnId) {
+        coachBusyTurnRef.current = null;
+        setBusy(false);
+        setLiveToolLabel(null);
+      }
     }
   }
 
@@ -1755,7 +2087,11 @@ export default function App() {
   const currentStageIdx = stageSteps.findIndex((s) => s.id === firstUseStage);
 
   return (
-    <div className="app-shell">
+    <div
+      className={`app-shell ${tab === "coach" && layoutTier !== "expanded" ? "app-shell-coach-active" : ""}`}
+      data-layout={layoutTier}
+      data-platform={isMobilePlatform ? "mobile" : "desktop"}
+    >
       <aside className="sidebar">
         <h1>Splits Coach</h1>
         <button className={`nav-btn ${tab === "today" ? "active" : ""}`} onClick={() => setTab("today")}>
@@ -1805,6 +2141,7 @@ export default function App() {
           <span className="nav-shortcut">Ctrl+8</span>
         </button>
         <div
+          className="sidebar-footer"
           style={{
             marginTop: "auto",
             padding: 8,
@@ -1823,35 +2160,22 @@ export default function App() {
             <span className="nav-shortcut">Ctrl+,</span>
           </button>
           <button
-            className="secondary"
+            className="secondary sidebar-sync-btn"
             style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
             disabled={busy || syncWatchBusy || backfillBusy}
-            onClick={async () => {
-              setBusy(true);
-              setSyncWatchBusy(true);
-              setBackfillProgress({
-                phase: "fetching",
-                page: 1,
-                fetched: 0,
-                message: "Syncing watch activities & wellness…",
-              });
-              try {
-                await invoke("sync_garmin_now");
-                setAnalyticsData(null);
-                setRecordsData(null);
-                setExplorerData(null);
-                setSleepTake(null);
-                setHrvTake(null);
-                setSyncEpoch((e) => e + 1);
-                await reload();
-              } finally {
-                setBusy(false);
-                setSyncWatchBusy(false);
-                setTimeout(() => setBackfillProgress(null), 1200);
-              }
-            }}
+            onClick={() => void triggerGarminWatchSync()}
+            title="Sync Watch"
           >
-            <RefreshCw size={14} /> {syncWatchBusy || backfillBusy ? "Syncing…" : "Sync Watch"}
+            <RefreshCw size={14} className={syncWatchBusy || backfillBusy ? "spin" : undefined} />
+            <span>
+              {layoutTier === "medium"
+                ? syncWatchBusy || backfillBusy
+                  ? "Sync…"
+                  : "Sync"
+                : syncWatchBusy || backfillBusy
+                ? "Syncing…"
+                : "Sync Watch"}
+            </span>
           </button>
           {(syncWatchBusy || backfillBusy) && (
             <div className="sidebar-sync-progress">
@@ -1879,7 +2203,23 @@ export default function App() {
         </div>
       </aside>
 
-      <main className="main">
+      <main className={`main ${tab === "coach" && layoutTier !== "expanded" ? "main-coach-shell" : ""}`}>
+        {layoutTier === "compact" && INSIGHTS_TAB_SET.has(tab) && (
+          <nav className="insights-subnav" role="tablist" aria-label="Insights views">
+            {INSIGHTS_TABS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={tab === item.id}
+                className={`insights-pill-btn ${tab === item.id ? "active" : ""}`}
+                onClick={() => setTab(item.id)}
+              >
+                {item.label}
+              </button>
+            ))}
+          </nav>
+        )}
         {availableUpdate && (
           <div
             style={{
@@ -1916,10 +2256,92 @@ export default function App() {
         {tab === "today" && (
           <>
             <div className="today-header">
-              <h2 className="today-title">Today</h2>
-              <span className="today-subtitle">{formatTodayHeading()}</span>
+              <div className="today-header-left">
+                <h2 className="today-title">Today</h2>
+                <span className="today-subtitle">{formatTodayHeading()}</span>
+              </div>
+              {layoutTier === "compact" && (
+                <button
+                  type="button"
+                  className="secondary compact-sync-btn"
+                  disabled={busy || syncWatchBusy || backfillBusy}
+                  onClick={() => void triggerGarminWatchSync()}
+                  aria-label="Sync Garmin Watch"
+                >
+                  <RefreshCw size={14} className={syncWatchBusy || backfillBusy ? "spin" : undefined} />
+                  <span>{syncWatchBusy || backfillBusy ? "Syncing…" : "Sync"}</span>
+                </button>
+              )}
             </div>
+            {(syncWatchBusy || backfillBusy) && layoutTier === "compact" && (
+              <div className="backfill-progress-strip" style={{ marginBottom: 12 }}>
+                <div className="muted" style={{ fontSize: 12, marginBottom: 5 }}>
+                  {backfillProgress?.message || "Syncing Garmin data…"}
+                </div>
+                <div className="progress-track">
+                  <div
+                    className={`progress-fill ${
+                      backfillProgress?.phase === "saving" || backfillProgress?.phase === "done"
+                        ? ""
+                        : "indeterminate"
+                    }`}
+                    style={
+                      backfillProgress?.phase === "done"
+                        ? { width: "100%" }
+                        : backfillProgress?.phase === "saving"
+                        ? { width: "90%" }
+                        : undefined
+                    }
+                  />
+                </div>
+              </div>
+            )}
 
+            {(!state.has_garmin_key || !state.has_gemini_key) && !dismissedMissingKeysBanner && (
+              <div
+                className="card"
+                style={{
+                  marginBottom: 14,
+                  padding: "12px 14px",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  flexWrap: "wrap",
+                  border: "1px solid var(--border)",
+                }}
+              >
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <strong style={{ fontSize: 13.5 }}>
+                    {!state.has_garmin_key && !state.has_gemini_key
+                      ? "Add your Garmin & Gemini API keys to finish setup"
+                      : !state.has_garmin_key
+                      ? "Garmin Personal API key not set"
+                      : "Gemini API key not set"}
+                  </strong>
+                  <span className="muted" style={{ fontSize: 12.5 }}>
+                    {!state.has_garmin_key && !state.has_gemini_key
+                      ? "No Garmin or Gemini keys were found in Google Drive yet. Add them in Settings to sync workouts and enable live AI coaching."
+                      : !state.has_garmin_key
+                      ? "Add your Garmin Personal API key in Settings to sync activities, sleep, and HRV."
+                      : "Add your Gemini API key in Settings for live AI coaching (or use Clipboard Packet mode)."}
+                  </span>
+                </div>
+                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                  <button className="primary" onClick={() => setTab("settings")}>
+                    Open Settings
+                  </button>
+                  <button
+                    className="secondary"
+                    onClick={() => setDismissedMissingKeysBanner(true)}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="today-top-grid">
             <div className="card">
               <div className="card-header">
                 <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
@@ -1931,31 +2353,37 @@ export default function App() {
                   )}
                   <span className="muted">{r ? r.date : "Not computed yet"}</span>
                 </div>
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <div className={`readiness-actions ${latestRun ? "" : "two-cols"}`}>
                   {latestRun && (
                     <button
-                      className="secondary"
-                      style={{ display: "flex", alignItems: "center", gap: 5 }}
+                      type="button"
+                      className="secondary readiness-action-btn"
+                      title="Analyze Latest Run"
                       onClick={() => void analyzeInCoach(latestRun)}
                     >
-                      <Sparkles size={14} /> Analyze Latest Run
+                      <Sparkles size={14} />
+                      <span>{layoutTier === "compact" ? "Analyze Run" : "Analyze Latest Run"}</span>
                     </button>
                   )}
                   <button
-                    className="secondary"
-                    style={{ display: "flex", alignItems: "center", gap: 5 }}
+                    type="button"
+                    className="secondary readiness-action-btn"
+                    title="Edit Envelope"
                     onClick={() => void openEditEnvelopeModal()}
                   >
-                    <SquarePen size={14} /> Edit Envelope
+                    <SquarePen size={14} />
+                    <span>{layoutTier === "compact" ? "Envelope" : "Edit Envelope"}</span>
                   </button>
                   <button
-                    className="secondary"
+                    type="button"
+                    className="secondary readiness-action-btn"
+                    title="Recompute"
                     onClick={async () => {
                       await invoke("recompute_readiness");
                       await reload();
                     }}
                   >
-                    Recompute
+                    <span>Recompute</span>
                   </button>
                 </div>
               </div>
@@ -2117,6 +2545,7 @@ export default function App() {
               ) : (
                 <div className="muted">No morning briefing generated yet. Click Regenerate to create one.</div>
               )}
+            </div>
             </div>
 
             <div className="biometrics-grid">
@@ -2360,6 +2789,7 @@ export default function App() {
               </div>
             </div>
 
+            <div className="today-bottom-grid">
             <div className="card">
               <div className="card-header">
                 <strong>7-Day Running Volume</strong>
@@ -2382,25 +2812,19 @@ export default function App() {
                 {state.activities.slice(0, 4).map((a) => (
                   <div
                     key={a.garmin_id}
+                    className="activity-row"
                     onClick={() => {
                       setTab("activities");
                       void openActivityDetail(a);
                     }}
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      padding: "9px 4px",
-                      borderBottom: "1px solid var(--border)",
-                      cursor: "pointer",
-                    }}
                   >
-                    <div>
-                      <strong>{a.name || a.type_key}</strong>
-                      <div className="muted">
+                    <div className="activity-row-title">
+                      <strong className="activity-row-name">{a.name || a.type_key}</strong>
+                      <div className="muted activity-row-sub">
                         {a.start_iso.slice(0, 10)} · {a.type_key.replace(/_/g, " ")}
                       </div>
                     </div>
-                    <div style={{ textAlign: "right" }}>
+                    <div className="activity-row-metrics">
                       <div>{(a.distance_m / 1000).toFixed(2)} km</div>
                       <div className="muted">
                         {a.average_hr ? `${Math.round(a.average_hr)} bpm` : formatDuration(a.moving_duration_sec || a.duration_sec)}
@@ -2410,6 +2834,7 @@ export default function App() {
                 ))}
               </div>
             )}
+            </div>
 
             {envelopeModalOpen && (
               <div className="modal-backdrop" onClick={() => !envelopeBusy && setEnvelopeModalOpen(false)}>
@@ -2538,46 +2963,158 @@ export default function App() {
           </>
         )}
 
-        {tab === "activities" && !selectedActivity && (
-          <div className="card">
-            <h3>Recent Activities ({state.activities.length})</h3>
-            {loadingDetail && <div className="muted">Loading .fit track…</div>}
-            {state.activities.length === 0 ? (
-              <div className="muted">No activities synced yet.</div>
-            ) : (
-              state.activities.map((a) => (
-                <div
-                  key={a.garmin_id}
-                  onClick={() => void openActivityDetail(a)}
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    padding: "10px 6px",
-                    borderBottom: "1px solid var(--border)",
-                    cursor: "pointer",
-                  }}
-                >
-                  <div>
-                    <strong>{a.name || a.type_key}</strong>
-                    <div className="muted">
-                      {a.start_iso.slice(0, 10)} · {a.type_key}
-                      {a.garmin_notes ? " · Notes" : ""}
-                    </div>
+        {tab === "activities" && !selectedActivity && (() => {
+          const globalTotal = state.total_activities_count ?? state.activities.length;
+          const isFiltered = Boolean(debouncedActivitiesSearch) || activitiesSportFilter !== "all";
+          const displayCount = isFiltered
+            ? `${activitiesTotalCount.toLocaleString()} / ${globalTotal.toLocaleString()}`
+            : (activitiesTotalCount || globalTotal).toLocaleString();
+          const shownRows =
+            activitiesList.length > 0 || isFiltered || !activitiesLoading
+              ? activitiesList
+              : state.activities;
+          const knownTotal = isFiltered ? activitiesTotalCount : (activitiesTotalCount || globalTotal);
+
+          return (
+            <div className="card">
+              <div className="card-header" style={{ marginBottom: 10 }}>
+                <h3 style={{ margin: 0 }}>Activities ({displayCount})</h3>
+                {layoutTier === "compact" && (
+                  <button
+                    type="button"
+                    className="secondary compact-sync-btn"
+                    disabled={busy || syncWatchBusy || backfillBusy}
+                    onClick={() => void triggerGarminWatchSync()}
+                    aria-label="Sync Garmin Watch"
+                  >
+                    <RefreshCw size={14} className={syncWatchBusy || backfillBusy ? "spin" : undefined} />
+                    <span>{syncWatchBusy || backfillBusy ? "Syncing…" : "Sync"}</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="activities-toolbar">
+                <div className="activities-search-wrap">
+                  <Search size={15} className="activities-search-icon" />
+                  <input
+                    type="search"
+                    className="activities-search-input"
+                    placeholder="Search activities, notes, or date (YYYY-MM)…"
+                    value={activitiesSearch}
+                    onChange={(e) => setActivitiesSearch(e.target.value)}
+                    aria-label="Search activities"
+                  />
+                  {activitiesSearch && (
+                    <button
+                      type="button"
+                      className="activities-search-clear"
+                      aria-label="Clear search"
+                      onClick={() => setActivitiesSearch("")}
+                    >
+                      <X size={14} />
+                    </button>
+                  )}
+                </div>
+                <div className="activities-sport-pills" role="tablist" aria-label="Filter activities by sport">
+                  {ACTIVITY_SPORT_FILTERS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={activitiesSportFilter === opt.id}
+                      className={`activities-sport-pill ${activitiesSportFilter === opt.id ? "active" : ""}`}
+                      onClick={() => setActivitiesSportFilter(opt.id)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {(syncWatchBusy || backfillBusy) && layoutTier === "compact" && (
+                <div className="backfill-progress-strip" style={{ marginBottom: 10 }}>
+                  <div className="muted" style={{ fontSize: 12, marginBottom: 5 }}>
+                    {backfillProgress?.message || "Syncing Garmin data…"}
                   </div>
-                  <div style={{ textAlign: "right" }}>
-                    <div>{(a.distance_m / 1000).toFixed(2)} km</div>
-                    <div className="muted">{a.average_hr ? `${Math.round(a.average_hr)} bpm` : "–"}</div>
+                  <div className="progress-track">
+                    <div
+                      className={`progress-fill ${
+                        backfillProgress?.phase === "saving" || backfillProgress?.phase === "done"
+                          ? ""
+                          : "indeterminate"
+                      }`}
+                      style={
+                        backfillProgress?.phase === "done"
+                          ? { width: "100%" }
+                          : backfillProgress?.phase === "saving"
+                          ? { width: "90%" }
+                          : undefined
+                      }
+                    />
                   </div>
                 </div>
-              ))
-            )}
-          </div>
-        )}
+              )}
+
+              {loadingDetail && <div className="muted">Loading .fit track…</div>}
+              {activitiesLoading && shownRows.length === 0 ? (
+                <div className="muted" style={{ padding: "12px 0" }}>Loading activities…</div>
+              ) : shownRows.length === 0 ? (
+                <div className="muted" style={{ padding: "12px 0" }}>
+                  {isFiltered ? "No activities match your search or sport filter." : "No activities synced yet."}
+                </div>
+              ) : (
+                <>
+                  {shownRows.map((a) => (
+                    <div
+                      key={a.garmin_id}
+                      className="activity-row"
+                      onClick={() => void openActivityDetail(a)}
+                    >
+                      <div className="activity-row-title">
+                        <strong className="activity-row-name">{a.name || a.type_key}</strong>
+                        <div className="muted activity-row-sub">
+                          {a.start_iso.slice(0, 10)} · {a.type_key}
+                          {a.garmin_notes ? " · Notes" : ""}
+                        </div>
+                      </div>
+                      <div className="activity-row-metrics">
+                        <div>{(a.distance_m / 1000).toFixed(2)} km</div>
+                        <div className="muted">{a.average_hr ? `${Math.round(a.average_hr)} bpm` : "–"}</div>
+                      </div>
+                    </div>
+                  ))}
+                  <div ref={activitiesSentinelRef} style={{ height: 1 }} />
+                  {activitiesHasMore && (
+                    <div className="activities-load-more">
+                      <span className="muted" style={{ fontSize: 12.5 }}>
+                        Showing {shownRows.length.toLocaleString()} of {knownTotal.toLocaleString()}
+                      </span>
+                      <button
+                        type="button"
+                        className="secondary"
+                        disabled={activitiesLoadingMore}
+                        onClick={() => void loadActivitiesPage(shownRows.length, true)}
+                      >
+                        {activitiesLoadingMore ? "Loading…" : "Load More"}
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          );
+        })()}
 
         {tab === "activities" && selectedActivity && (
           <ActivityDetailView
             detail={selectedActivity}
             hyroxEnabled={hyroxEnabled}
+            vt1Bpm={
+              state.user_profile?.runner_config.vt1_bpm ??
+              selectedActivity.track?.audit.easy_hr_ceiling_bpm ??
+              state.readiness_state?.prescription_summary.hr_ceiling_bpm ??
+              null
+            }
             onBack={() => {
               setSelectedActivity(null);
               if (detailReturnTab !== "activities") {
@@ -2685,720 +3222,1185 @@ export default function App() {
         )}
 
         {tab === "coach" && (
-          <div className="card">
-            <div className="card-header">
-              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", minWidth: 0 }}>
-                <strong className="header-nowrap">Living Coach</strong>
-                <span className="pill green header-nowrap">
-                  {state.engine_mode === "gemini_api" ? "Gemini API" : "Clipboard Packet"}
-                </span>
+          <div className={`card coach-shell ${layoutTier !== "expanded" ? "coach-shell-adaptive" : ""}`}>
+            {layoutTier === "expanded" ? (
+              <div className="card-header">
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", minWidth: 0 }}>
+                  <strong className="header-nowrap">Living Coach</strong>
+                  <span className="pill green header-nowrap">
+                    {state.engine_mode === "gemini_api" ? "Gemini API" : "Clipboard Packet"}
+                  </span>
 
-                <div className="model-pill-wrap">
-                  <button
-                    type="button"
-                    className="model-pill-btn header-nowrap"
-                    onClick={() => setShowModelPopover((v) => !v)}
-                  >
-                    <span>{coachPillText}</span>
-                    <ChevronDown size={13} />
-                  </button>
-                  {showModelPopover && (
-                    <div className="model-popover">
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-                        <strong style={{ fontSize: 13 }}>Coach Tab Model</strong>
-                        {hasCoachOverride && (
-                          <button
-                            type="button"
-                            className="secondary"
-                            style={{ padding: "3px 8px", fontSize: 11 }}
-                            onClick={async () => {
-                              await invoke("save_coach_model_override", {
-                                modelId: null,
-                                thinkingLevel: null,
-                              });
-                              await reload();
-                              setShowModelPopover(false);
-                            }}
-                          >
-                            Follow Global
-                          </button>
-                        )}
-                      </div>
-                      <label className="muted" style={{ fontSize: 12 }}>Model</label>
-                      <select
-                        style={{ marginTop: 4, marginBottom: 8 }}
-                        value={modelSettings.coach_model_override_id ?? "__global__"}
-                        onChange={async (e) => {
-                          const val = e.target.value;
-                          await invoke("save_coach_model_override", {
-                            modelId: val === "__global__" ? null : val,
-                            thinkingLevel: modelSettings.coach_thinking_override,
-                          });
-                          await reload();
-                        }}
-                      >
-                        <option value="__global__">
-                          Follow Global ({shortModelName(modelSettings.global_model_id)})
-                        </option>
-                        {GEMINI_MODEL_OPTIONS.map((opt) => (
-                          <option key={opt.id} value={opt.id}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
-                      <label className="muted" style={{ fontSize: 12 }}>Thinking Level</label>
-                      <select
-                        style={{ marginTop: 4, marginBottom: 8 }}
-                        value={modelSettings.coach_thinking_override ?? "__global__"}
-                        onChange={async (e) => {
-                          const val = e.target.value;
-                          await invoke("save_coach_model_override", {
-                            modelId: modelSettings.coach_model_override_id,
-                            thinkingLevel: val === "__global__" ? null : val,
-                          });
-                          await reload();
-                        }}
-                      >
-                        <option value="__global__">
-                          Follow Global ({thinkingLabel(modelSettings.global_thinking_level)})
-                        </option>
-                        <option value="LOW">Low</option>
-                        <option value="MEDIUM">Medium</option>
-                        <option value="HIGH">High</option>
-                      </select>
-                      <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                        <button
-                          type="button"
-                          className="primary"
-                          style={{ padding: "5px 10px", fontSize: 12 }}
-                          onClick={() => setShowModelPopover(false)}
-                        >
-                          Done
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {ledgerNotice && <span className="pill">{ledgerNotice}</span>}
-              </div>
-              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                <button
-                  type="button"
-                  className="secondary header-nowrap"
-                  style={{ display: "flex", alignItems: "center", gap: 6 }}
-                  disabled={busy || messages.length === 0}
-                  onClick={() => {
-                    setMessages([]);
-                    setLastTurnPromptTokens(0);
-                    setLastTurnCachedTokens(0);
-                    setThreadPromptTokens(0);
-                  }}
-                >
-                  <SquarePen size={14} /> New Chat
-                </button>
-                {lastTurnPromptTokens > 0 && (() => {
-                  const isLongThread = lastTurnPromptTokens >= 45_000;
-                  const formattedPrompt = formatCompactTokenCount(lastTurnPromptTokens);
-                  const cachedPct = Math.round((lastTurnCachedTokens / lastTurnPromptTokens) * 100);
-                  const pillLabel =
-                    lastTurnCachedTokens > 0
-                      ? `${formattedPrompt} tok · ${cachedPct}% cached`
-                      : `${formattedPrompt} tok`;
-                  const tooltip = isLongThread
-                    ? `Prompt context reached ${lastTurnPromptTokens} tokens (thread total ${threadPromptTokens}). Consider starting a New Chat to keep latency and token cost low.`
-                    : `Last turn: ${lastTurnPromptTokens} prompt tokens (${lastTurnCachedTokens} cached) · Thread total: ${threadPromptTokens} tokens`;
-                  return (
-                    <span
-                      className={`pill ${isLongThread ? "amber" : ""}`}
-                      style={
-                        isLongThread
-                          ? { fontFamily: "monospace", whiteSpace: "nowrap" }
-                          : {
-                              background: "rgba(148, 163, 184, 0.14)",
-                              color: "var(--muted)",
-                              fontFamily: "monospace",
-                              whiteSpace: "nowrap",
-                            }
-                      }
-                      title={tooltip}
+                  <div className="model-pill-wrap">
+                    <button
+                      type="button"
+                      className="model-pill-btn header-nowrap"
+                      onClick={() => {
+                        setShowToolsMenu(false);
+                        setShowModelPopover((v) => !v);
+                      }}
                     >
-                      {isLongThread && <AlertTriangle size={12} />}
-                      {pillLabel}
-                    </span>
-                  );
-                })()}
-                <button
-                  type="button"
-                  className="secondary header-nowrap"
-                  style={{ display: "flex", alignItems: "center", gap: 6 }}
-                  onClick={handleCopyPacket}
-                >
-                  {copiedPacket ? <Check size={14} /> : <Clipboard size={14} />}
-                  {copiedPacket ? "Copied" : "Copy Coach Packet"}
-                </button>
-                <div className="tools-menu-wrap">
-                  <button
-                    type="button"
-                    className="secondary header-nowrap"
-                    aria-label="Coach Tools"
-                    style={{ display: "flex", alignItems: "center", gap: 5 }}
-                    onClick={() => setShowToolsMenu((v) => !v)}
-                  >
-                    <MoreHorizontal size={14} /> Tools
-                  </button>
-                  {showToolsMenu && (
-                    <div className="tools-popover">
-                      <button
-                        type="button"
-                        className="secondary"
-                        disabled={busy}
-                        onClick={() => {
-                          setShowToolsMenu(false);
-                          void sendPrompt(
-                            "Run a weekly training block review across my last 7 days: mileage, readiness compliance, aerobic decoupling, shoe rotation, and recommended adjustments.",
-                            { planningMode: true }
-                          );
-                        }}
-                      >
-                        <Sparkles size={13} style={{ marginRight: 6 }} /> Weekly Review
-                      </button>
-                      <button
-                        type="button"
-                        className="secondary"
-                        disabled={busy}
-                        onClick={() => {
-                          setShowToolsMenu(false);
-                          void sendPrompt(
-                            "Run a monthly training block audit across my trailing 28–30 days: volume progression, VT1 ceiling adherence, fatigue trends, and next mesocycle recommendations.",
-                            { planningMode: true }
-                          );
-                        }}
-                      >
-                        <Sparkles size={13} style={{ marginRight: 6 }} /> Monthly Review
-                      </button>
-                      <button
-                        type="button"
-                        className="secondary"
-                        onClick={async () => {
-                          setShowToolsMenu(false);
-                          const selected = await open({
-                            multiple: false,
-                            filters: [{ name: "Training Ledger", extensions: ["txt", "md"] }],
-                          });
-                          if (typeof selected === "string" && selected) {
-                            try {
-                              const lines = await invoke<number>("import_training_ledger", { sourcePath: selected });
-                              setLedgerNotice(`Imported ledger (${lines} lines)`);
-                            } catch (err) {
-                              setLedgerNotice(`Import error: ${err instanceof Error ? err.message : String(err)}`);
-                            }
-                          }
-                        }}
-                      >
-                        <Upload size={13} style={{ marginRight: 6 }} /> Import Ledger
-                      </button>
-                      <button
-                        type="button"
-                        className="secondary"
-                        onClick={async () => {
-                          setShowToolsMenu(false);
-                          const target = await save({
-                            defaultPath: "ASPI_Training_Log.txt",
-                            filters: [{ name: "Training Ledger", extensions: ["txt", "md"] }],
-                          });
-                          if (target) {
-                            try {
-                              const lines = await invoke<number>("export_training_ledger", { targetPath: target });
-                              setLedgerNotice(`Exported ledger (${lines} lines)`);
-                            } catch (err) {
-                              setLedgerNotice(`Export error: ${err instanceof Error ? err.message : String(err)}`);
-                            }
-                          }
-                        }}
-                      >
-                        <Download size={13} style={{ marginRight: 6 }} /> Export Ledger
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {justCompletedGuidedSetup && !isGuidedFirstUse && (
-              <div
-                className="pill green"
-                style={{ marginBottom: 12, display: "inline-flex", alignItems: "center", gap: 6 }}
-              >
-                <Check size={13} /> Setup Complete ✓
-              </div>
-            )}
-
-            {isGuidedFirstUse && (
-              <div style={{ marginBottom: 14 }}>
-                <div className="stage-stepper">
-                  {stageSteps.map((s, idx) => (
-                    <div
-                      key={s.id}
-                      className={`stage-step ${
-                        idx === currentStageIdx ? "active" : idx < currentStageIdx ? "done" : ""
-                      }`}
-                    >
-                      {s.label}
-                    </div>
-                  ))}
-                </div>
-
-                {firstUseStage === "intake" && (
-                  <div
-                    style={{
-                      padding: 14,
-                      borderRadius: 10,
-                      border: "1px solid var(--accent-border)",
-                      background: "var(--accent-soft-bg)",
-                    }}
-                  >
-                    <strong>Stage 1 · Optional Intake Files Before Setup</strong>
-                    <p className="muted" style={{ fontSize: 13, margin: "6px 0 10px" }}>
-                      Before we build your initial athlete profile, would you like to upload any relevant files — such as a
-                      lab stress test (<code>.pdf</code>), a Garmin stress/lactate test (<code>.fit</code>), or medical notes?
-                    </p>
-                    {firstUseState.queued_intake_files.length > 0 && (
-                      <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
-                        {firstUseState.queued_intake_files.map((f) => (
-                          <div
-                            key={f.id}
-                            style={{
-                              display: "flex",
-                              justifyContent: "space-between",
-                              alignItems: "center",
-                              padding: "6px 10px",
-                              borderRadius: 6,
-                              background: "var(--card)",
-                              border: "1px solid var(--border)",
-                              fontSize: 12,
-                            }}
-                          >
-                            <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                              <FileText size={13} />
-                              <strong>{f.file_name}</strong>
-                              <span className="muted">({f.kind})</span>
-                            </span>
+                      <span>{coachPillText}</span>
+                      <ChevronDown size={13} />
+                    </button>
+                    {showModelPopover && (
+                      <div className="model-popover">
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                          <strong style={{ fontSize: 13 }}>Coach Tab Model</strong>
+                          {hasCoachOverride && (
                             <button
                               type="button"
                               className="secondary"
                               style={{ padding: "3px 8px", fontSize: 11 }}
-                              disabled={busy}
-                              onClick={() => void handleRemoveQueuedFile(f.id)}
+                              onClick={async () => {
+                                await invoke("save_coach_model_override", {
+                                  modelId: null,
+                                  thinkingLevel: null,
+                                });
+                                await reload();
+                                setShowModelPopover(false);
+                              }}
                             >
-                              <Trash2 size={12} />
+                              Follow Global
                             </button>
-                          </div>
-                        ))}
+                          )}
+                        </div>
+                        <label className="muted" style={{ fontSize: 12 }}>Model</label>
+                        <select
+                          style={{ marginTop: 4, marginBottom: 8 }}
+                          value={modelSettings.coach_model_override_id ?? "__global__"}
+                          onChange={async (e) => {
+                            const val = e.target.value;
+                            await invoke("save_coach_model_override", {
+                              modelId: val === "__global__" ? null : val,
+                              thinkingLevel: modelSettings.coach_thinking_override,
+                            });
+                            await reload();
+                          }}
+                        >
+                          <option value="__global__">
+                            Follow Global ({shortModelName(modelSettings.global_model_id)})
+                          </option>
+                          {GEMINI_MODEL_OPTIONS.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                        <label className="muted" style={{ fontSize: 12 }}>Thinking Level</label>
+                        <select
+                          style={{ marginTop: 4, marginBottom: 8 }}
+                          value={modelSettings.coach_thinking_override ?? "__global__"}
+                          onChange={async (e) => {
+                            const val = e.target.value;
+                            await invoke("save_coach_model_override", {
+                              modelId: modelSettings.coach_model_override_id,
+                              thinkingLevel: val === "__global__" ? null : val,
+                            });
+                            await reload();
+                          }}
+                        >
+                          <option value="__global__">
+                            Follow Global ({thinkingLabel(modelSettings.global_thinking_level)})
+                          </option>
+                          <option value="LOW">Low</option>
+                          <option value="MEDIUM">Medium</option>
+                          <option value="HIGH">High</option>
+                        </select>
+                        <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                          <button
+                            type="button"
+                            className="primary"
+                            style={{ padding: "5px 10px", fontSize: 12 }}
+                            onClick={() => setShowModelPopover(false)}
+                          >
+                            Done
+                          </button>
+                        </div>
                       </div>
                     )}
-                    {state.engine_mode !== "gemini_api" && (
-                      <div
-                        style={{
-                          padding: 10,
-                          borderRadius: 8,
-                          border: "1px solid var(--border)",
-                          background: "var(--card)",
-                          marginBottom: 10,
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          gap: 10,
-                          flexWrap: "wrap",
-                          fontSize: 12.5,
-                        }}
+                  </div>
+
+                  {ledgerNotice && <span className="pill">{ledgerNotice}</span>}
+                </div>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="secondary header-nowrap"
+                    style={{ display: "flex", alignItems: "center", gap: 6 }}
+                    disabled={busy || messages.length === 0}
+                    onClick={() => {
+                      setMessages([]);
+                      setLastTurnPromptTokens(0);
+                      setLastTurnCachedTokens(0);
+                      setThreadPromptTokens(0);
+                    }}
+                  >
+                    <SquarePen size={14} /> New Chat
+                  </button>
+                  {lastTurnPromptTokens > 0 && (() => {
+                    const isLongThread = lastTurnPromptTokens >= 45_000;
+                    const formattedPrompt = formatCompactTokenCount(lastTurnPromptTokens);
+                    const cachedPct = Math.round((lastTurnCachedTokens / lastTurnPromptTokens) * 100);
+                    const pillLabel =
+                      lastTurnCachedTokens > 0
+                        ? `${formattedPrompt} tok · ${cachedPct}% cached`
+                        : `${formattedPrompt} tok`;
+                    const tooltip = isLongThread
+                      ? `Prompt context reached ${lastTurnPromptTokens} tokens (thread total ${threadPromptTokens}). Consider starting a New Chat to keep latency and token cost low.`
+                      : `Last turn: ${lastTurnPromptTokens} prompt tokens (${lastTurnCachedTokens} cached) · Thread total: ${threadPromptTokens} tokens`;
+                    return (
+                      <span
+                        className={`pill ${isLongThread ? "amber" : ""}`}
+                        style={
+                          isLongThread
+                            ? { fontFamily: "monospace", whiteSpace: "nowrap" }
+                            : {
+                                background: "rgba(148, 163, 184, 0.14)",
+                                color: "var(--muted)",
+                                fontFamily: "monospace",
+                                whiteSpace: "nowrap",
+                              }
+                        }
+                        title={tooltip}
                       >
-                        <span className="muted">
-                          Gemini API key not configured. Add your key in Settings to synthesize your profile with AI, or continue with a local baseline profile.
-                        </span>
+                        {isLongThread && <AlertTriangle size={12} />}
+                        {pillLabel}
+                      </span>
+                    );
+                  })()}
+                  <button
+                    type="button"
+                    className="secondary header-nowrap"
+                    style={{ display: "flex", alignItems: "center", gap: 6 }}
+                    onClick={handleCopyPacket}
+                  >
+                    {copiedPacket ? <Check size={14} /> : <Clipboard size={14} />}
+                    {copiedPacket ? "Copied" : "Copy Coach Packet"}
+                  </button>
+                  <div className="tools-menu-wrap">
+                    <button
+                      type="button"
+                      className="secondary header-nowrap"
+                      aria-label="Coach Tools"
+                      style={{ display: "flex", alignItems: "center", gap: 5 }}
+                      onClick={() => {
+                        setShowModelPopover(false);
+                        setShowToolsMenu((v) => !v);
+                      }}
+                    >
+                      <MoreHorizontal size={14} /> Tools
+                    </button>
+                    {showToolsMenu && (
+                      <div className="tools-popover">
                         <button
                           type="button"
                           className="secondary"
                           disabled={busy}
-                          onClick={() => setTab("settings")}
+                          onClick={() => {
+                            setShowToolsMenu(false);
+                            void sendPrompt(
+                              "Run a weekly training block review across my last 7 days: mileage, readiness compliance, aerobic decoupling, shoe rotation, and recommended adjustments.",
+                              { planningMode: true }
+                            );
+                          }}
                         >
-                          Configure Gemini Key
+                          <Sparkles size={13} style={{ marginRight: 6 }} /> Weekly Review
+                        </button>
+                        <button
+                          type="button"
+                          className="secondary"
+                          disabled={busy}
+                          onClick={() => {
+                            setShowToolsMenu(false);
+                            void sendPrompt(
+                              "Run a monthly training block audit across my trailing 28–30 days: volume progression, VT1 ceiling adherence, fatigue trends, and next mesocycle recommendations.",
+                              { planningMode: true }
+                            );
+                          }}
+                        >
+                          <Sparkles size={13} style={{ marginRight: 6 }} /> Monthly Review
+                        </button>
+                        <button
+                          type="button"
+                          className="secondary"
+                          onClick={async () => {
+                            setShowToolsMenu(false);
+                            const selected = await open({
+                              multiple: false,
+                              filters: [{ name: "Training Ledger", extensions: ["txt", "md"] }],
+                            });
+                            if (typeof selected === "string" && selected) {
+                              try {
+                                const lines = await invoke<number>("import_training_ledger", { sourcePath: selected });
+                                setLedgerNotice(`Imported ledger (${lines} lines)`);
+                              } catch (err) {
+                                setLedgerNotice(`Import error: ${err instanceof Error ? err.message : String(err)}`);
+                              }
+                            }
+                          }}
+                        >
+                          <Upload size={13} style={{ marginRight: 6 }} /> Import Ledger
+                        </button>
+                        <button
+                          type="button"
+                          className="secondary"
+                          onClick={async () => {
+                            setShowToolsMenu(false);
+                            const target = await save({
+                              defaultPath: "ASPI_Training_Log.txt",
+                              filters: [{ name: "Training Ledger", extensions: ["txt", "md"] }],
+                            });
+                            if (target) {
+                              try {
+                                const lines = await invoke<number>("export_training_ledger", { targetPath: target });
+                                setLedgerNotice(`Exported ledger (${lines} lines)`);
+                              } catch (err) {
+                                setLedgerNotice(`Export error: ${err instanceof Error ? err.message : String(err)}`);
+                              }
+                            }
+                          }}
+                        >
+                          <Download size={13} style={{ marginRight: 6 }} /> Export Ledger
                         </button>
                       </div>
                     )}
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      <button className="secondary" disabled={busy} onClick={() => void handleStage1UploadFiles()}>
-                        <Upload size={13} style={{ marginRight: 5, verticalAlign: "middle" }} />
-                        Upload File(s)
-                      </button>
-                      <button
-                        className="primary"
-                        disabled={busy}
-                        onClick={() => void handleContinueToProfileSynthesis()}
-                      >
-                        {firstUseState.queued_intake_files.length > 0
-                          ? `Continue with ${firstUseState.queued_intake_files.length} file(s)`
-                          : "Continue without files"}
-                      </button>
-                    </div>
                   </div>
-                )}
-
-                {firstUseStage === "profile_approval" && (
-                  <div
-                    style={{
-                      padding: 12,
-                      borderRadius: 10,
-                      border: "1px solid var(--accent-border)",
-                      background: "var(--accent-soft-bg)",
-                      fontSize: 13,
-                    }}
-                  >
-                    <strong>Stage 2 · Initial Profile &amp; Guardrail Clarification</strong>
-                    <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                      Review your Coach&apos;s consolidated <code>COACH_PROFILE.md</code> proposal below (including HR-First Governor and Pace Floor discussion). Click{" "}
-                      <strong>Approve Initial Profile</strong> when ready to proceed to Garmin History Sync.
-                    </div>
-                  </div>
-                )}
-
-                {firstUseStage === "history_sync" && (
-                  <div
-                    id="stage-3-history-sync-card"
-                    style={{
-                      padding: 14,
-                      borderRadius: 10,
-                      border: "1px solid var(--accent-border)",
-                      background: "var(--accent-soft-bg)",
-                    }}
-                  >
-                    <strong>Stage 3 · Full Garmin History Sync &amp; Training Audit</strong>
-                    <p className="muted" style={{ fontSize: 13, margin: "6px 0 10px" }}>
-                      Your initial profile is approved. Sync your full Garmin history (plus 365-day wellness &amp; baseline calibration) to analyze your lifetime and yearly training blocks before generating your plan.
-                    </p>
-                    {syncProgressMsg && (
-                      <div className="pill amber" style={{ marginBottom: 10 }}>
-                        {syncProgressMsg}
-                      </div>
-                    )}
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      <button
-                        className="primary"
-                        disabled={busy}
-                        onClick={() => void handleRunHistorySyncStage(true)}
-                      >
-                        {busy ? "Syncing History…" : "Download Garmin History & Summarize"}
-                      </button>
-                      <button
-                        className="secondary"
-                        disabled={busy}
-                        onClick={() => void handleRunHistorySyncStage(false)}
-                      >
-                        Use Existing Local History
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {firstUseStage === "plan_approval" && (
-                  <div
-                    style={{
-                      padding: 14,
-                      borderRadius: 10,
-                      border: "1px solid var(--accent-border)",
-                      background: "var(--bg)",
-                    }}
-                  >
-                    <strong>Stage 4 · Confirm Block Structure &amp; Approve Training Plan</strong>
-                    {firstUseState.history_summary_markdown && (
-                      <div style={{ marginTop: 8, marginBottom: 10 }}>
-                        <MarkdownPreview markdown={firstUseState.history_summary_markdown} />
-                      </div>
-                    )}
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      <button
-                        className="primary"
-                        disabled={busy || state.engine_mode !== "gemini_api"}
-                        onClick={() =>
-                          void handleRequestConsolidatedPlan("3 weeks build + 1 week deload, polarized Z2 + 1 quality session")
-                        }
-                      >
-                        Keep This Block Structure
-                      </button>
-                      <button
-                        className="secondary"
-                        disabled={busy}
-                        onClick={() => {
-                          setChatInput("Before drafting my training plan, I'd like to adjust my block structure: ");
-                          chatInputRef.current?.focus();
-                        }}
-                      >
-                        Adjust Structure
-                      </button>
-                      <button
-                        className="secondary"
-                        disabled={busy}
-                        onClick={async () => {
-                          await invoke("advance_first_use_stage", { stage: "active" });
-                          await reload();
-                        }}
-                      >
-                        Mark Coach Active
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {coachError && (
-              <div className="pill red" style={{ marginBottom: 12, display: "block" }}>
-                {coachError}
-              </div>
-            )}
-
-            {messages.length === 0 && !isGuidedFirstUse && (() => {
-              const runnerChips = [
-                {
-                  tag: "Runner",
-                  label: "Analyze last run",
-                  prompt: "Analyze my latest run in detail, including splits, heart rate drift, and pacing.",
-                },
-                {
-                  tag: "Runner",
-                  label: "Today's readiness check",
-                  prompt: "Check today's gatekeeper readiness, recovery status, and recommended session.",
-                },
-                {
-                  tag: "Runner",
-                  label: "Audit aerobic decoupling & VT1",
-                  prompt: "Audit aerobic decoupling, cardiac drift, and VT1 ceiling compliance across my recent easy runs.",
-                },
-                {
-                  tag: "Runner",
-                  label: "Lifetime & 365d history",
-                  prompt: "Review my lifetime training overview and trailing 365-day block audit.",
-                },
-              ];
-              const hyroxChips = [
-                {
-                  tag: "HYROX",
-                  label: "Analyze compromised 1km run decay",
-                  prompt:
-                    "Analyze my latest HYROX / hybrid session's compromised 1km run decay and clean running efficiency.",
-                },
-                {
-                  tag: "HYROX",
-                  label: "Audit Run vs. Station split ratio",
-                  prompt:
-                    "Audit my Run vs. Station split ratio and Roxzone transitions from my latest HYROX sim.",
-                },
-                {
-                  tag: "HYROX",
-                  label: "Target weakest station session",
-                  prompt:
-                    "Design a targeted session for my weakest HYROX stations without compromising my aerobic running base.",
-                },
-                {
-                  tag: "HYROX",
-                  label: "Compare dual-benchmark 1km splits",
-                  prompt:
-                    "Compare my fresh 1km pace against compromised 1km race splits and estimate station fatigue cost.",
-                },
-              ];
-              const chips = hyroxEnabled ? [...hyroxChips, ...runnerChips] : runnerChips;
-              return (
-                <div className="starter-chips-grid" style={{ marginBottom: 12 }}>
-                  {chips.map((q) => (
-                    <button
-                      key={`${q.tag}-${q.label}`}
-                      type="button"
-                      className="starter-chip-btn"
-                      disabled={busy}
-                      onClick={() => setChatInput(q.prompt)}
-                    >
-                      <span className={`starter-chip-tag ${q.tag === "HYROX" ? "hyrox" : ""}`}>{q.tag}</span>
-                      <span>{q.label}</span>
-                    </button>
-                  ))}
                 </div>
-              );
-            })()}
-
-            {liveToolLabel && (
-              <div className="pill amber" style={{ marginBottom: 12 }}>
-                {liveToolLabel}
               </div>
-            )}
-
-            {(() => {
-              const pendingProposals = messages.flatMap((m) =>
-                (m.proposals ?? []).filter((p) => p.status === "pending_user_approval")
-              );
-              return (
-                <div className="chat-box">
-                  {pendingProposals.length > 0 && (
+            ) : (
+              <div className="coach-compact-header">
+                <div className="coach-compact-header-inner">
+                  <div className="model-pill-wrap">
                     <button
                       type="button"
-                      className="pending-jump-pill"
-                      onClick={() =>
-                        document
-                          .getElementById(`proposal-${pendingProposals[0].id}`)
-                          ?.scrollIntoView({ behavior: "smooth", block: "start" })
-                      }
+                      className="model-pill-btn header-nowrap"
+                      onClick={() => {
+                        setShowToolsMenu(false);
+                        setShowModelPopover((v) => !v);
+                      }}
                     >
-                      <ArrowUp size={13} />
-                      {pendingProposals.length === 1
-                        ? "1 Proposal Pending"
-                        : `${pendingProposals.length} Proposals Pending`}
+                      <span>
+                        {shortModelName(effectiveCoachModelId)} {thinkingShortLabel(effectiveCoachThinking)}
+                      </span>
+                      <ChevronDown size={13} />
                     </button>
-                  )}
-                  {messages.map((m, i) =>
-                    m.hiddenInUI ? (
-                      <div key={i} id={m.anchorId} className="stage-divider-pill">
-                        {m.stageLabel ?? "Guided Setup Step"}
-                      </div>
-                    ) : (
-                      <div key={i} id={m.anchorId} className={`bubble ${m.role}`}>
-                        {(m.isStage3Audit || m.anchorId === "stage-4-setup-complete") && m.text ? (
-                          <MarkdownPreview markdown={m.text} />
-                        ) : (
-                          <div>{m.text || (busy && m.role === "assistant" ? "Thinking…" : "")}</div>
-                        )}
-                        {m.isStage3Audit && firstUseStage !== "active" && (
-                          <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+                    {showModelPopover && (
+                      <div className="model-popover">
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                          <strong style={{ fontSize: 13 }}>Coach Tab Model</strong>
+                          {hasCoachOverride && (
                             <button
                               type="button"
-                              className="primary"
-                              disabled={busy || state.engine_mode !== "gemini_api"}
-                              onClick={() =>
-                                void handleRequestConsolidatedPlan(
-                                  "Keep historical block rhythm and progressive build/deload wave"
-                                )
-                              }
+                              className="secondary"
+                              style={{ padding: "3px 8px", fontSize: 11 }}
+                              onClick={async () => {
+                                await invoke("save_coach_model_override", {
+                                  modelId: null,
+                                  thinkingLevel: null,
+                                });
+                                await reload();
+                                setShowModelPopover(false);
+                              }}
                             >
-                              Keep This Block Structure
+                              Follow Global
                             </button>
+                          )}
+                        </div>
+                        <label className="muted" style={{ fontSize: 12 }}>Model</label>
+                        <select
+                          style={{ marginTop: 4, marginBottom: 8 }}
+                          value={modelSettings.coach_model_override_id ?? "__global__"}
+                          onChange={async (e) => {
+                            const val = e.target.value;
+                            await invoke("save_coach_model_override", {
+                              modelId: val === "__global__" ? null : val,
+                              thinkingLevel: modelSettings.coach_thinking_override,
+                            });
+                            await reload();
+                          }}
+                        >
+                          <option value="__global__">
+                            Follow Global ({shortModelName(modelSettings.global_model_id)})
+                          </option>
+                          {GEMINI_MODEL_OPTIONS.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                        <label className="muted" style={{ fontSize: 12 }}>Thinking Level</label>
+                        <select
+                          style={{ marginTop: 4, marginBottom: 8 }}
+                          value={modelSettings.coach_thinking_override ?? "__global__"}
+                          onChange={async (e) => {
+                            const val = e.target.value;
+                            await invoke("save_coach_model_override", {
+                              modelId: modelSettings.coach_model_override_id,
+                              thinkingLevel: val === "__global__" ? null : val,
+                            });
+                            await reload();
+                          }}
+                        >
+                          <option value="__global__">
+                            Follow Global ({thinkingLabel(modelSettings.global_thinking_level)})
+                          </option>
+                          <option value="LOW">Low</option>
+                          <option value="MEDIUM">Medium</option>
+                          <option value="HIGH">High</option>
+                        </select>
+                        <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                          <button
+                            type="button"
+                            className="primary"
+                            style={{ padding: "5px 10px", fontSize: 12 }}
+                            onClick={() => setShowModelPopover(false)}
+                          >
+                            Done
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="coach-header-actions">
+                    <button
+                      type="button"
+                      className="secondary coach-icon-btn"
+                      aria-label="New Chat"
+                      title="New Chat"
+                      disabled={busy || messages.length === 0}
+                      onClick={() => {
+                        setMessages([]);
+                        setLastTurnPromptTokens(0);
+                        setLastTurnCachedTokens(0);
+                        setThreadPromptTokens(0);
+                      }}
+                    >
+                      <SquarePen size={16} />
+                    </button>
+                    <div className="tools-menu-wrap">
+                      <button
+                        type="button"
+                        className="secondary coach-icon-btn"
+                        aria-label="Coach Menu"
+                        title="Coach Menu"
+                        onClick={() => {
+                          setShowModelPopover(false);
+                          setShowToolsMenu((v) => !v);
+                        }}
+                      >
+                        <MoreHorizontal size={17} />
+                      </button>
+                      {showToolsMenu && (
+                        <div className="tools-popover">
+                          <button
+                            type="button"
+                            className="secondary"
+                            onClick={() => {
+                              setShowToolsMenu(false);
+                              void handleCopyPacket();
+                            }}
+                          >
+                            {copiedPacket ? (
+                              <Check size={13} style={{ marginRight: 6 }} />
+                            ) : (
+                              <Clipboard size={13} style={{ marginRight: 6 }} />
+                            )}
+                            {copiedPacket ? "Copied Packet" : "Copy Coach Packet"}
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary"
+                            disabled={busy}
+                            onClick={() => {
+                              setShowToolsMenu(false);
+                              void sendPrompt(
+                                "Run a weekly training block review across my last 7 days: mileage, readiness compliance, aerobic decoupling, shoe rotation, and recommended adjustments.",
+                                { planningMode: true }
+                              );
+                            }}
+                          >
+                            <Sparkles size={13} style={{ marginRight: 6 }} /> Weekly Review
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary"
+                            disabled={busy}
+                            onClick={() => {
+                              setShowToolsMenu(false);
+                              void sendPrompt(
+                                "Run a monthly training block audit across my trailing 28–30 days: volume progression, VT1 ceiling adherence, fatigue trends, and next mesocycle recommendations.",
+                                { planningMode: true }
+                              );
+                            }}
+                          >
+                            <Sparkles size={13} style={{ marginRight: 6 }} /> Monthly Review
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary"
+                            disabled={busy}
+                            onClick={() => {
+                              setShowToolsMenu(false);
+                              void handleStage1UploadFiles();
+                            }}
+                          >
+                            <Paperclip size={13} style={{ marginRight: 6 }} /> Attach File…
+                            {firstUseState.queued_intake_files.length > 0
+                              ? ` (${firstUseState.queued_intake_files.length})`
+                              : ""}
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary"
+                            onClick={async () => {
+                              setShowToolsMenu(false);
+                              const selected = await open({
+                                multiple: false,
+                                filters: [{ name: "Training Ledger", extensions: ["txt", "md"] }],
+                              });
+                              if (typeof selected === "string" && selected) {
+                                try {
+                                  const lines = await invoke<number>("import_training_ledger", { sourcePath: selected });
+                                  setLedgerNotice(`Imported ledger (${lines} lines)`);
+                                } catch (err) {
+                                  setLedgerNotice(`Import error: ${err instanceof Error ? err.message : String(err)}`);
+                                }
+                              }
+                            }}
+                          >
+                            <Upload size={13} style={{ marginRight: 6 }} /> Import Ledger
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary"
+                            onClick={async () => {
+                              setShowToolsMenu(false);
+                              const target = await save({
+                                defaultPath: "ASPI_Training_Log.txt",
+                                filters: [{ name: "Training Ledger", extensions: ["txt", "md"] }],
+                              });
+                              if (target) {
+                                try {
+                                  const lines = await invoke<number>("export_training_ledger", { targetPath: target });
+                                  setLedgerNotice(`Exported ledger (${lines} lines)`);
+                                } catch (err) {
+                                  setLedgerNotice(`Export error: ${err instanceof Error ? err.message : String(err)}`);
+                                }
+                              }
+                            }}
+                          >
+                            <Download size={13} style={{ marginRight: 6 }} /> Export Ledger
+                          </button>
+                          <div className="tools-popover-usage">
+                            {lastTurnPromptTokens > 0 ? (
+                              <>
+                                <span
+                                  style={
+                                    lastTurnPromptTokens >= 45_000
+                                      ? { color: "var(--amber)", fontWeight: 600 }
+                                      : undefined
+                                  }
+                                >
+                                  {formatCompactTokenCount(lastTurnPromptTokens)} tok
+                                  {lastTurnCachedTokens > 0
+                                    ? ` · ${Math.round((lastTurnCachedTokens / lastTurnPromptTokens) * 100)}% cached`
+                                    : ""}
+                                </span>
+                                <span className="muted">
+                                  Thread: {formatCompactTokenCount(threadPromptTokens)} tok
+                                </span>
+                              </>
+                            ) : (
+                              <span className="muted">
+                                {state.engine_mode === "gemini_api"
+                                  ? "Gemini API · No tokens used yet"
+                                  : "Clipboard Packet Mode"}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="coach-transcript">
+              <div className="coach-transcript-inner">
+                {layoutTier !== "expanded" && ledgerNotice && (
+                  <div className="pill" style={{ marginBottom: 10 }}>
+                    {ledgerNotice}
+                  </div>
+                )}
+
+                {justCompletedGuidedSetup && !isGuidedFirstUse && (
+                  <div
+                    className="pill green"
+                    style={{ marginBottom: 12, display: "inline-flex", alignItems: "center", gap: 6 }}
+                  >
+                    <Check size={13} /> Setup Complete ✓
+                  </div>
+                )}
+
+                {isGuidedFirstUse && (
+                  <div style={{ marginBottom: 14 }}>
+                    <div className="stage-stepper">
+                      {stageSteps.map((s, idx) => (
+                        <div
+                          key={s.id}
+                          className={`stage-step ${
+                            idx === currentStageIdx ? "active" : idx < currentStageIdx ? "done" : ""
+                          }`}
+                        >
+                          {s.label}
+                        </div>
+                      ))}
+                    </div>
+
+                    {firstUseStage === "intake" && (
+                      <div
+                        style={{
+                          padding: 14,
+                          borderRadius: 10,
+                          border: "1px solid var(--accent-border)",
+                          background: "var(--accent-soft-bg)",
+                        }}
+                      >
+                        <strong>Stage 1 · Optional Intake Files Before Setup</strong>
+                        <p className="muted" style={{ fontSize: 13, margin: "6px 0 10px" }}>
+                          Before we build your initial athlete profile, would you like to upload any relevant files — such as a
+                          lab stress test (<code>.pdf</code>), a Garmin stress/lactate test (<code>.fit</code>), or medical notes?
+                        </p>
+                        {firstUseState.queued_intake_files.length > 0 && (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
+                            {firstUseState.queued_intake_files.map((f) => (
+                              <div
+                                key={f.id}
+                                style={{
+                                  display: "flex",
+                                  justifyContent: "space-between",
+                                  alignItems: "center",
+                                  padding: "6px 10px",
+                                  borderRadius: 6,
+                                  background: "var(--card)",
+                                  border: "1px solid var(--border)",
+                                  fontSize: 12,
+                                }}
+                              >
+                                <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                  <FileText size={13} />
+                                  <strong>{f.file_name}</strong>
+                                  <span className="muted">({f.kind})</span>
+                                </span>
+                                <button
+                                  type="button"
+                                  className="secondary"
+                                  style={{ padding: "3px 8px", fontSize: 11 }}
+                                  disabled={busy}
+                                  onClick={() => void handleRemoveQueuedFile(f.id)}
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {state.engine_mode !== "gemini_api" && (
+                          <div
+                            style={{
+                              padding: 10,
+                              borderRadius: 8,
+                              border: "1px solid var(--border)",
+                              background: "var(--card)",
+                              marginBottom: 10,
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              gap: 10,
+                              flexWrap: "wrap",
+                              fontSize: 12.5,
+                            }}
+                          >
+                            <span className="muted">
+                              Gemini API key not configured. Add your key in Settings to synthesize your profile with AI, or continue with a local baseline profile.
+                            </span>
                             <button
                               type="button"
                               className="secondary"
                               disabled={busy}
-                              onClick={() => {
-                                setChatInput(
-                                  "Before drafting my training plan, I'd like to adjust my block structure: "
-                                );
-                                chatInputRef.current?.focus();
-                              }}
+                              onClick={() => setTab("settings")}
                             >
-                              Adjust Structure
+                              Configure Gemini Key
                             </button>
                           </div>
                         )}
-                        {m.proposals?.map((p) => {
-                          const approveLabel =
-                            p.target_file === "COACH_PROFILE.md" && firstUseStage === "profile_approval"
-                              ? "Approve Initial Profile"
-                              : p.target_file === "TRAINING_PLAN.md" && firstUseStage === "plan_approval"
-                              ? "Approve Training Plan"
-                              : "Approve & Apply";
-                          const isPending = p.status === "pending_user_approval";
-                          const diffOpen = Boolean(expandedDiffIds[p.id]);
-                          const renderActionButtons = () =>
-                            isPending ? (
-                              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                          <button className="secondary" disabled={busy} onClick={() => void handleStage1UploadFiles()}>
+                            <Upload size={13} style={{ marginRight: 5, verticalAlign: "middle" }} />
+                            Upload File(s)
+                          </button>
+                          <button
+                            className="primary"
+                            disabled={busy}
+                            onClick={() => void handleContinueToProfileSynthesis()}
+                          >
+                            {firstUseState.queued_intake_files.length > 0
+                              ? `Continue with ${firstUseState.queued_intake_files.length} file(s)`
+                              : "Continue without files"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {firstUseStage === "profile_approval" && (
+                      <div
+                        style={{
+                          padding: 12,
+                          borderRadius: 10,
+                          border: "1px solid var(--accent-border)",
+                          background: "var(--accent-soft-bg)",
+                          fontSize: 13,
+                        }}
+                      >
+                        <strong>Stage 2 · Initial Profile &amp; Guardrail Clarification</strong>
+                        <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                          Review your Coach&apos;s consolidated <code>COACH_PROFILE.md</code> proposal below (including HR-First Governor and Pace Floor discussion). Click{" "}
+                          <strong>Approve Initial Profile</strong> when ready to proceed to Garmin History Sync.
+                        </div>
+                      </div>
+                    )}
+
+                    {firstUseStage === "history_sync" && (
+                      <div
+                        id="stage-3-history-sync-card"
+                        style={{
+                          padding: 14,
+                          borderRadius: 10,
+                          border: "1px solid var(--accent-border)",
+                          background: "var(--accent-soft-bg)",
+                        }}
+                      >
+                        <strong>Stage 3 · Full Garmin History Sync &amp; Training Audit</strong>
+                        <p className="muted" style={{ fontSize: 13, margin: "6px 0 10px" }}>
+                          Your initial profile is approved. Sync your full Garmin history (plus 365-day wellness &amp; baseline calibration) to analyze your lifetime and yearly training blocks before generating your plan.
+                        </p>
+                        {syncProgressMsg && (
+                          <div className="pill amber" style={{ marginBottom: 10 }}>
+                            {syncProgressMsg}
+                          </div>
+                        )}
+                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                          <button
+                            className="primary"
+                            disabled={busy}
+                            onClick={() => void handleRunHistorySyncStage(true)}
+                          >
+                            {busy ? "Syncing History…" : "Download Garmin History & Summarize"}
+                          </button>
+                          <button
+                            className="secondary"
+                            disabled={busy}
+                            onClick={() => void handleRunHistorySyncStage(false)}
+                          >
+                            Use Existing Local History
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {firstUseStage === "plan_approval" && (
+                      <div
+                        style={{
+                          padding: 14,
+                          borderRadius: 10,
+                          border: "1px solid var(--accent-border)",
+                          background: "var(--bg)",
+                        }}
+                      >
+                        <strong>Stage 4 · Confirm Block Structure &amp; Approve Training Plan</strong>
+                        {firstUseState.history_summary_markdown && (
+                          <div style={{ marginTop: 8, marginBottom: 10 }}>
+                            <MarkdownPreview markdown={firstUseState.history_summary_markdown} />
+                          </div>
+                        )}
+                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                          <button
+                            className="primary"
+                            disabled={busy || state.engine_mode !== "gemini_api"}
+                            onClick={() =>
+                              void handleRequestConsolidatedPlan("3 weeks build + 1 week deload, polarized Z2 + 1 quality session")
+                            }
+                          >
+                            Keep This Block Structure
+                          </button>
+                          <button
+                            className="secondary"
+                            disabled={busy}
+                            onClick={() => {
+                              setChatInput("Before drafting my training plan, I'd like to adjust my block structure: ");
+                              chatInputRef.current?.focus();
+                            }}
+                          >
+                            Adjust Structure
+                          </button>
+                          <button
+                            className="secondary"
+                            disabled={busy}
+                            onClick={async () => {
+                              await invoke("advance_first_use_stage", { stage: "active" });
+                              await reload();
+                            }}
+                          >
+                            Mark Coach Active
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {coachError && (
+                  <div className="pill red" style={{ marginBottom: 12, display: "block" }}>
+                    {coachError}
+                  </div>
+                )}
+
+                {layoutTier === "expanded" && messages.length === 0 && !isGuidedFirstUse && (() => {
+                  const runnerChips = [
+                    {
+                      tag: "Runner",
+                      label: "Analyze last run",
+                      prompt: "Analyze my latest run in detail, including splits, heart rate drift, and pacing.",
+                    },
+                    {
+                      tag: "Runner",
+                      label: "Today's readiness check",
+                      prompt: "Check today's gatekeeper readiness, recovery status, and recommended session.",
+                    },
+                    {
+                      tag: "Runner",
+                      label: "Audit aerobic decoupling & VT1",
+                      prompt: "Audit aerobic decoupling, cardiac drift, and VT1 ceiling compliance across my recent easy runs.",
+                    },
+                    {
+                      tag: "Runner",
+                      label: "Lifetime & 365d history",
+                      prompt: "Review my lifetime training overview and trailing 365-day block audit.",
+                    },
+                  ];
+                  const hyroxChips = [
+                    {
+                      tag: "HYROX",
+                      label: "Analyze compromised 1km run decay",
+                      prompt:
+                        "Analyze my latest HYROX / hybrid session's compromised 1km run decay and clean running efficiency.",
+                    },
+                    {
+                      tag: "HYROX",
+                      label: "Audit Run vs. Station split ratio",
+                      prompt:
+                        "Audit my Run vs. Station split ratio and Roxzone transitions from my latest HYROX sim.",
+                    },
+                    {
+                      tag: "HYROX",
+                      label: "Target weakest station session",
+                      prompt:
+                        "Design a targeted session for my weakest HYROX stations without compromising my aerobic running base.",
+                    },
+                    {
+                      tag: "HYROX",
+                      label: "Compare dual-benchmark 1km splits",
+                      prompt:
+                        "Compare my fresh 1km pace against compromised 1km race splits and estimate station fatigue cost.",
+                    },
+                  ];
+                  const chips = hyroxEnabled ? [...hyroxChips, ...runnerChips] : runnerChips;
+                  return (
+                    <div className="starter-chips-grid" style={{ marginBottom: 12 }}>
+                      {chips.map((q) => (
+                        <button
+                          key={`${q.tag}-${q.label}`}
+                          type="button"
+                          className="starter-chip-btn"
+                          disabled={busy}
+                          onClick={() => setChatInput(q.prompt)}
+                        >
+                          <span className={`starter-chip-tag ${q.tag === "HYROX" ? "hyrox" : ""}`}>{q.tag}</span>
+                          <span>{q.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  );
+                })()}
+
+                {liveToolLabel && (
+                  <div className="pill amber" style={{ marginBottom: 12 }}>
+                    {liveToolLabel}
+                  </div>
+                )}
+
+                {(() => {
+                  const pendingProposals = messages.flatMap((m) =>
+                    (m.proposals ?? []).filter((p) => p.status === "pending_user_approval")
+                  );
+                  return (
+                    <div className="chat-box">
+                      {pendingProposals.length > 0 && (
+                        <button
+                          type="button"
+                          className="pending-jump-pill"
+                          onClick={() =>
+                            document
+                              .getElementById(`proposal-${pendingProposals[0].id}`)
+                              ?.scrollIntoView({ behavior: "smooth", block: "start" })
+                          }
+                        >
+                          <ArrowUp size={13} />
+                          {pendingProposals.length === 1
+                            ? "1 Proposal Pending"
+                            : `${pendingProposals.length} Proposals Pending`}
+                        </button>
+                      )}
+                      {messages.map((m, i) =>
+                        m.hiddenInUI ? (
+                          <div key={i} id={m.anchorId} className="stage-divider-pill">
+                            {m.stageLabel ?? "Guided Setup Step"}
+                          </div>
+                        ) : (
+                          <div key={i} id={m.anchorId} className={`bubble ${m.role}`}>
+                            {(m.isStage3Audit || m.anchorId === "stage-4-setup-complete") && m.text ? (
+                              <MarkdownPreview markdown={m.text} />
+                            ) : (
+                              <div>{m.text || (busy && m.role === "assistant" ? "Thinking…" : "")}</div>
+                            )}
+                            {m.isStage3Audit && firstUseStage !== "active" && (
+                              <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
                                 <button
                                   type="button"
                                   className="primary"
-                                  onClick={() => void handleProposalDecision(i, p.id, true)}
+                                  disabled={busy || state.engine_mode !== "gemini_api"}
+                                  onClick={() =>
+                                    void handleRequestConsolidatedPlan(
+                                      "Keep historical block rhythm and progressive build/deload wave"
+                                    )
+                                  }
                                 >
-                                  {approveLabel}
+                                  Keep This Block Structure
                                 </button>
                                 <button
                                   type="button"
                                   className="secondary"
-                                  onClick={() => void handleProposalDecision(i, p.id, false)}
+                                  disabled={busy}
+                                  onClick={() => {
+                                    setChatInput(
+                                      "Before drafting my training plan, I'd like to adjust my block structure: "
+                                    );
+                                    chatInputRef.current?.focus();
+                                  }}
                                 >
-                                  Reject / Request Changes
+                                  Adjust Structure
                                 </button>
                               </div>
-                            ) : null;
-                          return (
-                            <div key={p.id} id={`proposal-${p.id}`} className="proposal-card">
-                              <div className="proposal-header" style={{ flexWrap: "wrap", gap: 10 }}>
-                                <div>
-                                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                                    <div className="proposal-title">{p.target_file}</div>
-                                    <span className={`pill ${p.status === "applied" ? "green" : p.status === "dismissed" ? "" : "accent"}`}>
-                                      {isPending ? "Pending Approval" : p.status}
-                                    </span>
+                            )}
+                            {m.proposals?.map((p) => {
+                              const approveLabel =
+                                p.target_file === "COACH_PROFILE.md" && firstUseStage === "profile_approval"
+                                  ? "Approve Initial Profile"
+                                  : p.target_file === "TRAINING_PLAN.md" && firstUseStage === "plan_approval"
+                                  ? "Approve Training Plan"
+                                  : "Approve & Apply";
+                              const isPending = p.status === "pending_user_approval";
+                              const diffOpen = Boolean(expandedDiffIds[p.id]);
+                              const renderActionButtons = () =>
+                                isPending ? (
+                                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                                    <button
+                                      type="button"
+                                      className="primary"
+                                      onClick={() => void handleProposalDecision(i, p.id, true)}
+                                    >
+                                      {approveLabel}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="secondary"
+                                      onClick={() => void handleProposalDecision(i, p.id, false)}
+                                    >
+                                      Reject / Request Changes
+                                    </button>
                                   </div>
-                                  <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>
-                                    {p.reason}
+                                ) : null;
+                              return (
+                                <div key={p.id} id={`proposal-${p.id}`} className="proposal-card">
+                                  <div className="proposal-header" style={{ flexWrap: "wrap", gap: 10 }}>
+                                    <div>
+                                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                                        <div className="proposal-title">{p.target_file}</div>
+                                        <span className={`pill ${p.status === "applied" ? "green" : p.status === "dismissed" ? "" : "accent"}`}>
+                                          {isPending ? "Pending Approval" : p.status}
+                                        </span>
+                                      </div>
+                                      <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>
+                                        {p.reason}
+                                      </div>
+                                    </div>
+                                    <div className="proposal-header-actions">{renderActionButtons()}</div>
+                                  </div>
+                                  {p.expires_on && (
+                                    <div className="muted" style={{ marginBottom: 8 }}>
+                                      Expires: {p.expires_on}
+                                    </div>
+                                  )}
+                                  <MarkdownPreview markdown={p.updated_section_markdown || p.diff_preview} />
+                                  <div className="proposal-footer">
+                                    {layoutTier === "compact" ? (
+                                      <div className="proposal-footer-stacked">
+                                        {isPending && (
+                                          <button
+                                            type="button"
+                                            className="primary proposal-btn-approve"
+                                            onClick={() => void handleProposalDecision(i, p.id, true)}
+                                          >
+                                            {approveLabel}
+                                          </button>
+                                        )}
+                                        <div className={`proposal-secondary-row ${isPending ? "" : "single-col"}`}>
+                                          {isPending && (
+                                            <button
+                                              type="button"
+                                              className="secondary"
+                                              onClick={() => void handleProposalDecision(i, p.id, false)}
+                                            >
+                                              Reject / Request Changes
+                                            </button>
+                                          )}
+                                          <button
+                                            type="button"
+                                            aria-expanded={diffOpen}
+                                            className="secondary"
+                                            onClick={() =>
+                                              setExpandedDiffIds((prev) => ({
+                                                ...prev,
+                                                [p.id]: !prev[p.id],
+                                              }))
+                                            }
+                                          >
+                                            {diffOpen ? "▾ View Raw Diff" : "▸ View Raw Diff"}
+                                          </button>
+                                        </div>
+                                      </div>
+                                    ) : (
+                                      <div className="proposal-footer-bar">
+                                        <button
+                                          type="button"
+                                          aria-expanded={diffOpen}
+                                          className="secondary"
+                                          style={{ fontSize: 12, padding: "4px 10px" }}
+                                          onClick={() =>
+                                            setExpandedDiffIds((prev) => ({
+                                              ...prev,
+                                              [p.id]: !prev[p.id],
+                                            }))
+                                          }
+                                        >
+                                          {diffOpen ? "▾ View Raw Diff" : "▸ View Raw Diff"}
+                                        </button>
+                                        {renderActionButtons()}
+                                      </div>
+                                    )}
+                                    {diffOpen && <pre className="raw-diff-pre">{p.diff_preview}</pre>}
                                   </div>
                                 </div>
-                                {renderActionButtons()}
-                              </div>
-                              {p.expires_on && (
-                                <div className="muted" style={{ marginBottom: 8 }}>
-                                  Expires: {p.expires_on}
-                                </div>
-                              )}
-                              <MarkdownPreview markdown={p.updated_section_markdown || p.diff_preview} />
-                              <div className="proposal-footer">
-                                <div className="proposal-footer-bar">
-                                  <button
-                                    type="button"
-                                    aria-expanded={diffOpen}
-                                    className="secondary"
-                                    style={{ fontSize: 12, padding: "4px 10px" }}
-                                    onClick={() =>
-                                      setExpandedDiffIds((prev) => ({
-                                        ...prev,
-                                        [p.id]: !prev[p.id],
-                                      }))
-                                    }
-                                  >
-                                    {diffOpen ? "▾ View Raw Diff" : "▸ View Raw Diff"}
-                                  </button>
-                                  {renderActionButtons()}
-                                </div>
-                                {diffOpen && <pre className="raw-diff-pre">{p.diff_preview}</pre>}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )
-                  )}
-                </div>
-              );
-            })()}
+                              );
+                            })}
+                          </div>
+                        )
+                      )}
+                    </div>
+                  );
+                })()}
+              </div>
+            </div>
 
-            <div style={{ display: "flex", gap: 10, marginTop: 14 }}>
-              <input
-                ref={chatInputRef}
-                placeholder="Ask your coach…"
-                value={chatInput}
-                onChange={(e) => setChatInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void handleSendCoach();
-                }}
-              />
-              <button className="primary" disabled={busy} onClick={handleSendCoach}>
-                Send
-              </button>
+            <div className="coach-bottom-dock">
+              {layoutTier !== "expanded" && messages.length === 0 && !isGuidedFirstUse && (() => {
+                const runnerChips = [
+                  {
+                    tag: "Runner",
+                    label: "Analyze last run",
+                    prompt: "Analyze my latest run in detail, including splits, heart rate drift, and pacing.",
+                  },
+                  {
+                    tag: "Runner",
+                    label: "Today's readiness",
+                    prompt: "Check today's gatekeeper readiness, recovery status, and recommended session.",
+                  },
+                  {
+                    tag: "Runner",
+                    label: "Decoupling & VT1",
+                    prompt: "Audit aerobic decoupling, cardiac drift, and VT1 ceiling compliance across my recent easy runs.",
+                  },
+                  {
+                    tag: "Runner",
+                    label: "Lifetime & 365d",
+                    prompt: "Review my lifetime training overview and trailing 365-day block audit.",
+                  },
+                ];
+                const hyroxChips = [
+                  {
+                    tag: "HYROX",
+                    label: "Compromised 1km decay",
+                    prompt:
+                      "Analyze my latest HYROX / hybrid session's compromised 1km run decay and clean running efficiency.",
+                  },
+                  {
+                    tag: "HYROX",
+                    label: "Run vs. Station ratio",
+                    prompt:
+                      "Audit my Run vs. Station split ratio and Roxzone transitions from my latest HYROX sim.",
+                  },
+                  {
+                    tag: "HYROX",
+                    label: "Weakest station session",
+                    prompt:
+                      "Design a targeted session for my weakest HYROX stations without compromising my aerobic running base.",
+                  },
+                  {
+                    tag: "HYROX",
+                    label: "Dual-benchmark 1km",
+                    prompt:
+                      "Compare my fresh 1km pace against compromised 1km race splits and estimate station fatigue cost.",
+                  },
+                ];
+                const chips = hyroxEnabled ? [...hyroxChips, ...runnerChips] : runnerChips;
+                return (
+                  <div className="coach-quick-strip">
+                    <div className="coach-quick-strip-inner">
+                      {chips.map((q) => (
+                        <button
+                          key={`${q.tag}-${q.label}`}
+                          type="button"
+                          className="starter-chip-btn"
+                          disabled={busy}
+                          onClick={() => setChatInput(q.prompt)}
+                        >
+                          {(layoutTier !== "compact" || q.tag === "HYROX") && (
+                            <span className={`starter-chip-tag ${q.tag === "HYROX" ? "hyrox" : ""}`}>{q.tag}</span>
+                          )}
+                          <span>{q.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {layoutTier !== "expanded" && !isGuidedFirstUse && firstUseState.queued_intake_files.length > 0 && (
+                <div className="coach-attachments-strip">
+                  <div className="coach-attachments-strip-inner">
+                    {firstUseState.queued_intake_files.map((f) => (
+                      <span key={f.id} className="pill" style={{ fontSize: 11.5 }}>
+                        <FileText size={11} />
+                        <span>{f.file_name}</span>
+                        <button
+                          type="button"
+                          aria-label={`Remove ${f.file_name}`}
+                          style={{
+                            border: "none",
+                            background: "transparent",
+                            color: "inherit",
+                            cursor: "pointer",
+                            padding: 0,
+                            display: "inline-flex",
+                          }}
+                          onClick={() => void handleRemoveQueuedFile(f.id)}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {layoutTier === "expanded" ? (
+                <div style={{ display: "flex", gap: 10, marginTop: 14 }}>
+                  <input
+                    ref={chatInputRef}
+                    placeholder="Ask your coach…"
+                    value={chatInput}
+                    onChange={(e) => setChatInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void handleSendCoach();
+                    }}
+                  />
+                  <button className="primary" disabled={busy} onClick={handleSendCoach}>
+                    Send
+                  </button>
+                </div>
+              ) : (
+                <div className="coach-composer">
+                  <div className="coach-composer-inner">
+                    <button
+                      type="button"
+                      className="secondary coach-attach-btn"
+                      aria-label="Attach file"
+                      title="Attach file"
+                      disabled={busy}
+                      onClick={() => void handleStage1UploadFiles()}
+                    >
+                      <Paperclip size={18} />
+                    </button>
+                    <input
+                      ref={chatInputRef}
+                      className="coach-composer-input"
+                      placeholder="Ask your coach..."
+                      value={chatInput}
+                      onChange={(e) => setChatInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !busy && chatInput.trim()) void handleSendCoach();
+                      }}
+                    />
+                    {busy ? (
+                      <button
+                        type="button"
+                        className="primary coach-send-btn"
+                        aria-label="Stop"
+                        title="Stop response"
+                        onClick={handleStopCoach}
+                      >
+                        <Square size={14} fill="currentColor" />
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="primary coach-send-btn"
+                        aria-label="Send"
+                        title="Send"
+                        disabled={!chatInput.trim()}
+                        onClick={handleSendCoach}
+                      >
+                        <ArrowUp size={18} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}
 
         {tab === "settings" && (
-          <>
+          <div className="settings-cards-grid">
             <div className="card">
               <div className="card-header" style={{ marginBottom: 8 }}>
                 <div>
                   <h3 style={{ margin: 0 }}>Appearance</h3>
                   <div className="muted" style={{ fontSize: 12.5 }}>
-                    Matches Windows light or dark mode by default, or pins a theme.
+                    Matches system light or dark mode by default, or pins a theme.
                   </div>
                 </div>
                 <div className="theme-segmented" role="radiogroup" aria-label="Theme mode">
@@ -3425,7 +4427,7 @@ export default function App() {
 
             <div className="card">
               <h3>Execution Mode</h3>
-              <div style={{ display: "flex", gap: 10, marginBottom: 10 }}>
+              <div style={{ display: "flex", gap: 10, marginBottom: 10, flexWrap: "wrap" }}>
                 {(["self_contained", "external_server"] as ExecutionMode[]).map((mode) => (
                   <button
                     key={mode}
@@ -3435,36 +4437,46 @@ export default function App() {
                       await reload();
                     }}
                   >
-                    {mode === "self_contained" ? "Self-Contained (On-PC)" : "External Server"}
+                    {mode === "self_contained"
+                      ? isMobilePlatform
+                        ? "Self-Contained (On-Device)"
+                        : "Self-Contained (On-PC)"
+                      : "External Server"}
                   </button>
                 ))}
               </div>
-              <div className="muted">Shared directory: {state.shared_dir}</div>
-              <div style={{ display: "flex", gap: 10, marginTop: 10 }}>
-                <button
-                  className="secondary"
-                  onClick={async () => {
-                    const selected = await open({ directory: true, multiple: false });
-                    if (typeof selected === "string") {
-                      await invoke("set_custom_shared_dir", { path: selected });
-                      await reload();
-                    }
-                  }}
-                >
-                  Choose Custom Folder…
-                </button>
-                {state.settings.custom_shared_coach_directory_path && (
-                  <button
-                    className="secondary"
-                    onClick={async () => {
-                      await invoke("set_custom_shared_dir", { path: null });
-                      await reload();
-                    }}
-                  >
-                    Reset to Default
-                  </button>
-                )}
-              </div>
+              {isMobilePlatform ? (
+                <div className="muted">Managed app storage (synced via Google Drive)</div>
+              ) : (
+                <>
+                  <div className="muted">Shared directory: {state.shared_dir}</div>
+                  <div style={{ display: "flex", gap: 10, marginTop: 10 }}>
+                    <button
+                      className="secondary"
+                      onClick={async () => {
+                        const selected = await open({ directory: true, multiple: false });
+                        if (typeof selected === "string") {
+                          await invoke("set_custom_shared_dir", { path: selected });
+                          await reload();
+                        }
+                      }}
+                    >
+                      Choose Custom Folder…
+                    </button>
+                    {state.settings.custom_shared_coach_directory_path && (
+                      <button
+                        className="secondary"
+                        onClick={async () => {
+                          await invoke("set_custom_shared_dir", { path: null });
+                          await reload();
+                        }}
+                      >
+                        Reset to Default
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
 
             <div className="card">
@@ -3476,7 +4488,7 @@ export default function App() {
                   </div>
                 </div>
                 <span
-                  className={`pill ${cloudSyncStatus?.connected ? "pill-green" : ""}`}
+                  className={`pill ${cloudSyncStatus?.connected ? "green" : ""}`}
                   style={
                     cloudSyncStatus?.connected
                       ? undefined
@@ -3495,7 +4507,7 @@ export default function App() {
 
               {cloudSyncStatus?.last_report && !cloudSyncStatus.last_report.error && (
                 <div style={{ marginBottom: 10 }}>
-                  <span className="pill pill-green" style={{ fontFamily: "monospace", fontSize: 12 }}>
+                  <span className="pill green" style={{ fontFamily: "monospace", fontSize: 12 }}>
                     {cloudSyncStatus.last_report.pushed.length} pushed ·{" "}
                     {cloudSyncStatus.last_report.pulled.length} pulled ·{" "}
                     {cloudSyncStatus.last_report.equal.length} equal
@@ -3515,6 +4527,46 @@ export default function App() {
                 </div>
               )}
 
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  fontSize: 13,
+                  marginBottom: 12,
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  style={{ width: "auto" }}
+                  checked={cloudSyncStatus?.sync_api_keys ?? true}
+                  disabled={cloudSyncBusy}
+                  onChange={async (e) => {
+                    const enabled = e.target.checked;
+                    setCloudSyncBusy(true);
+                    setCloudSyncError(null);
+                    setCloudSyncActionMsg(null);
+                    try {
+                      const nextStatus = await invoke<CloudSyncStatus>("set_cloud_sync_api_keys", {
+                        enabled,
+                      });
+                      setCloudSyncStatus(nextStatus);
+                      setCloudSyncActionMsg(
+                        enabled
+                          ? "Garmin & Gemini API key sync enabled."
+                          : "Garmin & Gemini API key sync disabled."
+                      );
+                    } catch (err) {
+                      setCloudSyncError(err instanceof Error ? err.message : String(err));
+                    } finally {
+                      setCloudSyncBusy(false);
+                    }
+                  }}
+                />
+                <span>Sync Garmin &amp; Gemini API keys across devices</span>
+              </label>
+
               <details style={{ marginBottom: 12 }}>
                 <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: 13 }}>
                   Advanced · Custom OAuth Client (Optional)
@@ -3532,7 +4584,7 @@ export default function App() {
                       }}
                     />
                   </div>
-                  {!isMobileViewport && (
+                  {!isMobilePlatform && (
                     <div>
                       <label className="muted" style={{ fontSize: 12 }}>Client Secret (Desktop)</label>
                       <input
@@ -3550,7 +4602,7 @@ export default function App() {
                       />
                     </div>
                   )}
-                  <div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                     <button
                       type="button"
                       className="secondary"
@@ -3562,7 +4614,7 @@ export default function App() {
                         try {
                           const nextStatus = await invoke<CloudSyncStatus>("save_google_drive_client_config", {
                             clientId: googleClientIdInput.trim(),
-                            clientSecret: isMobileViewport
+                            clientSecret: isMobilePlatform
                               ? null
                               : googleClientSecretInput.trim()
                               ? googleClientSecretInput.trim()
@@ -3580,47 +4632,35 @@ export default function App() {
                     >
                       Save Client Config
                     </button>
+                    {cloudSyncStatus?.connected && (
+                      <button
+                        type="button"
+                        className="secondary"
+                        disabled={cloudSyncBusy || (!googleClientIdInput.trim() && !cloudSyncStatus?.has_client_id)}
+                        onClick={() => void handleGoogleDriveSignIn()}
+                      >
+                        {cloudSyncBusy ? "Working…" : "Reconnect Account"}
+                      </button>
+                    )}
                   </div>
                 </div>
               </details>
 
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <button
-                  type="button"
-                  className="primary"
-                  disabled={cloudSyncBusy || (!googleClientIdInput.trim() && !cloudSyncStatus?.has_client_id)}
-                  onClick={async () => {
-                    setCloudSyncBusy(true);
-                    setCloudSyncError(null);
-                    setCloudSyncActionMsg(null);
-                    try {
-                      const nextStatus = await invoke<CloudSyncStatus>("sign_in_google_drive", {
-                        clientId: googleClientIdInput.trim() || cloudSyncStatus?.client_id?.trim() || "",
-                        clientSecret: isMobileViewport
-                          ? null
-                          : googleClientSecretInput.trim()
-                          ? googleClientSecretInput.trim()
-                          : null,
-                      });
-                      setCloudSyncStatus(nextStatus);
-                      setGoogleClientSecretInput("");
-                      setCloudSyncActionMsg("Connected to Google Drive appDataFolder.");
-                      await reload();
-                    } catch (err) {
-                      setCloudSyncError(err instanceof Error ? err.message : String(err));
-                    } finally {
-                      setCloudSyncBusy(false);
-                    }
-                  }}
-                >
-                  {cloudSyncBusy ? "Working…" : "Sign in with Google"}
-                </button>
-
-                {cloudSyncStatus?.connected && (
+                {!cloudSyncStatus?.connected ? (
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={cloudSyncBusy || (!googleClientIdInput.trim() && !cloudSyncStatus?.has_client_id)}
+                    onClick={() => void handleGoogleDriveSignIn()}
+                  >
+                    {cloudSyncBusy ? "Working…" : "Sign in with Google"}
+                  </button>
+                ) : (
                   <>
                     <button
                       type="button"
-                      className="secondary"
+                      className="primary"
                       disabled={cloudSyncBusy}
                       onClick={async () => {
                         setCloudSyncBusy(true);
@@ -3999,7 +5039,7 @@ export default function App() {
                 });
               };
               return (
-                <div className="card">
+                <div className="card settings-card-wide">
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12, flexWrap: "wrap", gap: 8 }}>
                     <h3 style={{ margin: 0 }}>Athlete Profile</h3>
                     <button className="secondary" onClick={() => setShowOnboarding(true)}>
@@ -5081,7 +6121,7 @@ export default function App() {
               );
             })()}
 
-            {!isMobileViewport && (
+            {!isMobilePlatform && (
               <div className="card">
                 <div className="card-header">
                   <div>
@@ -5176,7 +6216,7 @@ export default function App() {
               </div>
             )}
 
-            <div className="card" style={{ borderColor: "rgba(224, 108, 117, 0.45)" }}>
+            <div className="card settings-card-wide" style={{ borderColor: "rgba(224, 108, 117, 0.45)" }}>
               <h3 style={{ color: "var(--red)" }}>Danger Zone · Clean-Slate Reset</h3>
               <p className="muted" style={{ marginTop: 4, marginBottom: 12 }}>
                 Deletes your local SQLite database, cached Garmin/Gemini credentials, Coach Markdown/JSON files, and restarts Onboarding from Step 1.
@@ -5255,7 +6295,7 @@ export default function App() {
                 </div>
               )}
             </div>
-          </>
+          </div>
         )}
       </main>
       <nav className="mobile-bottom-nav" aria-label="Mobile Navigation">
@@ -5277,6 +6317,14 @@ export default function App() {
         >
           <Activity size={18} />
           <span>Activities</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-nav-btn ${INSIGHTS_TAB_SET.has(tab) ? "active" : ""}`}
+          onClick={() => setTab(lastInsightsTab)}
+        >
+          <TrendingUp size={18} />
+          <span>Insights</span>
         </button>
         <button
           type="button"
@@ -5377,6 +6425,7 @@ function parseRatingOrZero(raw: string): number {
 function ActivityDetailView({
   detail,
   hyroxEnabled,
+  vt1Bpm,
   onBack,
   onAnalyze,
   onToggleHyrox,
@@ -5384,6 +6433,7 @@ function ActivityDetailView({
 }: {
   detail: ActivityDetailPayload;
   hyroxEnabled: boolean;
+  vt1Bpm?: number | null;
   onBack: () => void;
   onAnalyze: () => void;
   onToggleHyrox: (isHyrox: boolean) => Promise<void>;
@@ -5605,15 +6655,19 @@ function ActivityDetailView({
   return (
     <>
       <div className="card">
-        <div className="card-header">
-          <button className="secondary" style={{ display: "flex", alignItems: "center", gap: 6 }} onClick={onBack}>
+        <div className="card-header activity-detail-header">
+          <button
+            className="secondary activity-btn-back"
+            style={{ display: "flex", alignItems: "center", gap: 6 }}
+            onClick={onBack}
+          >
             <ArrowLeft size={14} /> Back
           </button>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-            {csvNotice && <span className="pill">{csvNotice}</span>}
-            {metaNotice && <span className="pill green">{metaNotice}</span>}
+          <div className="activity-detail-right-actions">
+            {csvNotice && <span className="pill activity-detail-notice">{csvNotice}</span>}
+            {metaNotice && <span className="pill green activity-detail-notice">{metaNotice}</span>}
             <button
-              className="secondary"
+              className="secondary activity-btn-refresh"
               style={{ display: "flex", alignItems: "center", gap: 6 }}
               disabled={refreshingMeta}
               onClick={() => void handleRefreshMetadata()}
@@ -5621,7 +6675,7 @@ function ActivityDetailView({
               <RefreshCw size={14} /> {refreshingMeta ? "Refreshing…" : "Refresh Metadata"}
             </button>
             <button
-              className="secondary"
+              className="secondary activity-btn-csv"
               style={{ display: "flex", alignItems: "center", gap: 6 }}
               onClick={() => void handleExport1HzCsv()}
             >
@@ -5629,13 +6683,17 @@ function ActivityDetailView({
             </button>
             {hyroxEnabled && (
               <button
-                className={isHyroxActive ? "primary" : "secondary"}
+                className={`${isHyroxActive ? "primary" : "secondary"} activity-btn-hyrox`}
                 onClick={() => void onToggleHyrox(!isHyroxActive)}
               >
                 {isHyroxActive ? "HYROX / Hybrid Sim ✓" : "Mark as HYROX / Hybrid Sim"}
               </button>
             )}
-            <button className="primary" style={{ display: "flex", alignItems: "center", gap: 6 }} onClick={onAnalyze}>
+            <button
+              className="primary activity-btn-analyze"
+              style={{ display: "flex", alignItems: "center", gap: 6 }}
+              onClick={onAnalyze}
+            >
               <Sparkles size={14} /> Analyze in Coach
             </button>
           </div>
@@ -5744,7 +6802,7 @@ function ActivityDetailView({
             </div>
           </div>
         )}
-        <div className="grid">
+        <div className="grid activity-stat-grid">
           <div className="card">
             <div className="muted">Distance</div>
             <div className="metric-val">{km.toFixed(2)} km</div>
@@ -5784,37 +6842,49 @@ function ActivityDetailView({
       </div>
 
       {track && track.chart_points.length > 1 && (
-        <div className="card">
-          <h3>Heart Rate (bpm) & Pace across Distance</h3>
-          <FitDualChart points={track.chart_points} />
-        </div>
+        <>
+          <div className="card">
+            <div className="card-header" style={{ marginBottom: 8 }}>
+              <div>
+                <h3 style={{ margin: 0 }}>Heart Rate (bpm) &amp; Pace across Distance</h3>
+                <div className="muted" style={{ fontSize: 12 }}>
+                  Tap chart to expand, zoom X-axis, or scrub exact splits
+                </div>
+              </div>
+            </div>
+            <FitDualChart points={track.chart_points} vt1Bpm={vt1Bpm} />
+          </div>
+          <FitSecondaryChart points={track.chart_points} />
+        </>
       )}
 
       {track && track.splits.length > 0 && (
         <div className="card">
           <h3>Per-km Splits</h3>
-          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
-            <thead>
-              <tr style={{ textAlign: "left", borderBottom: "1px solid var(--border)" }}>
-                <th style={{ padding: 6 }}>Km</th>
-                <th style={{ padding: 6 }}>Pace</th>
-                <th style={{ padding: 6 }}>Avg HR</th>
-                <th style={{ padding: 6 }}>Cadence</th>
-                <th style={{ padding: 6 }}>Elev</th>
-              </tr>
-            </thead>
-            <tbody>
-              {track.splits.map((s) => (
-                <tr key={s.km_index} style={{ borderBottom: "1px solid var(--border)" }}>
-                  <td style={{ padding: 6 }}>{s.km_index}</td>
-                  <td style={{ padding: 6 }}>{formatPace(s.pace_sec_per_km)}</td>
-                  <td style={{ padding: 6 }}>{s.avg_hr_bpm ? `${Math.round(s.avg_hr_bpm)} bpm` : "–"}</td>
-                  <td style={{ padding: 6 }}>{s.avg_cadence_spm ? `${Math.round(s.avg_cadence_spm)} spm` : "–"}</td>
-                  <td style={{ padding: 6 }}>+{s.elevation_gain_m.toFixed(0)} m</td>
+          <div className="table-scroll">
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+              <thead>
+                <tr style={{ textAlign: "left", borderBottom: "1px solid var(--border)" }}>
+                  <th style={{ padding: 6 }}>Km</th>
+                  <th style={{ padding: 6 }}>Pace</th>
+                  <th style={{ padding: 6 }}>Avg HR</th>
+                  <th style={{ padding: 6 }}>Cadence</th>
+                  <th style={{ padding: 6 }}>Elev</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {track.splits.map((s) => (
+                  <tr key={s.km_index} style={{ borderBottom: "1px solid var(--border)" }}>
+                    <td style={{ padding: 6 }}>{s.km_index}</td>
+                    <td style={{ padding: 6 }}>{formatPace(s.pace_sec_per_km)}</td>
+                    <td style={{ padding: 6 }}>{s.avg_hr_bpm ? `${Math.round(s.avg_hr_bpm)} bpm` : "–"}</td>
+                    <td style={{ padding: 6 }}>{s.avg_cadence_spm ? `${Math.round(s.avg_cadence_spm)} spm` : "–"}</td>
+                    <td style={{ padding: 6 }}>+{s.elevation_gain_m.toFixed(0)} m</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
@@ -5826,7 +6896,7 @@ function ActivityDetailView({
               Walk {Math.round(forensic.walk_seconds)}s ({forensic.walk_segments}) · Run {Math.round(forensic.run_seconds)}s ({forensic.run_segments})
             </span>
           </div>
-          <div className="grid" style={{ marginBottom: 14 }}>
+          <div className="grid activity-stat-grid" style={{ marginBottom: 14 }}>
             <div className="card">
               <div className="muted">Pw:Hr Decoupling</div>
               <div className="metric-val">
@@ -5918,36 +6988,38 @@ function ActivityDetailView({
           {forensic.velocity_bands.length > 0 && (
             <div style={{ marginBottom: 14 }}>
               <strong>Velocity-Band Biomechanics (Active Running)</strong>
-              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, marginTop: 6 }}>
-                <thead>
-                  <tr style={{ textAlign: "left", borderBottom: "1px solid var(--border)" }}>
-                    <th style={{ padding: 6 }}>Band</th>
-                    <th style={{ padding: 6 }}>Sec</th>
-                    <th style={{ padding: 6 }}>GCT (ms)</th>
-                    <th style={{ padding: 6 }}>Cadence</th>
-                    <th style={{ padding: 6 }}>Vert Osc</th>
-                    <th style={{ padding: 6 }}>Vert Ratio</th>
-                    <th style={{ padding: 6 }}>Stride (mm)</th>
-                    <th style={{ padding: 6 }}>Power (W)</th>
-                    <th style={{ padding: 6 }}>L Stance %</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {forensic.velocity_bands.map((vb) => (
-                    <tr key={vb.band} style={{ borderBottom: "1px solid var(--border)" }}>
-                      <td style={{ padding: 6 }}><strong>{vb.band}</strong></td>
-                      <td style={{ padding: 6 }}>{vb.sample_count}</td>
-                      <td style={{ padding: 6 }}>{vb.mean_gct_ms?.toFixed(1) ?? "–"}</td>
-                      <td style={{ padding: 6 }}>{vb.mean_cadence_spm?.toFixed(0) ?? "–"}</td>
-                      <td style={{ padding: 6 }}>{vb.mean_vert_osc_mm?.toFixed(1) ?? "–"}</td>
-                      <td style={{ padding: 6 }}>{vb.mean_vert_ratio_pct?.toFixed(1) ?? "–"}</td>
-                      <td style={{ padding: 6 }}>{vb.mean_step_length_mm?.toFixed(0) ?? "–"}</td>
-                      <td style={{ padding: 6 }}>{vb.mean_power_w?.toFixed(0) ?? "–"}</td>
-                      <td style={{ padding: 6 }}>{vb.mean_left_stance_balance_pct?.toFixed(1) ?? "–"}</td>
+              <div className="table-scroll">
+                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, marginTop: 6 }}>
+                  <thead>
+                    <tr style={{ textAlign: "left", borderBottom: "1px solid var(--border)" }}>
+                      <th style={{ padding: 6 }}>Band</th>
+                      <th style={{ padding: 6 }}>Sec</th>
+                      <th style={{ padding: 6 }}>GCT (ms)</th>
+                      <th style={{ padding: 6 }}>Cadence</th>
+                      <th style={{ padding: 6 }}>Vert Osc</th>
+                      <th style={{ padding: 6 }}>Vert Ratio</th>
+                      <th style={{ padding: 6 }}>Stride (mm)</th>
+                      <th style={{ padding: 6 }}>Power (W)</th>
+                      <th style={{ padding: 6 }}>L Stance %</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {forensic.velocity_bands.map((vb) => (
+                      <tr key={vb.band} style={{ borderBottom: "1px solid var(--border)" }}>
+                        <td style={{ padding: 6 }}><strong>{vb.band}</strong></td>
+                        <td style={{ padding: 6 }}>{vb.sample_count}</td>
+                        <td style={{ padding: 6 }}>{vb.mean_gct_ms?.toFixed(1) ?? "–"}</td>
+                        <td style={{ padding: 6 }}>{vb.mean_cadence_spm?.toFixed(0) ?? "–"}</td>
+                        <td style={{ padding: 6 }}>{vb.mean_vert_osc_mm?.toFixed(1) ?? "–"}</td>
+                        <td style={{ padding: 6 }}>{vb.mean_vert_ratio_pct?.toFixed(1) ?? "–"}</td>
+                        <td style={{ padding: 6 }}>{vb.mean_step_length_mm?.toFixed(0) ?? "–"}</td>
+                        <td style={{ padding: 6 }}>{vb.mean_power_w?.toFixed(0) ?? "–"}</td>
+                        <td style={{ padding: 6 }}>{vb.mean_left_stance_balance_pct?.toFixed(1) ?? "–"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
 
@@ -6098,41 +7170,415 @@ function ActivityDetailView({
   );
 }
 
-function FitDualChart({ points }: { points: FitTrackPoint[] }) {
+function computeNiceKmStep(maxKm: number, zoom = 1): number {
+  const targetLabels = Math.min(20, Math.max(4, Math.round(5 * zoom)));
+  const raw = Math.max(0.1, maxKm / targetLabels);
+  const candidates = [0.2, 0.5, 1, 2, 3, 5, 10, 15, 20, 25];
+  return candidates.find((c) => c >= raw) ?? Math.ceil(raw);
+}
+
+function findNearestTrackPoint(points: FitTrackPoint[], targetDistM: number): FitTrackPoint | null {
+  if (points.length === 0) return null;
+  let lo = 0;
+  let hi = points.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid].distance_m < targetDistM) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo > 0) {
+    const prev = points[lo - 1];
+    const curr = points[lo];
+    if (Math.abs(prev.distance_m - targetDistM) <= Math.abs(curr.distance_m - targetDistM)) {
+      return prev;
+    }
+  }
+  return points[lo];
+}
+
+function FitDualChart({
+  points,
+  vt1Bpm,
+}: {
+  points: FitTrackPoint[];
+  vt1Bpm?: number | null;
+}) {
   const maxDist = Math.max(1, points[points.length - 1]?.distance_m ?? 1);
-  const hrs = points.map((p) => p.heart_rate_bpm).filter((v): v is number => v != null);
-  const minHr = hrs.length ? Math.min(...hrs) - 5 : 90;
-  const maxHr = hrs.length ? Math.max(...hrs) + 5 : 190;
+  const maxKm = maxDist / 1000;
+  const hrs = points.map((p) => p.heart_rate_bpm).filter((v): v is number => v != null && v > 30);
+  const minHrRaw = hrs.length ? Math.min(...hrs) - 5 : 90;
+  const maxHrRaw = hrs.length ? Math.max(...hrs, vt1Bpm ?? 0) + 5 : 190;
+  const minHr = Math.max(40, Math.floor(minHrRaw / 5) * 5);
+  const maxHr = Math.max(minHr + 20, Math.ceil(maxHrRaw / 5) * 5);
 
-  const paces = points.map((p) => p.pace_sec_per_km).filter((v): v is number => v != null && v < 900);
-  const minPace = paces.length ? Math.min(...paces) - 10 : 240;
-  const maxPace = paces.length ? Math.max(...paces) + 10 : 480;
+  const paces = points.map((p) => p.pace_sec_per_km).filter((v): v is number => v != null && v > 90 && v < 900);
+  const minPaceRaw = paces.length ? Math.min(...paces) - 10 : 240;
+  const maxPaceRaw = paces.length ? Math.max(...paces) + 10 : 480;
+  const minPace = Math.max(90, Math.floor(minPaceRaw / 15) * 15);
+  const maxPace = Math.max(minPace + 60, Math.ceil(maxPaceRaw / 15) * 15);
 
-  const hrPath = points
-    .filter((p) => p.heart_rate_bpm != null)
-    .map((p, i) => {
-      const x = (p.distance_m / maxDist) * 600;
-      const y = 140 - (((p.heart_rate_bpm! - minHr) / Math.max(1, maxHr - minHr)) * 120);
-      return `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(" ");
+  const W = 640;
+  const H = 220;
+  const left = 46;
+  const right = 592;
+  const top = 22;
+  const bottom = 188;
+  const plotW = right - left;
+  const plotH = bottom - top;
 
-  const pacePath = points
-    .filter((p) => p.pace_sec_per_km != null && p.pace_sec_per_km < 900)
-    .map((p, i) => {
-      const x = (p.distance_m / maxDist) * 600;
-      const y = 140 - (((maxPace - p.pace_sec_per_km!) / Math.max(1, maxPace - minPace)) * 120);
-      return `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(" ");
+  const toX = (distM: number) => left + (distM / maxDist) * plotW;
+  const toHrY = (hr: number) => bottom - ((hr - minHr) / Math.max(1, maxHr - minHr)) * plotH;
+  const toPaceY = (pace: number) => bottom - ((maxPace - pace) / Math.max(1, maxPace - minPace)) * plotH;
+
+  const fractions = [0, 0.25, 0.5, 0.75, 1];
+  const leftTicks = fractions.map((f) => {
+    const val = Math.round(minHr + f * (maxHr - minHr));
+    const y = toHrY(val);
+    return { val, y, label: `${val}`, yFrac: y / H, color: "var(--red)" };
+  });
+  const rightTicks = fractions.map((f) => {
+    const paceVal = maxPace - f * (maxPace - minPace);
+    const y = toPaceY(paceVal);
+    return {
+      val: paceVal,
+      y,
+      label: formatPace(paceVal).replace("/km", ""),
+      yFrac: y / H,
+      color: "var(--accent-primary)",
+    };
+  });
+
+  const vt1Y =
+    vt1Bpm != null && vt1Bpm >= minHr && vt1Bpm <= maxHr ? toHrY(vt1Bpm) : null;
 
   return (
-    <svg viewBox="0 0 600 155" style={{ width: "100%", height: 160 }}>
-      {pacePath && <path d={pacePath} fill="none" stroke="var(--accent)" strokeWidth="2" opacity={0.8} />}
-      {hrPath && <path d={hrPath} fill="none" stroke="var(--red)" strokeWidth="2" />}
-      <text x={8} y={14} fontSize="11" fill="var(--red)">HR (bpm)</text>
-      <text x={80} y={14} fontSize="11" fill="var(--accent)">Pace (/km)</text>
-    </svg>
+    <ExpandableChart
+      title="Heart Rate & Pace across Distance"
+      subtitle={`${maxKm.toFixed(2)} km · Left axis HR (bpm) · Right axis Pace (/km)`}
+      plotLeftFrac={left / W}
+      plotRightFrac={right / W}
+      leftAxis={leftTicks.map((t) => ({ label: t.label, yFrac: t.yFrac, color: t.color }))}
+      rightAxis={rightTicks.map((t) => ({ label: t.label, yFrac: t.yFrac, color: t.color }))}
+      resolveScrub={(xNorm) => {
+        const targetDist = xNorm * maxDist;
+        const pt = findNearestTrackPoint(points, targetDist);
+        if (!pt) return null;
+        const distKm = (pt.distance_m / 1000).toFixed(2);
+        const hrText = pt.heart_rate_bpm != null ? `${Math.round(pt.heart_rate_bpm)} bpm` : "HR –";
+        const paceText = pt.pace_sec_per_km != null && pt.pace_sec_per_km < 900 ? formatPace(pt.pace_sec_per_km) : "Pace –";
+        const extras: string[] = [];
+        if (pt.altitude_m != null) extras.push(`Elev ${Math.round(pt.altitude_m)}m`);
+        if (pt.cadence_spm != null) extras.push(`${Math.round(pt.cadence_spm)} spm`);
+        if (pt.power_w != null) extras.push(`${Math.round(pt.power_w)} W`);
+        return {
+          xFrac: toX(pt.distance_m) / W,
+          primary: `${distKm} km · ${hrText} · ${paceText}`,
+          secondary: extras.length > 0 ? extras.join(" · ") : undefined,
+        };
+      }}
+      legend={
+        <div className="chart-legend" style={{ marginTop: 0 }}>
+          <span className="legend-item">
+            <span className="legend-line" style={{ background: "var(--red)" }} /> Heart Rate (bpm)
+          </span>
+          <span className="legend-item">
+            <span className="legend-line" style={{ background: "var(--accent-primary)" }} /> Pace (/km)
+          </span>
+          {vt1Bpm != null && (
+            <span className="legend-item">
+              <span className="legend-line" style={{ background: "var(--amber)" }} /> VT1 Ceiling ({vt1Bpm} bpm)
+            </span>
+          )}
+        </div>
+      }
+    >
+      {({ expanded, zoom, compact }) => {
+        const useCompactBox = compact && !expanded;
+        const svgW = useCompactBox ? 420 : W;
+        const svgL = useCompactBox ? 44 : left;
+        const svgR = useCompactBox ? 374 : right;
+        const svgPlotW = svgR - svgL;
+        const xFor = (distM: number) => svgL + (distM / maxDist) * svgPlotW;
+        const axisFont = useCompactBox ? 13 : expanded && compact ? 12.5 : 10;
+        const hrDrawPath = points
+          .filter((p) => p.heart_rate_bpm != null && p.heart_rate_bpm > 30)
+          .map((p, i) => `${i === 0 ? "M" : "L"}${xFor(p.distance_m).toFixed(1)},${toHrY(p.heart_rate_bpm!).toFixed(1)}`)
+          .join(" ");
+        const paceDrawPath = points
+          .filter((p) => p.pace_sec_per_km != null && p.pace_sec_per_km > 90 && p.pace_sec_per_km < 900)
+          .map((p, i) => `${i === 0 ? "M" : "L"}${xFor(p.distance_m).toFixed(1)},${toPaceY(p.pace_sec_per_km!).toFixed(1)}`)
+          .join(" ");
+
+        const stepKm = computeNiceKmStep(maxKm, expanded ? zoom : useCompactBox ? 0.7 : 1);
+        const kmTicks: number[] = [0];
+        for (let k = stepKm; k < maxKm - stepKm * 0.3; k += stepKm) {
+          kmTicks.push(Number(k.toFixed(1)));
+        }
+        if (maxKm > 0.2) kmTicks.push(Number(maxKm.toFixed(1)));
+
+        return (
+          <svg
+            viewBox={`0 0 ${svgW} ${H}`}
+            style={{ width: "100%", height: "auto", minHeight: expanded ? 240 : undefined, display: "block" }}
+          >
+            <text x={svgL - 6} y={14} textAnchor="end" fontSize={axisFont} fontWeight={600} fill="var(--red)">
+              bpm
+            </text>
+            <text x={svgR + 6} y={14} textAnchor="start" fontSize={axisFont} fontWeight={600} fill="var(--accent-primary)">
+              /km
+            </text>
+            {leftTicks.map((t, idx) => (
+              <g key={idx}>
+                <line x1={svgL} y1={t.y} x2={svgR} y2={t.y} stroke="var(--border)" strokeDasharray="3 3" />
+                <text x={svgL - 6} y={t.y + 4} textAnchor="end" fontSize={axisFont} fill="var(--red)" opacity={0.9}>
+                  {t.label}
+                </text>
+                <text x={svgR + 6} y={rightTicks[idx].y + 4} textAnchor="start" fontSize={axisFont} fill="var(--accent-primary)" opacity={0.9}>
+                  {rightTicks[idx].label}
+                </text>
+              </g>
+            ))}
+            {vt1Y != null && (
+              <>
+                <line x1={svgL} y1={vt1Y} x2={svgR} y2={vt1Y} stroke="var(--amber)" strokeDasharray="5 4" opacity={0.85} />
+                <text x={svgL + 4} y={Math.max(top + 11, vt1Y - 4)} fontSize={Math.max(9.5, axisFont - 1)} fontWeight={600} fill="var(--amber)">
+                  VT1 {vt1Bpm}
+                </text>
+              </>
+            )}
+            {kmTicks.map((kmVal, idx) => {
+              const x = xFor(Math.min(maxDist, kmVal * 1000));
+              const anchor = idx === 0 ? "start" : idx === kmTicks.length - 1 ? "end" : "middle";
+              return (
+                <g key={kmVal}>
+                  <line x1={x} y1={top} x2={x} y2={bottom} stroke="var(--border)" strokeOpacity={0.45} />
+                  <text x={x} y={209} textAnchor={anchor} fontSize={axisFont} fill="var(--muted)">
+                    {kmVal === 0 ? "0" : `${kmVal} km`}
+                  </text>
+                </g>
+              );
+            })}
+            {paceDrawPath && <path d={paceDrawPath} fill="none" stroke="var(--accent-primary)" strokeWidth={useCompactBox ? 2.2 : 2} opacity={0.84} />}
+            {hrDrawPath && <path d={hrDrawPath} fill="none" stroke="var(--red)" strokeWidth={useCompactBox ? 2.2 : 2} />}
+          </svg>
+        );
+      }}
+    </ExpandableChart>
+  );
+}
+
+function FitSecondaryChart({ points }: { points: FitTrackPoint[] }) {
+  const maxDist = Math.max(1, points[points.length - 1]?.distance_m ?? 1);
+  const maxKm = maxDist / 1000;
+  const alts = points.map((p) => p.altitude_m).filter((v): v is number => v != null);
+  const cads = points.map((p) => p.cadence_spm).filter((v): v is number => v != null && v > 40);
+  const pows = points.map((p) => p.power_w).filter((v): v is number => v != null && v > 0);
+
+  if (alts.length < 2 && cads.length < 2 && pows.length < 2) {
+    return null;
+  }
+
+  const W = 640;
+  const H = 205;
+  const left = 46;
+  const right = 592;
+  const top = 22;
+  const bottom = 175;
+  const plotW = right - left;
+  const plotH = bottom - top;
+  const toX = (distM: number) => left + (distM / maxDist) * plotW;
+
+  const hasAlt = alts.length >= 2;
+  const hasCad = cads.length >= 2;
+  const hasPow = pows.length >= 2;
+
+  const minAlt = hasAlt ? Math.floor(Math.min(...alts) - 5) : 0;
+  const maxAlt = hasAlt ? Math.max(minAlt + 10, Math.ceil(Math.max(...alts) + 5)) : 100;
+  const toAltY = (alt: number) => bottom - ((alt - minAlt) / Math.max(1, maxAlt - minAlt)) * plotH;
+
+  const minCad = hasCad ? Math.max(80, Math.floor((Math.min(...cads) - 10) / 5) * 5) : 140;
+  const maxCad = hasCad ? Math.max(minCad + 20, Math.ceil((Math.max(...cads) + 10) / 5) * 5) : 200;
+  const toCadY = (cad: number) => bottom - ((cad - minCad) / Math.max(1, maxCad - minCad)) * plotH;
+
+  const minPow = hasPow ? Math.max(0, Math.floor((Math.min(...pows) - 20) / 10) * 10) : 100;
+  const maxPow = hasPow ? Math.max(minPow + 40, Math.ceil((Math.max(...pows) + 20) / 10) * 10) : 400;
+  const toPowY = (pow: number) => bottom - ((pow - minPow) / Math.max(1, maxPow - minPow)) * plotH;
+
+  const altPts = points.filter((p) => p.altitude_m != null);
+
+  const fractions = [0, 0.25, 0.5, 0.75, 1];
+  const leftTicks = fractions.map((f) => {
+    const val = hasAlt
+      ? Math.round(minAlt + f * (maxAlt - minAlt))
+      : hasCad
+      ? Math.round(minCad + f * (maxCad - minCad))
+      : Math.round(minPow + f * (maxPow - minPow));
+    const y = bottom - f * plotH;
+    return {
+      label: hasAlt ? `${val}m` : `${val}`,
+      y,
+      yFrac: y / H,
+      color: hasAlt ? "var(--chart-teal)" : hasCad ? "var(--chart-indigo)" : "var(--amber)",
+    };
+  });
+
+  const rightTicks =
+    hasPow || (hasAlt && hasCad)
+      ? fractions.map((f) => {
+          const val = hasPow
+            ? Math.round(minPow + f * (maxPow - minPow))
+            : Math.round(minCad + f * (maxCad - minCad));
+          const y = bottom - f * plotH;
+          return {
+            label: hasPow ? `${val}W` : `${val}`,
+            y,
+            yFrac: y / H,
+            color: hasPow ? "var(--amber)" : "var(--chart-indigo)",
+          };
+        })
+      : undefined;
+
+  const titleParts = [
+    hasAlt ? "Elevation" : null,
+    hasCad ? "Cadence" : null,
+    hasPow ? "Power" : null,
+  ].filter(Boolean);
+
+  return (
+    <div className="card">
+      <div className="card-header" style={{ marginBottom: 8 }}>
+        <div>
+          <h3 style={{ margin: 0 }}>{titleParts.join(" · ")} across Distance</h3>
+          <div className="muted" style={{ fontSize: 12 }}>
+            Tap chart to expand, zoom X-axis, or scrub samples
+          </div>
+        </div>
+      </div>
+      <ExpandableChart
+        title={`${titleParts.join(" · ")} across Distance`}
+        subtitle={`${maxKm.toFixed(2)} km`}
+        plotLeftFrac={left / W}
+        plotRightFrac={right / W}
+        leftAxis={leftTicks.map((t) => ({ label: t.label, yFrac: t.yFrac, color: t.color }))}
+        rightAxis={rightTicks?.map((t) => ({ label: t.label, yFrac: t.yFrac, color: t.color }))}
+        resolveScrub={(xNorm) => {
+          const pt = findNearestTrackPoint(points, xNorm * maxDist);
+          if (!pt) return null;
+          const parts: string[] = [`${(pt.distance_m / 1000).toFixed(2)} km`];
+          if (pt.altitude_m != null) parts.push(`Elev ${Math.round(pt.altitude_m)} m`);
+          if (pt.cadence_spm != null) parts.push(`${Math.round(pt.cadence_spm)} spm`);
+          if (pt.power_w != null) parts.push(`${Math.round(pt.power_w)} W`);
+          return {
+            xFrac: toX(pt.distance_m) / W,
+            primary: parts.join(" · "),
+          };
+        }}
+        legend={
+          <div className="chart-legend" style={{ marginTop: 0 }}>
+            {hasAlt && (
+              <span className="legend-item">
+                <span className="legend-swatch" style={{ background: "var(--chart-teal)", opacity: 0.45 }} /> Elevation (m)
+              </span>
+            )}
+            {hasCad && (
+              <span className="legend-item">
+                <span className="legend-line" style={{ background: "var(--chart-indigo)" }} /> Cadence (spm)
+              </span>
+            )}
+            {hasPow && (
+              <span className="legend-item">
+                <span className="legend-line" style={{ background: "var(--amber)" }} /> Power (W)
+              </span>
+            )}
+          </div>
+        }
+      >
+        {({ expanded, zoom, compact }) => {
+          const useCompactBox = compact && !expanded;
+          const svgW = useCompactBox ? 420 : W;
+          const svgL = useCompactBox ? 44 : left;
+          const svgR = useCompactBox ? 374 : right;
+          const svgPlotW = svgR - svgL;
+          const xFor = (distM: number) => svgL + (distM / maxDist) * svgPlotW;
+          const axisFont = useCompactBox ? 13 : expanded && compact ? 12.5 : 10;
+
+          const altDrawLine = hasAlt
+            ? altPts.map((p, i) => `${i === 0 ? "M" : "L"}${xFor(p.distance_m).toFixed(1)},${toAltY(p.altitude_m!).toFixed(1)}`).join(" ")
+            : "";
+          const altDrawArea =
+            hasAlt && altPts.length >= 2
+              ? `${altDrawLine} L${xFor(altPts[altPts.length - 1].distance_m).toFixed(1)},${bottom} L${xFor(altPts[0].distance_m).toFixed(1)},${bottom} Z`
+              : "";
+          const cadDrawLine = hasCad
+            ? points
+                .filter((p) => p.cadence_spm != null && p.cadence_spm > 40)
+                .map((p, i) => `${i === 0 ? "M" : "L"}${xFor(p.distance_m).toFixed(1)},${toCadY(p.cadence_spm!).toFixed(1)}`)
+                .join(" ")
+            : "";
+          const powDrawLine = hasPow
+            ? points
+                .filter((p) => p.power_w != null && p.power_w > 0)
+                .map((p, i) => `${i === 0 ? "M" : "L"}${xFor(p.distance_m).toFixed(1)},${toPowY(p.power_w!).toFixed(1)}`)
+                .join(" ")
+            : "";
+
+          const stepKm = computeNiceKmStep(maxKm, expanded ? zoom : useCompactBox ? 0.7 : 1);
+          const kmTicks: number[] = [0];
+          for (let k = stepKm; k < maxKm - stepKm * 0.3; k += stepKm) {
+            kmTicks.push(Number(k.toFixed(1)));
+          }
+          if (maxKm > 0.2) kmTicks.push(Number(maxKm.toFixed(1)));
+
+          return (
+            <svg
+              viewBox={`0 0 ${svgW} ${H}`}
+              style={{ width: "100%", height: "auto", minHeight: expanded ? 220 : undefined, display: "block" }}
+            >
+              <text x={svgL - 6} y={14} textAnchor="end" fontSize={axisFont} fontWeight={600} fill={leftTicks[0].color}>
+                {hasAlt ? "m" : hasCad ? "spm" : "W"}
+              </text>
+              {rightTicks && (
+                <text x={svgR + 6} y={14} textAnchor="start" fontSize={axisFont} fontWeight={600} fill={rightTicks[0].color}>
+                  {hasPow ? "W" : "spm"}
+                </text>
+              )}
+              {leftTicks.map((t, idx) => (
+                <g key={idx}>
+                  <line x1={svgL} y1={t.y} x2={svgR} y2={t.y} stroke="var(--border)" strokeDasharray="3 3" />
+                  <text x={svgL - 6} y={t.y + 4} textAnchor="end" fontSize={axisFont} fill={t.color} opacity={0.9}>
+                    {t.label}
+                  </text>
+                  {rightTicks && (
+                    <text x={svgR + 6} y={rightTicks[idx].y + 4} textAnchor="start" fontSize={axisFont} fill={rightTicks[idx].color} opacity={0.9}>
+                      {rightTicks[idx].label}
+                    </text>
+                  )}
+                </g>
+              ))}
+              {kmTicks.map((kmVal, idx) => {
+                const x = xFor(Math.min(maxDist, kmVal * 1000));
+                const anchor = idx === 0 ? "start" : idx === kmTicks.length - 1 ? "end" : "middle";
+                return (
+                  <g key={kmVal}>
+                    <line x1={x} y1={top} x2={x} y2={bottom} stroke="var(--border)" strokeOpacity={0.45} />
+                    <text x={x} y={196} textAnchor={anchor} fontSize={axisFont} fill="var(--muted)">
+                      {kmVal === 0 ? "0" : `${kmVal} km`}
+                    </text>
+                  </g>
+                );
+              })}
+              {altDrawArea && <path d={altDrawArea} fill="var(--chart-teal)" opacity={0.18} />}
+              {altDrawLine && <path d={altDrawLine} fill="none" stroke="var(--chart-teal)" strokeWidth="1.8" />}
+              {cadDrawLine && <path d={cadDrawLine} fill="none" stroke="var(--chart-indigo)" strokeWidth="1.8" opacity={0.85} />}
+              {powDrawLine && <path d={powDrawLine} fill="none" stroke="var(--amber)" strokeWidth="1.8" opacity={0.9} />}
+            </svg>
+          );
+        }}
+      </ExpandableChart>
+    </div>
   );
 }
 

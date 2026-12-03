@@ -5858,3 +5858,309 @@ fn desktop_oauth_defaults_and_override_resolution() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn oauth_log_redaction_strips_authorization_code() {
+    use splits_win_lib::cloud_sync::redact_oauth_url_for_log;
+
+    let raw = "com.googleusercontent.apps.973226741772-je4f4t8eq7ietfc2m8dtq1e8spj76nub:/oauth2redirect?state=abc123&code=4/0AsecretCodeValue&scope=https://www.googleapis.com/auth/drive.appdata";
+    let redacted = redact_oauth_url_for_log(raw);
+    assert!(!redacted.contains("secretCodeValue"));
+    assert!(redacted.contains("state=abc123"));
+    assert!(redacted.contains("com.googleusercontent.apps.973226741772-je4f4t8eq7ietfc2m8dtq1e8spj76nub:/oauth2redirect"));
+}
+
+#[test]
+fn cloud_sync_api_keys_round_trip_excludes_oauth_and_never_writes_to_coach_dir() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        use splits_win_lib::cloud_sync::{
+            sync_now_at, API_KEYS_FILENAME, GoogleDriveSyncEndpoints,
+        };
+
+        let dir1 = make_temp_dir("api-keys-dev1");
+        let store1 = SharedStore::new(Some(dir1.clone())).unwrap();
+        let creds1 = dir1.join("creds_dev1.json");
+
+        let dir2 = make_temp_dir("api-keys-dev2");
+        let store2 = SharedStore::new(Some(dir2.clone())).unwrap();
+        let creds2 = dir2.join("creds_dev2.json");
+
+        let mock_state = std::sync::Arc::new(std::sync::Mutex::new(MockDriveState::default()));
+        let (base_url, server_handle) = start_mock_drive_server(mock_state.clone()).await;
+        let endpoints = GoogleDriveSyncEndpoints {
+            auth_url: format!("{base_url}/auth"),
+            token_url: format!("{base_url}/token"),
+            drive_api_base: format!("{base_url}/drive/v3"),
+            drive_upload_base: format!("{base_url}/upload/drive/v3"),
+        };
+
+        let future_expiry = (Utc::now() + Duration::hours(1)).to_rfc3339();
+
+        // Device 1 has Garmin + Gemini + OAuth tokens + uiserver token
+        CredentialStore::save_google_drive_client_config_at(
+            &creds1,
+            "oauth-client-id-secret-test",
+            Some("oauth-client-secret-999"),
+        )
+        .unwrap();
+        CredentialStore::save_google_drive_tokens_at(
+            &creds1,
+            Some("oauth-refresh-token-xyz"),
+            "oauth-access-token-xyz",
+            &future_expiry,
+        )
+        .unwrap();
+        CredentialStore::save_garmin_key_at(&creds1, "garmin-key-abc-123").unwrap();
+        CredentialStore::save_gemini_key_at(&creds1, "AIzaGeminiKey456").unwrap();
+        CredentialStore::save_uiserver_token_at(&creds1, "uiserver-secret-tok").unwrap();
+
+        let push_report = sync_now_at(&store1, &creds1, &endpoints).await;
+        assert!(push_report.error.is_none());
+        assert_eq!(push_report.pushed, vec![API_KEYS_FILENAME]);
+        assert!(!dir1.join(API_KEYS_FILENAME).exists());
+        assert!(!dir1.join(".backups").join(API_KEYS_FILENAME).exists());
+
+        let uploaded_json: serde_json::Value = {
+            let guard = mock_state.lock().unwrap();
+            let upload = guard
+                .recorded_requests
+                .iter()
+                .find(|(m, t, _)| m == "POST" && t.contains("uploadType=multipart"))
+                .expect("expected multipart upload for api_keys.json");
+            let body_text = String::from_utf8_lossy(&upload.2);
+            assert!(body_text.contains(API_KEYS_FILENAME));
+            assert!(!body_text.contains("oauth-refresh-token-xyz"));
+            assert!(!body_text.contains("oauth-access-token-xyz"));
+            assert!(!body_text.contains("oauth-client-id-secret-test"));
+            assert!(!body_text.contains("oauth-client-secret-999"));
+            assert!(!body_text.contains("uiserver-secret-tok"));
+
+            let start = body_text.find("{\n").or_else(|| body_text.find("{")).unwrap();
+            let end = body_text.rfind('}').unwrap();
+            serde_json::from_str(&body_text[start..=end]).unwrap()
+        };
+        assert_eq!(uploaded_json["schemaVersion"], 1);
+        assert!(uploaded_json["updatedAt"].as_str().is_some());
+        assert_eq!(uploaded_json["garminPersonalApiKey"], "garmin-key-abc-123");
+        assert_eq!(uploaded_json["geminiApiKey"], "AIzaGeminiKey456");
+
+        // Device 2 starts with no Garmin/Gemini keys, only its own OAuth tokens, and pulls api_keys.json
+        CredentialStore::save_google_drive_tokens_at(
+            &creds2,
+            Some("dev2-refresh-token"),
+            "dev2-access-token",
+            &future_expiry,
+        )
+        .unwrap();
+        let remote_bytes = serde_json::to_vec_pretty(&uploaded_json).unwrap();
+        {
+            let mut guard = mock_state.lock().unwrap();
+            guard.recorded_requests.clear();
+            guard.files = vec![(
+                "id-api-keys".into(),
+                API_KEYS_FILENAME.into(),
+                "2026-12-03T12:00:00Z".into(),
+                remote_bytes,
+            )];
+        }
+
+        let pull_report = sync_now_at(&store2, &creds2, &endpoints).await;
+        assert!(pull_report.error.is_none());
+        assert_eq!(pull_report.pulled, vec![API_KEYS_FILENAME]);
+        assert!(!dir2.join(API_KEYS_FILENAME).exists());
+        assert!(
+            std::fs::read_dir(dir2.join(".backups"))
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(true)
+        );
+        assert_eq!(
+            CredentialStore::read_garmin_key_at(&creds2).as_deref(),
+            Some("garmin-key-abc-123")
+        );
+        assert_eq!(
+            CredentialStore::read_gemini_key_at(&creds2).as_deref(),
+            Some("AIzaGeminiKey456")
+        );
+        let dev2_oauth = CredentialStore::read_google_drive_credentials_at(&creds2);
+        assert_eq!(dev2_oauth.refresh_token.as_deref(), Some("dev2-refresh-token"));
+        assert_eq!(dev2_oauth.access_token.as_deref(), Some("dev2-access-token"));
+
+        // Never overwrite non-empty local key with null/empty remote key even if remote is newer
+        let newer_partial_remote = serde_json::json!({
+            "schemaVersion": 1,
+            "updatedAt": (Utc::now() + Duration::minutes(10)).to_rfc3339(),
+            "garminPersonalApiKey": null,
+            "geminiApiKey": "AIzaRotatedGemini999"
+        });
+        {
+            let mut guard = mock_state.lock().unwrap();
+            guard.recorded_requests.clear();
+            guard.files = vec![(
+                "id-api-keys".into(),
+                API_KEYS_FILENAME.into(),
+                (Utc::now() + Duration::minutes(10)).to_rfc3339(),
+                serde_json::to_vec(&newer_partial_remote).unwrap(),
+            )];
+        }
+
+        let merge_report = sync_now_at(&store2, &creds2, &endpoints).await;
+        assert!(merge_report.error.is_none());
+        assert!(merge_report.pulled.contains(&API_KEYS_FILENAME.to_string()));
+        assert!(merge_report.pushed.contains(&API_KEYS_FILENAME.to_string()));
+        assert_eq!(
+            CredentialStore::read_garmin_key_at(&creds2).as_deref(),
+            Some("garmin-key-abc-123")
+        );
+        assert_eq!(
+            CredentialStore::read_gemini_key_at(&creds2).as_deref(),
+            Some("AIzaRotatedGemini999")
+        );
+
+        // Toggle disabled skips api_keys.json completely
+        CredentialStore::set_sync_api_keys_at(&creds2, false).unwrap();
+        {
+            let mut guard = mock_state.lock().unwrap();
+            guard.recorded_requests.clear();
+        }
+        let disabled_report = sync_now_at(&store2, &creds2, &endpoints).await;
+        assert!(disabled_report.error.is_none());
+        assert!(disabled_report.pulled.is_empty());
+        assert!(disabled_report.pushed.is_empty());
+        assert!(disabled_report.equal.is_empty());
+
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
+    });
+}
+
+#[test]
+fn complete_onboarding_from_cloud_restore_hydrates_profile_and_sets_first_use_active() {
+    let dir = make_temp_dir("cloud-restore-onboarding");
+    let store = SharedStore::new(Some(dir.clone())).unwrap();
+    let db = Database::open_in_memory().unwrap();
+
+    // Ensure initial profile is not onboarded
+    let initial = db.get_user_profile().unwrap();
+    assert!(!initial.onboarding_completed);
+
+    let mut cfg = AthleteConfig::default();
+    cfg.set_discipline(TrainingDiscipline::Hybrid);
+    cfg.specs.max_hr = Some(191);
+    cfg.specs.resting_hr_baseline = Some(48);
+    cfg.specs.vt1_ceiling_bpm = Some(147);
+    cfg.medical.enforce_easy_hr_ceiling = true;
+    cfg.medical.min_pace_sec_per_km = Some(375);
+    cfg.objective.race_name = Some("Hamburg HYROX".to_string());
+    cfg.objective.hybrid_profile = Some(HybridProfile {
+        division: Some("Men Open".to_string()),
+        focus_stations: vec!["Sled Push".to_string(), "Wall Balls".to_string()],
+        weekly_hybrid_sessions_target: Some(3),
+    });
+    store.save_athlete_config(&cfg).unwrap();
+    store
+        .write_text_atomic("COACH_PROFILE.md", "# Athlete Coach Profile\n## Overview\nRestored.")
+        .unwrap();
+
+    // Persist an earlier guided first-use stage to confirm restore promotes it to Active
+    let mut initial_flow = FirstUseFlowState::default();
+    initial_flow.stage = FirstUseStage::Intake;
+    store.save_first_use_state(&initial_flow).unwrap();
+
+    let restored = splits_win_lib::complete_onboarding_from_cloud_restore_with(&store, &db).unwrap();
+    assert!(restored.onboarding_completed);
+    assert_eq!(restored.athlete_type, AthleteType::HybridBoth);
+    assert_eq!(restored.runner_config.primary_distance.as_deref(), Some("Hamburg HYROX"));
+    assert!(restored.runner_config.hr_first_governor);
+    assert_eq!(restored.runner_config.pace_floor_sec_per_km, Some(375));
+    assert_eq!(restored.runner_config.max_hr_bpm, Some(191));
+    assert_eq!(restored.runner_config.resting_hr_bpm, Some(48));
+    assert_eq!(restored.runner_config.vt1_bpm, Some(147));
+    assert_eq!(restored.hyrox_config.division.as_deref(), Some("Men Open"));
+    assert_eq!(
+        restored.hyrox_config.weak_stations,
+        vec!["Sled Push".to_string(), "Wall Balls".to_string()]
+    );
+
+    let db_profile = db.get_user_profile().unwrap();
+    assert!(db_profile.onboarding_completed);
+    let flow = store.load_first_use_state().unwrap();
+    assert_eq!(flow.stage, FirstUseStage::Active);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_list_activities_page_pagination_search_and_sport_filters() {
+    let dir = make_temp_dir("activities-page");
+    let db = Database::open(&dir.join("splits.sqlite")).unwrap();
+
+    let mut batch = Vec::new();
+    for i in 0..65 {
+        let day = (i % 28) + 1;
+        let month = if i < 28 { 10 } else if i < 56 { 11 } else { 12 };
+        let (type_key, name, notes) = match i % 4 {
+            0 => ("running", format!("Morning Run #{i}"), if i == 60 { Some("Tempo session around harbor".to_string()) } else { None }),
+            1 => ("lap_swimming", format!("Pool Swim #{i}"), None),
+            2 => ("road_biking", format!("Gravel Ride #{i}"), None),
+            _ => ("strength_training", format!("Gym Strength #{i}"), Some("Kettlebell circuit".to_string())),
+        };
+        batch.push(ActivityRecord {
+            garmin_id: 10_000 + i as i64,
+            name,
+            type_key: type_key.to_string(),
+            start_iso: format!("2026-{month:02}-{day:02}T08:00:00Z"),
+            distance_m: 5000.0 + (i as f64 * 100.0),
+            duration_sec: 1800.0,
+            moving_duration_sec: 1780.0,
+            elevation_gain_m: 45.0,
+            average_hr: Some(142.0),
+            max_hr: Some(165.0),
+            cadence_spm: Some(174.0),
+            training_load: Some(60.0),
+            shoe_name: None,
+            is_hyrox: None,
+            post_run_context: None,
+            fit_temp_source: None,
+            garmin_notes: notes,
+            is_pr: None,
+            start_latitude: None,
+            start_longitude: None,
+        });
+    }
+    db.upsert_activities_batch(&batch).unwrap();
+
+    let page1 = db.list_activities_page(50, 0, None, None).unwrap();
+    assert_eq!(page1.total_count, 65);
+    assert_eq!(page1.activities.len(), 50);
+    assert!(page1.has_more);
+    assert!(page1.activities[0].start_iso >= page1.activities[49].start_iso);
+
+    let page2 = db.list_activities_page(50, 50, None, None).unwrap();
+    assert_eq!(page2.total_count, 65);
+    assert_eq!(page2.activities.len(), 15);
+    assert!(!page2.has_more);
+
+    let running = db.list_activities_page(100, 0, None, Some("running")).unwrap();
+    assert_eq!(running.total_count, 17); // indices 0,4,...,64
+    let swimming = db.list_activities_page(100, 0, None, Some("swimming")).unwrap();
+    assert_eq!(swimming.total_count, 16);
+    let cycling = db.list_activities_page(100, 0, None, Some("cycling")).unwrap();
+    assert_eq!(cycling.total_count, 16);
+    let other = db.list_activities_page(100, 0, None, Some("other")).unwrap();
+    assert_eq!(other.total_count, 16);
+
+    let by_name = db.list_activities_page(50, 0, Some("Pool Swim #5"), None).unwrap();
+    assert_eq!(by_name.total_count, 3); // #5, #53, #57
+    assert!(by_name.activities.iter().all(|a| a.name.contains("Pool Swim #5")));
+
+    let by_notes = db.list_activities_page(50, 0, Some("HARBOR"), None).unwrap();
+    assert_eq!(by_notes.total_count, 1);
+    assert_eq!(by_notes.activities[0].garmin_id, 10_060);
+
+    let by_date = db.list_activities_page(50, 0, Some("2026-12-"), None).unwrap();
+    assert_eq!(by_date.total_count, 9); // indices 56..64
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
