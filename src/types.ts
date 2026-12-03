@@ -904,6 +904,23 @@ export interface RecordsProgressEvent {
   message: string;
 }
 
+export interface CloudSyncReport {
+  pulled: string[];
+  pushed: string[];
+  equal: string[];
+  synced_at: string;
+  error: string | null;
+}
+
+export interface CloudSyncStatus {
+  connected: boolean;
+  has_client_id: boolean;
+  client_id: string | null;
+  has_client_secret: boolean;
+  last_sync_at: string | null;
+  last_report: CloudSyncReport | null;
+}
+
 export function isHyroxDisciplineEnabled(
   profile: UserProfile | null | undefined,
   config: AthleteConfig | null | undefined

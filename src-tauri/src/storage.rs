@@ -286,6 +286,28 @@ impl SharedStore {
         Self::atomic_write_bytes(&backups_dir.join(backup_name), &bytes)
     }
 
+    pub fn write_cloud_synced_bytes(&self, filename: &str, data: &[u8]) -> Result<(), StorageError> {
+        let target = self.root_dir.join(filename);
+        self.copy_to_backups_if_exists(&target)?;
+        Self::atomic_write_bytes(&target, data)
+    }
+
+    pub fn read_bytes_with_mtime(
+        &self,
+        filename: &str,
+    ) -> Result<Option<(Vec<u8>, chrono::DateTime<chrono::Utc>)>, StorageError> {
+        let path = self.root_dir.join(filename);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path)?;
+        let modified_utc = fs::metadata(&path)?
+            .modified()
+            .map(chrono::DateTime::<chrono::Utc>::from)
+            .unwrap_or_else(|_| chrono::DateTime::<chrono::Utc>::UNIX_EPOCH);
+        Ok(Some((bytes, modified_utc)))
+    }
+
     pub fn atomic_write_bytes(target: &Path, data: &[u8]) -> Result<(), StorageError> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
@@ -314,6 +336,25 @@ pub struct CredentialsFile {
     pub gemini_api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uiserver_auth_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_drive_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_drive_client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_drive_refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_drive_access_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_drive_token_expiry: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct GoogleDriveCredentials {
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub refresh_token: Option<String>,
+    pub access_token: Option<String>,
+    pub token_expiry: Option<String>,
 }
 
 static CREDENTIALS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -616,6 +657,130 @@ impl CredentialStore {
         Self::delete_legacy_keyring(APP_SERVICE, GEMINI_ACCOUNT);
         Self::delete_legacy_keyring(APP_SERVICE, UISERVER_ACCOUNT);
         Ok(())
+    }
+
+    pub fn save_google_drive_client_config_at(
+        path: &Path,
+        client_id: &str,
+        client_secret: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let _guard = CREDENTIALS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut creds = Self::read_file_unlocked(path);
+        let id_trimmed = client_id.trim().to_string();
+        creds.google_drive_client_id = if id_trimmed.is_empty() {
+            None
+        } else {
+            Some(id_trimmed)
+        };
+        if let Some(secret) = client_secret {
+            let s_trimmed = secret.trim().to_string();
+            creds.google_drive_client_secret = if s_trimmed.is_empty() {
+                None
+            } else {
+                Some(s_trimmed)
+            };
+        }
+        Self::write_file_unlocked(path, &creds)
+    }
+
+    pub fn save_google_drive_client_config(
+        client_id: &str,
+        client_secret: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let path = Self::default_credentials_path();
+        Self::save_google_drive_client_config_at(&path, client_id, client_secret)
+    }
+
+    pub fn save_google_drive_tokens_at(
+        path: &Path,
+        refresh_token: Option<&str>,
+        access_token: &str,
+        token_expiry_iso: &str,
+    ) -> Result<(), StorageError> {
+        let _guard = CREDENTIALS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut creds = Self::read_file_unlocked(path);
+        if let Some(rt) = refresh_token {
+            let rt_trimmed = rt.trim().to_string();
+            if !rt_trimmed.is_empty() {
+                creds.google_drive_refresh_token = Some(rt_trimmed);
+            }
+        }
+        let at_trimmed = access_token.trim().to_string();
+        creds.google_drive_access_token = if at_trimmed.is_empty() {
+            None
+        } else {
+            Some(at_trimmed)
+        };
+        let exp_trimmed = token_expiry_iso.trim().to_string();
+        creds.google_drive_token_expiry = if exp_trimmed.is_empty() {
+            None
+        } else {
+            Some(exp_trimmed)
+        };
+        Self::write_file_unlocked(path, &creds)
+    }
+
+    pub fn save_google_drive_tokens(
+        refresh_token: Option<&str>,
+        access_token: &str,
+        token_expiry_iso: &str,
+    ) -> Result<(), StorageError> {
+        let path = Self::default_credentials_path();
+        Self::save_google_drive_tokens_at(&path, refresh_token, access_token, token_expiry_iso)
+    }
+
+    pub fn read_google_drive_credentials_at(path: &Path) -> GoogleDriveCredentials {
+        let _guard = CREDENTIALS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let creds = Self::read_file_unlocked(path);
+        let clean = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        GoogleDriveCredentials {
+            client_id: clean(creds.google_drive_client_id),
+            client_secret: clean(creds.google_drive_client_secret),
+            refresh_token: clean(creds.google_drive_refresh_token),
+            access_token: clean(creds.google_drive_access_token),
+            token_expiry: clean(creds.google_drive_token_expiry),
+        }
+    }
+
+    pub fn read_google_drive_credentials() -> GoogleDriveCredentials {
+        let path = Self::default_credentials_path();
+        Self::read_google_drive_credentials_at(&path)
+    }
+
+    pub fn clear_google_drive_tokens_at(path: &Path) -> Result<(), StorageError> {
+        let _guard = CREDENTIALS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !path.exists() {
+            return Ok(());
+        }
+        let mut creds = Self::read_file_unlocked(path);
+        creds.google_drive_refresh_token = None;
+        creds.google_drive_access_token = None;
+        creds.google_drive_token_expiry = None;
+        Self::write_file_unlocked(path, &creds)
+    }
+
+    pub fn clear_google_drive_tokens() -> Result<(), StorageError> {
+        let path = Self::default_credentials_path();
+        Self::clear_google_drive_tokens_at(&path)
+    }
+
+    pub fn clear_all_google_drive_credentials_at(path: &Path) -> Result<(), StorageError> {
+        let _guard = CREDENTIALS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !path.exists() {
+            return Ok(());
+        }
+        let mut creds = Self::read_file_unlocked(path);
+        creds.google_drive_client_id = None;
+        creds.google_drive_client_secret = None;
+        creds.google_drive_refresh_token = None;
+        creds.google_drive_access_token = None;
+        creds.google_drive_token_expiry = None;
+        Self::write_file_unlocked(path, &creds)
+    }
+
+    pub fn clear_all_google_drive_credentials() -> Result<(), StorageError> {
+        let path = Self::default_credentials_path();
+        Self::clear_all_google_drive_credentials_at(&path)
     }
 }
 

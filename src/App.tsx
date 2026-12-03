@@ -59,6 +59,8 @@ import {
   type BodyBatteryPoint,
   type BootstrapState,
   type CachedHealthTakes,
+  type CloudSyncReport,
+  type CloudSyncStatus,
   type CoachUpdateProposal,
   type CrossTrainingImpactLevel,
   type CrossTrainingModality,
@@ -479,6 +481,13 @@ export default function App() {
   const [updateInstalling, setUpdateInstalling] = useState(false);
   const [updateReadyToRestart, setUpdateReadyToRestart] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<{ downloaded: number; total: number | null } | null>(null);
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus | null>(null);
+  const [googleClientIdInput, setGoogleClientIdInput] = useState("");
+  const [googleClientSecretInput, setGoogleClientSecretInput] = useState("");
+  const [cloudSyncBusy, setCloudSyncBusy] = useState(false);
+  const [cloudSyncActionMsg, setCloudSyncActionMsg] = useState<string | null>(null);
+  const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
+  const startupCloudSyncTriggeredRef = useRef(false);
 
   function applyThemeMode(mode: ThemeMode) {
     setThemeMode(mode);
@@ -555,6 +564,15 @@ export default function App() {
           ? data.athlete_config.objective.raceDistanceKm.toFixed(1)
           : ""
       );
+      try {
+        const csStatus = await invoke<CloudSyncStatus>("get_cloud_sync_status");
+        setCloudSyncStatus(csStatus);
+        if (csStatus.client_id) {
+          setGoogleClientIdInput((prev) => (prev.trim() ? prev : csStatus.client_id ?? ""));
+        }
+      } catch {
+        // Cloud sync status should not block app bootstrap
+      }
     } catch (err) {
       setBootstrapError(err instanceof Error ? err.message : String(err));
     }
@@ -945,6 +963,34 @@ export default function App() {
       cancelled = true;
     };
   }, [state?.has_garmin_key, state?.settings.profile_onboarded, tab, todayIsoForEffects]);
+
+  useEffect(() => {
+    if (!state || !cloudSyncStatus?.connected || startupCloudSyncTriggeredRef.current) {
+      return;
+    }
+    startupCloudSyncTriggeredRef.current = true;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const report = await invoke<CloudSyncReport>("sync_google_drive_now");
+        if (cancelled) return;
+        try {
+          const nextStatus = await invoke<CloudSyncStatus>("get_cloud_sync_status");
+          if (!cancelled) setCloudSyncStatus(nextStatus);
+        } catch {
+          // ignore status refresh failure
+        }
+        if (report.pulled.length > 0 && !cancelled) {
+          await reload();
+        }
+      } catch {
+        // Non-blocking startup sync
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [state, cloudSyncStatus?.connected]);
 
   if (!state || !draftConfig) {
     if (bootstrapError) {
@@ -3385,6 +3431,205 @@ export default function App() {
                   >
                     Reset to Default
                   </button>
+                )}
+              </div>
+            </div>
+
+            <div className="card">
+              <div className="card-header" style={{ marginBottom: 8 }}>
+                <div>
+                  <h3 style={{ margin: 0 }}>Cloud Sync (Google Drive)</h3>
+                  <div className="muted" style={{ fontSize: 12.5 }}>
+                    Private <code>appDataFolder</code> sync for coaching plans, readiness, and Living Markdown (~50 KB).
+                  </div>
+                </div>
+                <span
+                  className={`pill ${cloudSyncStatus?.connected ? "pill-green" : ""}`}
+                  style={
+                    cloudSyncStatus?.connected
+                      ? undefined
+                      : { background: "rgba(128,128,128,0.16)", color: "var(--muted)" }
+                  }
+                >
+                  {cloudSyncStatus?.connected ? "Connected" : "Not Connected"}
+                </span>
+              </div>
+
+              {cloudSyncStatus?.last_sync_at && (
+                <div className="muted" style={{ fontSize: 12.5, marginBottom: 8 }}>
+                  Last sync: {new Date(cloudSyncStatus.last_sync_at).toLocaleString()}
+                </div>
+              )}
+
+              {cloudSyncStatus?.last_report && !cloudSyncStatus.last_report.error && (
+                <div style={{ marginBottom: 10 }}>
+                  <span className="pill pill-green" style={{ fontFamily: "monospace", fontSize: 12 }}>
+                    {cloudSyncStatus.last_report.pushed.length} pushed ·{" "}
+                    {cloudSyncStatus.last_report.pulled.length} pulled ·{" "}
+                    {cloudSyncStatus.last_report.equal.length} equal
+                  </span>
+                </div>
+              )}
+
+              {(cloudSyncError || cloudSyncStatus?.last_report?.error) && (
+                <div className="key-status-err" style={{ marginBottom: 10 }}>
+                  {cloudSyncError || cloudSyncStatus?.last_report?.error}
+                </div>
+              )}
+
+              {cloudSyncActionMsg && (
+                <div className="key-status-ok" style={{ marginBottom: 10 }}>
+                  {cloudSyncActionMsg}
+                </div>
+              )}
+
+              <details style={{ marginBottom: 12 }}>
+                <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: 13 }}>
+                  OAuth Client Configuration
+                </summary>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 10 }}>
+                  <div>
+                    <label className="muted" style={{ fontSize: 12 }}>Client ID</label>
+                    <input
+                      type="text"
+                      placeholder="1234567890-abc.apps.googleusercontent.com"
+                      value={googleClientIdInput}
+                      onChange={(e) => {
+                        setGoogleClientIdInput(e.target.value);
+                        setCloudSyncError(null);
+                      }}
+                    />
+                  </div>
+                  <div>
+                    <label className="muted" style={{ fontSize: 12 }}>Client Secret (Desktop)</label>
+                    <input
+                      type="password"
+                      placeholder={
+                        cloudSyncStatus?.has_client_secret
+                          ? "Saved (enter new secret to replace)"
+                          : "Optional for PKCE desktop clients"
+                      }
+                      value={googleClientSecretInput}
+                      onChange={(e) => {
+                        setGoogleClientSecretInput(e.target.value);
+                        setCloudSyncError(null);
+                      }}
+                    />
+                  </div>
+                  <div>
+                    <button
+                      type="button"
+                      className="secondary"
+                      disabled={cloudSyncBusy || !googleClientIdInput.trim()}
+                      onClick={async () => {
+                        setCloudSyncBusy(true);
+                        setCloudSyncError(null);
+                        setCloudSyncActionMsg(null);
+                        try {
+                          const nextStatus = await invoke<CloudSyncStatus>("save_google_drive_client_config", {
+                            clientId: googleClientIdInput.trim(),
+                            clientSecret: googleClientSecretInput.trim() ? googleClientSecretInput.trim() : null,
+                          });
+                          setCloudSyncStatus(nextStatus);
+                          setGoogleClientSecretInput("");
+                          setCloudSyncActionMsg("Google OAuth client config saved (credentials.json).");
+                        } catch (err) {
+                          setCloudSyncError(err instanceof Error ? err.message : String(err));
+                        } finally {
+                          setCloudSyncBusy(false);
+                        }
+                      }}
+                    >
+                      Save Client Config
+                    </button>
+                  </div>
+                </div>
+              </details>
+
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={cloudSyncBusy || !googleClientIdInput.trim()}
+                  onClick={async () => {
+                    setCloudSyncBusy(true);
+                    setCloudSyncError(null);
+                    setCloudSyncActionMsg(null);
+                    try {
+                      const nextStatus = await invoke<CloudSyncStatus>("sign_in_google_drive", {
+                        clientId: googleClientIdInput.trim(),
+                        clientSecret: googleClientSecretInput.trim() ? googleClientSecretInput.trim() : null,
+                      });
+                      setCloudSyncStatus(nextStatus);
+                      setGoogleClientSecretInput("");
+                      setCloudSyncActionMsg("Connected to Google Drive appDataFolder.");
+                      await reload();
+                    } catch (err) {
+                      setCloudSyncError(err instanceof Error ? err.message : String(err));
+                    } finally {
+                      setCloudSyncBusy(false);
+                    }
+                  }}
+                >
+                  {cloudSyncBusy ? "Working…" : "Sign in with Google"}
+                </button>
+
+                {cloudSyncStatus?.connected && (
+                  <>
+                    <button
+                      type="button"
+                      className="secondary"
+                      disabled={cloudSyncBusy}
+                      onClick={async () => {
+                        setCloudSyncBusy(true);
+                        setCloudSyncError(null);
+                        setCloudSyncActionMsg(null);
+                        try {
+                          const report = await invoke<CloudSyncReport>("sync_google_drive_now");
+                          const nextStatus = await invoke<CloudSyncStatus>("get_cloud_sync_status");
+                          setCloudSyncStatus(nextStatus);
+                          if (report.error) {
+                            setCloudSyncError(report.error);
+                          } else {
+                            setCloudSyncActionMsg(
+                              `Sync complete: ${report.pushed.length} pushed · ${report.pulled.length} pulled · ${report.equal.length} equal`
+                            );
+                          }
+                          if (report.pulled.length > 0) {
+                            await reload();
+                          }
+                        } catch (err) {
+                          setCloudSyncError(err instanceof Error ? err.message : String(err));
+                        } finally {
+                          setCloudSyncBusy(false);
+                        }
+                      }}
+                    >
+                      {cloudSyncBusy ? "Syncing…" : "Sync Now"}
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary"
+                      disabled={cloudSyncBusy}
+                      style={{ color: "var(--red)" }}
+                      onClick={async () => {
+                        setCloudSyncBusy(true);
+                        setCloudSyncError(null);
+                        setCloudSyncActionMsg(null);
+                        try {
+                          const nextStatus = await invoke<CloudSyncStatus>("disconnect_google_drive");
+                          setCloudSyncStatus(nextStatus);
+                          setCloudSyncActionMsg("Disconnected from Google Drive.");
+                        } catch (err) {
+                          setCloudSyncError(err instanceof Error ? err.message : String(err));
+                        } finally {
+                          setCloudSyncBusy(false);
+                        }
+                      }}
+                    >
+                      Disconnect
+                    </button>
+                  </>
                 )}
               </div>
             </div>

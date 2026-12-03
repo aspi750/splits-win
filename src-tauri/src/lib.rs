@@ -1,3 +1,4 @@
+pub mod cloud_sync;
 pub mod coach;
 pub mod explorer;
 pub mod forensic_extractor;
@@ -214,6 +215,7 @@ fn clean_slate_reset(state: State<'_, AppState>) -> Result<(), String> {
         }
     }
     let _ = CredentialStore::clear_all();
+    cloud_sync::clear_cached_status();
     *state.settings.lock().unwrap() = AppSettings::default();
     let _ = state.open_db()?;
     Ok(())
@@ -278,6 +280,7 @@ fn save_athlete_config(state: State<'_, AppState>, config: AthleteConfig) -> Res
     store.save_athlete_config(&config).map_err(|e| e.to_string())?;
     let mut s = state.settings.lock().unwrap();
     s.profile_onboarded = true;
+    spawn_cloud_sync_if_connected(store.root().to_path_buf());
     Ok(())
 }
 
@@ -431,6 +434,7 @@ async fn perform_full_garmin_sync(
         acts,
         &format!("Synced {acts} activities and {days_count} days."),
     );
+    spawn_cloud_sync_if_connected(store.root().to_path_buf());
 
     Ok((acts, days_count, weights_count, output.readiness_state))
 }
@@ -643,6 +647,7 @@ fn apply_coach_proposal(state: State<'_, AppState>, proposal: CoachUpdateProposa
             store.save_first_use_state(&first_use).map_err(|e| e.to_string())?;
         }
     }
+    spawn_cloud_sync_if_connected(store.root().to_path_buf());
     Ok(())
 }
 
@@ -1260,6 +1265,7 @@ fn save_plan_envelope(
         gear_inventory: gear.as_ref(),
     });
     output.persist(store.root()).map_err(|e| e.to_string())?;
+    spawn_cloud_sync_if_connected(store.root().to_path_buf());
 
     Ok(serde_json::json!({
         "plan": plan,
@@ -1731,6 +1737,68 @@ fn export_training_ledger(state: State<'_, AppState>, target_path: String) -> Re
     Ok(raw.lines().count())
 }
 
+fn spawn_cloud_sync_if_connected(shared_dir: PathBuf) {
+    if cfg!(test) {
+        return;
+    }
+    if CredentialStore::read_google_drive_credentials()
+        .refresh_token
+        .is_none()
+    {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        if let Ok(store) = SharedStore::new(Some(shared_dir)) {
+            let report = cloud_sync::sync_now(&store).await;
+            if let Some(err) = report.error {
+                eprintln!("[cloud_sync] background sync error: {err}");
+            }
+        }
+    });
+}
+
+#[tauri::command]
+fn get_cloud_sync_status() -> Result<cloud_sync::CloudSyncStatus, String> {
+    Ok(cloud_sync::get_cloud_sync_status())
+}
+
+#[tauri::command]
+fn save_google_drive_client_config(
+    client_id: String,
+    client_secret: Option<String>,
+) -> Result<cloud_sync::CloudSyncStatus, String> {
+    CredentialStore::save_google_drive_client_config(&client_id, client_secret.as_deref())
+        .map_err(|e| e.to_string())?;
+    Ok(cloud_sync::get_cloud_sync_status())
+}
+
+#[tauri::command]
+async fn sign_in_google_drive(
+    state: State<'_, AppState>,
+    client_id: String,
+    client_secret: Option<String>,
+) -> Result<cloud_sync::CloudSyncStatus, String> {
+    let store = state.load_store()?;
+    cloud_sync::sign_in_desktop(&client_id, client_secret.as_deref()).await?;
+    let _ = cloud_sync::sync_now(&store).await;
+    Ok(cloud_sync::get_cloud_sync_status())
+}
+
+#[tauri::command]
+async fn sync_google_drive_now(
+    state: State<'_, AppState>,
+) -> Result<cloud_sync::CloudSyncReport, String> {
+    let store = state.load_store()?;
+    Ok(cloud_sync::sync_now(&store).await)
+}
+
+#[tauri::command]
+fn disconnect_google_drive() -> Result<cloud_sync::CloudSyncStatus, String> {
+    CredentialStore::clear_google_drive_tokens().map_err(|e| e.to_string())?;
+    cloud_sync::clear_cached_status();
+    Ok(cloud_sync::get_cloud_sync_status())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1813,6 +1881,11 @@ pub fn run() {
             get_plan_file,
             save_plan_envelope,
             set_theme_mode,
+            get_cloud_sync_status,
+            save_google_drive_client_config,
+            sign_in_google_drive,
+            sync_google_drive_now,
+            disconnect_google_drive,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Splits Coach");

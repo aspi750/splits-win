@@ -1,0 +1,964 @@
+use crate::storage::{CredentialStore, SharedStore};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use chrono::{DateTime, Duration, Utc};
+use md5::{Digest as _, Md5};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+pub const DRIVE_APPDATA_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncGovernance {
+    RevisionJson,
+    TimestampJson,
+    MtimeFile,
+}
+
+pub const GOVERNANCE_WHITELIST: &[(&str, SyncGovernance, &str)] = &[
+    ("plan.json", SyncGovernance::RevisionJson, "application/json"),
+    (
+        "gear_inventory.json",
+        SyncGovernance::RevisionJson,
+        "application/json",
+    ),
+    (
+        "athlete_config.json",
+        SyncGovernance::TimestampJson,
+        "application/json",
+    ),
+    (
+        "readiness_state.json",
+        SyncGovernance::TimestampJson,
+        "application/json",
+    ),
+    (
+        "today_adapted_target.json",
+        SyncGovernance::TimestampJson,
+        "application/json",
+    ),
+    (
+        "outcomes.json",
+        SyncGovernance::TimestampJson,
+        "application/json",
+    ),
+    ("COACH_PROFILE.md", SyncGovernance::MtimeFile, "text/markdown"),
+    ("TRAINING_PLAN.md", SyncGovernance::MtimeFile, "text/markdown"),
+    ("ASPI_Training_Log.txt", SyncGovernance::MtimeFile, "text/plain"),
+    (
+        "recent_forensics.json",
+        SyncGovernance::MtimeFile,
+        "application/json",
+    ),
+];
+
+#[derive(Debug, Clone)]
+pub struct GoogleDriveSyncEndpoints {
+    pub auth_url: String,
+    pub token_url: String,
+    pub drive_api_base: String,
+    pub drive_upload_base: String,
+}
+
+impl Default for GoogleDriveSyncEndpoints {
+    fn default() -> Self {
+        Self {
+            auth_url: "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
+            token_url: "https://oauth2.googleapis.com/token".to_string(),
+            drive_api_base: "https://www.googleapis.com/drive/v3".to_string(),
+            drive_upload_base: "https://www.googleapis.com/upload/drive/v3".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CloudSyncReport {
+    pub pulled: Vec<String>,
+    pub pushed: Vec<String>,
+    pub equal: Vec<String>,
+    pub synced_at: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudSyncStatus {
+    pub connected: bool,
+    pub has_client_id: bool,
+    pub client_id: Option<String>,
+    pub has_client_secret: bool,
+    pub last_sync_at: Option<String>,
+    pub last_report: Option<CloudSyncReport>,
+}
+
+static SYNC_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static LAST_REPORT: OnceLock<Mutex<Option<CloudSyncReport>>> = OnceLock::new();
+
+fn last_report_cell() -> &'static Mutex<Option<CloudSyncReport>> {
+    LAST_REPORT.get_or_init(|| Mutex::new(None))
+}
+
+struct InFlightGuard;
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        SYNC_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
+
+pub fn generate_code_verifier() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub fn code_challenge_s256(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    URL_SAFE_NO_PAD.encode(digest)
+}
+
+pub fn md5_hex(data: &[u8]) -> String {
+    let digest = Md5::digest(data);
+    let mut out = String::with_capacity(32);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+pub fn clear_cached_status() {
+    if let Ok(mut guard) = last_report_cell().lock() {
+        *guard = None;
+    }
+}
+
+pub fn get_cloud_sync_status_at(creds_path: &Path) -> CloudSyncStatus {
+    let creds = CredentialStore::read_google_drive_credentials_at(creds_path);
+    let last_report = last_report_cell()
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let last_sync_at = last_report.as_ref().map(|r| r.synced_at.clone());
+    CloudSyncStatus {
+        connected: creds.refresh_token.is_some(),
+        has_client_id: creds.client_id.is_some(),
+        client_id: creds.client_id,
+        has_client_secret: creds.client_secret.is_some(),
+        last_sync_at,
+        last_report,
+    }
+}
+
+pub fn get_cloud_sync_status() -> CloudSyncStatus {
+    get_cloud_sync_status_at(&CredentialStore::default_credentials_path())
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    expires_in: Option<i64>,
+    refresh_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenErrorResponse {
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DriveFileListResponse {
+    files: Vec<DriveFile>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveFile {
+    id: String,
+    name: String,
+    modified_time: Option<String>,
+    md5_checksum: Option<String>,
+    #[allow(dead_code)]
+    size: Option<String>,
+}
+
+impl DriveFile {
+    fn modified_at(&self) -> Option<DateTime<Utc>> {
+        self.modified_time.as_deref().and_then(parse_iso8601_utc)
+    }
+}
+
+pub async fn sign_in_desktop(client_id: &str, client_secret: Option<&str>) -> Result<(), String> {
+    sign_in_desktop_at(
+        client_id,
+        client_secret,
+        &CredentialStore::default_credentials_path(),
+        &GoogleDriveSyncEndpoints::default(),
+    )
+    .await
+}
+
+pub async fn sign_in_desktop_at(
+    client_id: &str,
+    client_secret: Option<&str>,
+    creds_path: &Path,
+    endpoints: &GoogleDriveSyncEndpoints,
+) -> Result<(), String> {
+    let trimmed_id = client_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("Enter a Google OAuth Client ID before signing in.".to_string());
+    }
+    let normalized_secret = client_secret.map(str::trim).unwrap_or("");
+    CredentialStore::save_google_drive_client_config_at(
+        creds_path,
+        trimmed_id,
+        Some(normalized_secret),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let verifier = generate_code_verifier();
+    let challenge = code_challenge_s256(&verifier);
+    let expected_state = generate_code_verifier();
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("Failed to bind OAuth loopback listener: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Failed to read OAuth listener port: {e}"))?
+        .port();
+    let redirect_uri = format!("http://127.0.0.1:{port}/oauth2/callback");
+
+    let mut auth_url = url::Url::parse(&endpoints.auth_url)
+        .map_err(|e| format!("Invalid Google OAuth auth URL: {e}"))?;
+    auth_url
+        .query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", trimmed_id)
+        .append_pair("redirect_uri", &redirect_uri)
+        .append_pair("scope", DRIVE_APPDATA_SCOPE)
+        .append_pair("access_type", "offline")
+        .append_pair("prompt", "consent")
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", &expected_state);
+
+    open_auth_browser(auth_url.as_str())?;
+
+    let code = wait_for_loopback_code(&listener, &expected_state, std::time::Duration::from_secs(180)).await?;
+
+    let client = reqwest::Client::new();
+    let mut form_params: Vec<(&str, &str)> = vec![
+        ("code", code.as_str()),
+        ("client_id", trimmed_id),
+        ("redirect_uri", redirect_uri.as_str()),
+        ("grant_type", "authorization_code"),
+        ("code_verifier", verifier.as_str()),
+    ];
+    if !normalized_secret.is_empty() {
+        form_params.push(("client_secret", normalized_secret));
+    }
+
+    let token = post_token_request(&client, &endpoints.token_url, &form_params).await?;
+    let expiry = Utc::now() + Duration::seconds(token.expires_in.unwrap_or(3600));
+    CredentialStore::save_google_drive_tokens_at(
+        creds_path,
+        token.refresh_token.as_deref(),
+        &token.access_token,
+        &expiry.to_rfc3339(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn open_auth_browser(auth_url: &str) -> Result<(), String> {
+    open::that(auth_url).map_err(|e| format!("Failed to open browser for Google sign-in: {e}"))
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn open_auth_browser(_auth_url: &str) -> Result<(), String> {
+    Err("Desktop loopback OAuth browser launch is not supported on mobile targets.".to_string())
+}
+
+async fn wait_for_loopback_code(
+    listener: &TcpListener,
+    expected_state: &str,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let (mut socket, _) = listener
+                .accept()
+                .await
+                .map_err(|e| format!("OAuth loopback accept error: {e}"))?;
+
+            let mut buf = vec![0u8; 16_384];
+            let n = socket
+                .read(&mut buf)
+                .await
+                .map_err(|e| format!("OAuth loopback read error: {e}"))?;
+            if n == 0 {
+                continue;
+            }
+            let raw = String::from_utf8_lossy(&buf[..n]);
+            let first_line = raw.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let _method = parts.next();
+            let target = parts.next().unwrap_or("/");
+
+            let Ok(parsed) = url::Url::parse(&format!("http://127.0.0.1{target}")) else {
+                write_http_response(
+                    &mut socket,
+                    "400 Bad Request",
+                    "<p>Invalid OAuth callback URL.</p>",
+                )
+                .await;
+                continue;
+            };
+
+            if parsed.path() != "/oauth2/callback" {
+                write_http_response(&mut socket, "404 Not Found", "<p>Not Found</p>").await;
+                continue;
+            }
+
+            let params: HashMap<String, String> = parsed
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+
+            if let Some(err) = params.get("error").filter(|s| !s.is_empty()) {
+                let desc = params
+                    .get("error_description")
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| err.clone());
+                let html = format!(
+                    "<!doctype html><html><body><h2>Google Drive connection cancelled</h2><p>{desc}</p></body></html>"
+                );
+                write_http_response(&mut socket, "200 OK", &html).await;
+                return Err(format!("Google OAuth error: {desc}"));
+            }
+
+            if params.get("state").map(String::as_str) != Some(expected_state) {
+                write_http_response(
+                    &mut socket,
+                    "400 Bad Request",
+                    "<!doctype html><html><body><h2>Security check failed</h2><p>OAuth state mismatch.</p></body></html>",
+                )
+                .await;
+                return Err("OAuth state mismatch in callback.".to_string());
+            }
+
+            let Some(code) = params.get("code").filter(|s| !s.is_empty()).cloned() else {
+                write_http_response(
+                    &mut socket,
+                    "400 Bad Request",
+                    "<!doctype html><html><body><h2>Authorization failed</h2><p>Missing authorization code.</p></body></html>",
+                )
+                .await;
+                return Err("OAuth callback did not include an authorization code.".to_string());
+            };
+
+            let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Splits Coach</title></head><body style=\"font-family:system-ui,-apple-system,sans-serif;padding:40px;text-align:center;\"><h2>Connected to Splits Coach</h2><p>Google Drive appDataFolder access is enabled. You can close this tab.</p></body></html>";
+            write_http_response(&mut socket, "200 OK", html).await;
+            return Ok(code);
+        }
+    })
+    .await
+    .map_err(|_| "Google sign-in timed out after 180 seconds.".to_string())?
+}
+
+async fn write_http_response(socket: &mut tokio::net::TcpStream, status: &str, html: &str) {
+    let body = html.as_bytes();
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = socket.write_all(header.as_bytes()).await;
+    let _ = socket.write_all(body).await;
+    let _ = socket.flush().await;
+    let _ = socket.shutdown().await;
+}
+
+pub async fn valid_access_token_at(
+    client: &reqwest::Client,
+    creds_path: &Path,
+    endpoints: &GoogleDriveSyncEndpoints,
+    now: DateTime<Utc>,
+) -> Result<String, String> {
+    let creds = CredentialStore::read_google_drive_credentials_at(creds_path);
+    if let (Some(access), Some(expiry_str)) = (&creds.access_token, &creds.token_expiry) {
+        if let Some(expiry) = parse_iso8601_utc(expiry_str) {
+            if expiry > now + Duration::seconds(60) {
+                return Ok(access.clone());
+            }
+        }
+    }
+
+    let refresh_token = creds
+        .refresh_token
+        .ok_or_else(|| "Google Drive is not connected.".to_string())?;
+    let client_id = creds
+        .client_id
+        .ok_or_else(|| "Missing Google OAuth Client ID.".to_string())?;
+
+    let mut form_params: Vec<(&str, &str)> = vec![
+        ("refresh_token", refresh_token.as_str()),
+        ("client_id", client_id.as_str()),
+        ("grant_type", "refresh_token"),
+    ];
+    if let Some(ref secret) = creds.client_secret {
+        form_params.push(("client_secret", secret.as_str()));
+    }
+
+    let token = post_token_request(client, &endpoints.token_url, &form_params).await?;
+    let next_expiry = now + Duration::seconds(token.expires_in.unwrap_or(3600));
+    CredentialStore::save_google_drive_tokens_at(
+        creds_path,
+        token.refresh_token.as_deref(),
+        &token.access_token,
+        &next_expiry.to_rfc3339(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(token.access_token)
+}
+
+async fn post_token_request(
+    client: &reqwest::Client,
+    token_url: &str,
+    form_params: &[(&str, &str)],
+) -> Result<TokenResponse, String> {
+    let resp = client
+        .post(token_url)
+        .form(form_params)
+        .send()
+        .await
+        .map_err(|e| format!("OAuth token request failed: {e}"))?;
+
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading OAuth token response: {e}"))?;
+
+    if !status.is_success() {
+        if let Ok(err_obj) = serde_json::from_slice::<TokenErrorResponse>(&bytes) {
+            let parts: Vec<String> = [err_obj.error, err_obj.error_description]
+                .into_iter()
+                .flatten()
+                .collect();
+            if !parts.is_empty() {
+                return Err(format!("OAuth token exchange failed: {}", parts.join(": ")));
+            }
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        return Err(format!("OAuth token exchange failed ({status}): {text}"));
+    }
+
+    serde_json::from_slice::<TokenResponse>(&bytes)
+        .map_err(|e| format!("Failed decoding OAuth token response: {e}"))
+}
+
+pub async fn sync_now(store: &SharedStore) -> CloudSyncReport {
+    if SYNC_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return last_report_cell()
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| CloudSyncReport {
+                pulled: vec![],
+                pushed: vec![],
+                equal: vec![],
+                synced_at: Utc::now().to_rfc3339(),
+                error: None,
+            });
+    }
+    let _guard = InFlightGuard;
+
+    let report = sync_now_at(
+        store,
+        &CredentialStore::default_credentials_path(),
+        &GoogleDriveSyncEndpoints::default(),
+    )
+    .await;
+
+    if let Ok(mut slot) = last_report_cell().lock() {
+        *slot = Some(report.clone());
+    }
+    report
+}
+
+pub async fn sync_now_at(
+    store: &SharedStore,
+    creds_path: &Path,
+    endpoints: &GoogleDriveSyncEndpoints,
+) -> CloudSyncReport {
+    let mut pulled = Vec::new();
+    let mut pushed = Vec::new();
+    let mut equal = Vec::new();
+
+    match sync_now_inner(
+        store,
+        creds_path,
+        endpoints,
+        &mut pulled,
+        &mut pushed,
+        &mut equal,
+    )
+    .await
+    {
+        Ok(()) => CloudSyncReport {
+            pulled,
+            pushed,
+            equal,
+            synced_at: Utc::now().to_rfc3339(),
+            error: None,
+        },
+        Err(err) => CloudSyncReport {
+            pulled,
+            pushed,
+            equal,
+            synced_at: Utc::now().to_rfc3339(),
+            error: Some(err),
+        },
+    }
+}
+
+async fn sync_now_inner(
+    store: &SharedStore,
+    creds_path: &Path,
+    endpoints: &GoogleDriveSyncEndpoints,
+    pulled: &mut Vec<String>,
+    pushed: &mut Vec<String>,
+    equal: &mut Vec<String>,
+) -> Result<(), String> {
+    let client = reqwest::Client::new();
+    let access_token = valid_access_token_at(&client, creds_path, endpoints, Utc::now()).await?;
+    let remote_files = list_app_data_files(&client, endpoints, &access_token).await?;
+
+    for &(filename, governance, mime_type) in GOVERNANCE_WHITELIST {
+        let local_entry = store
+            .read_bytes_with_mtime(filename)
+            .map_err(|e| e.to_string())?;
+        let remote_entry = remote_files.get(filename);
+
+        match (local_entry, remote_entry) {
+            (None, None) => {}
+            (Some((local_bytes, _)), None) => {
+                create_remote_file(
+                    &client,
+                    endpoints,
+                    &access_token,
+                    filename,
+                    &local_bytes,
+                    mime_type,
+                )
+                .await?;
+                pushed.push(filename.to_string());
+            }
+            (None, Some(remote)) => {
+                let remote_bytes =
+                    download_remote_file(&client, endpoints, &access_token, &remote.id).await?;
+                store
+                    .write_cloud_synced_bytes(filename, &remote_bytes)
+                    .map_err(|e| e.to_string())?;
+                pulled.push(filename.to_string());
+            }
+            (Some((local_bytes, local_mtime)), Some(remote)) => {
+                let local_md5 = md5_hex(&local_bytes);
+                if remote
+                    .md5_checksum
+                    .as_deref()
+                    .map(|m| m.eq_ignore_ascii_case(&local_md5))
+                    == Some(true)
+                {
+                    equal.push(filename.to_string());
+                    continue;
+                }
+
+                match governance {
+                    SyncGovernance::RevisionJson => {
+                        let remote_bytes =
+                            download_remote_file(&client, endpoints, &access_token, &remote.id)
+                                .await?;
+                        if remote_bytes == local_bytes {
+                            equal.push(filename.to_string());
+                            continue;
+                        }
+                        let direction = resolve_revision_conflict(
+                            &local_bytes,
+                            local_mtime,
+                            &remote_bytes,
+                            remote.modified_at(),
+                        );
+                        apply_conflict_direction(
+                            direction,
+                            &client,
+                            endpoints,
+                            &access_token,
+                            store,
+                            filename,
+                            mime_type,
+                            &local_bytes,
+                            &remote_bytes,
+                            &remote.id,
+                            pulled,
+                            pushed,
+                            equal,
+                        )
+                        .await?;
+                    }
+                    SyncGovernance::TimestampJson => {
+                        let remote_bytes =
+                            download_remote_file(&client, endpoints, &access_token, &remote.id)
+                                .await?;
+                        if remote_bytes == local_bytes {
+                            equal.push(filename.to_string());
+                            continue;
+                        }
+                        let direction = resolve_timestamp_conflict(
+                            &local_bytes,
+                            local_mtime,
+                            &remote_bytes,
+                            remote.modified_at(),
+                        );
+                        apply_conflict_direction(
+                            direction,
+                            &client,
+                            endpoints,
+                            &access_token,
+                            store,
+                            filename,
+                            mime_type,
+                            &local_bytes,
+                            &remote_bytes,
+                            &remote.id,
+                            pulled,
+                            pushed,
+                            equal,
+                        )
+                        .await?;
+                    }
+                    SyncGovernance::MtimeFile => {
+                        let remote_mtime =
+                            remote.modified_at().unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+                        let delta_ms = (local_mtime - remote_mtime).num_milliseconds();
+                        if delta_ms < -500 {
+                            let remote_bytes =
+                                download_remote_file(&client, endpoints, &access_token, &remote.id)
+                                    .await?;
+                            store
+                                .write_cloud_synced_bytes(filename, &remote_bytes)
+                                .map_err(|e| e.to_string())?;
+                            pulled.push(filename.to_string());
+                        } else if delta_ms > 500 {
+                            update_remote_file(
+                                &client,
+                                endpoints,
+                                &access_token,
+                                &remote.id,
+                                &local_bytes,
+                                mime_type,
+                            )
+                            .await?;
+                            pushed.push(filename.to_string());
+                        } else {
+                            equal.push(filename.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConflictDirection {
+    PullRemote,
+    PushLocal,
+    Equal,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_conflict_direction(
+    direction: ConflictDirection,
+    client: &reqwest::Client,
+    endpoints: &GoogleDriveSyncEndpoints,
+    access_token: &str,
+    store: &SharedStore,
+    filename: &str,
+    mime_type: &str,
+    local_bytes: &[u8],
+    remote_bytes: &[u8],
+    remote_file_id: &str,
+    pulled: &mut Vec<String>,
+    pushed: &mut Vec<String>,
+    equal: &mut Vec<String>,
+) -> Result<(), String> {
+    match direction {
+        ConflictDirection::PullRemote => {
+            store
+                .write_cloud_synced_bytes(filename, remote_bytes)
+                .map_err(|e| e.to_string())?;
+            pulled.push(filename.to_string());
+        }
+        ConflictDirection::PushLocal => {
+            update_remote_file(
+                client,
+                endpoints,
+                access_token,
+                remote_file_id,
+                local_bytes,
+                mime_type,
+            )
+            .await?;
+            pushed.push(filename.to_string());
+        }
+        ConflictDirection::Equal => {
+            equal.push(filename.to_string());
+        }
+    }
+    Ok(())
+}
+
+fn resolve_revision_conflict(
+    local_bytes: &[u8],
+    local_mtime: DateTime<Utc>,
+    remote_bytes: &[u8],
+    remote_mtime: Option<DateTime<Utc>>,
+) -> ConflictDirection {
+    let local_rev = extract_revision(local_bytes);
+    let remote_rev = extract_revision(remote_bytes);
+
+    if let (Some(l), Some(r)) = (local_rev, remote_rev) {
+        if l != r {
+            return if r > l {
+                ConflictDirection::PullRemote
+            } else {
+                ConflictDirection::PushLocal
+            };
+        }
+    }
+
+    resolve_timestamp_conflict(local_bytes, local_mtime, remote_bytes, remote_mtime)
+}
+
+fn resolve_timestamp_conflict(
+    local_bytes: &[u8],
+    local_mtime: DateTime<Utc>,
+    remote_bytes: &[u8],
+    remote_mtime: Option<DateTime<Utc>>,
+) -> ConflictDirection {
+    let local_ts = extract_timestamp(local_bytes).unwrap_or(local_mtime);
+    let remote_ts = extract_timestamp(remote_bytes)
+        .or(remote_mtime)
+        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+    let delta_ms = (local_ts - remote_ts).num_milliseconds();
+    if delta_ms < -500 {
+        ConflictDirection::PullRemote
+    } else if delta_ms > 500 {
+        ConflictDirection::PushLocal
+    } else {
+        ConflictDirection::Equal
+    }
+}
+
+fn extract_revision(bytes: &[u8]) -> Option<i64> {
+    let val: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    val.get("revision").and_then(|v| v.as_i64())
+}
+
+fn extract_timestamp(bytes: &[u8]) -> Option<DateTime<Utc>> {
+    let val: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    for key in ["updated_at", "updatedAt", "generated_at"] {
+        if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
+            if let Some(dt) = parse_iso8601_utc(s) {
+                return Some(dt);
+            }
+        }
+    }
+    None
+}
+
+fn parse_iso8601_utc(raw: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw.trim())
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+async fn list_app_data_files(
+    client: &reqwest::Client,
+    endpoints: &GoogleDriveSyncEndpoints,
+    access_token: &str,
+) -> Result<HashMap<String, DriveFile>, String> {
+    let base = endpoints.drive_api_base.trim_end_matches('/');
+    let url = format!(
+        "{base}/files?spaces=appDataFolder&fields=files(id,name,modifiedTime,md5Checksum,size)&pageSize=100"
+    );
+    let resp = client
+        .get(&url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|e| format!("Google Drive list failed: {e}"))?;
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading Google Drive list response: {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "Google Drive list error ({status}): {}",
+            String::from_utf8_lossy(&bytes)
+        ));
+    }
+
+    let decoded: DriveFileListResponse = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Failed decoding Google Drive file list: {e}"))?;
+
+    let mut by_name: HashMap<String, DriveFile> = HashMap::new();
+    for file in decoded.files {
+        match by_name.get(&file.name) {
+            Some(existing) => {
+                let existing_ts = existing.modified_at().unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+                let candidate_ts = file.modified_at().unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+                if candidate_ts > existing_ts {
+                    by_name.insert(file.name.clone(), file);
+                }
+            }
+            None => {
+                by_name.insert(file.name.clone(), file);
+            }
+        }
+    }
+    Ok(by_name)
+}
+
+async fn download_remote_file(
+    client: &reqwest::Client,
+    endpoints: &GoogleDriveSyncEndpoints,
+    access_token: &str,
+    file_id: &str,
+) -> Result<Vec<u8>, String> {
+    let base = endpoints.drive_api_base.trim_end_matches('/');
+    let url = format!("{base}/files/{file_id}?alt=media");
+    let resp = client
+        .get(&url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|e| format!("Google Drive download failed: {e}"))?;
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading Google Drive download body: {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "Google Drive download error ({status}): {}",
+            String::from_utf8_lossy(&bytes)
+        ));
+    }
+    Ok(bytes.to_vec())
+}
+
+async fn create_remote_file(
+    client: &reqwest::Client,
+    endpoints: &GoogleDriveSyncEndpoints,
+    access_token: &str,
+    filename: &str,
+    data: &[u8],
+    mime_type: &str,
+) -> Result<(), String> {
+    let base = endpoints.drive_upload_base.trim_end_matches('/');
+    let url = format!(
+        "{base}/files?uploadType=multipart&fields=id,name,modifiedTime,md5Checksum"
+    );
+    let boundary = format!("SplitsBoundary-{}", uuid::Uuid::new_v4());
+    let metadata_json = serde_json::json!({
+        "name": filename,
+        "parents": ["appDataFolder"],
+    })
+    .to_string();
+
+    let mut body = Vec::new();
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(b"Content-Type: application/json; charset=UTF-8\r\n\r\n");
+    body.extend_from_slice(metadata_json.as_bytes());
+    body.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(format!("Content-Type: {mime_type}\r\n\r\n").as_bytes());
+    body.extend_from_slice(data);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let resp = client
+        .post(&url)
+        .bearer_auth(access_token)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/related; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("Google Drive create failed: {e}"))?;
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading Google Drive create response: {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "Google Drive create error ({status}): {}",
+            String::from_utf8_lossy(&bytes)
+        ));
+    }
+    Ok(())
+}
+
+async fn update_remote_file(
+    client: &reqwest::Client,
+    endpoints: &GoogleDriveSyncEndpoints,
+    access_token: &str,
+    file_id: &str,
+    data: &[u8],
+    mime_type: &str,
+) -> Result<(), String> {
+    let base = endpoints.drive_upload_base.trim_end_matches('/');
+    let url = format!(
+        "{base}/files/{file_id}?uploadType=media&fields=id,name,modifiedTime,md5Checksum"
+    );
+    let resp = client
+        .patch(&url)
+        .bearer_auth(access_token)
+        .header(reqwest::header::CONTENT_TYPE, mime_type)
+        .body(data.to_vec())
+        .send()
+        .await
+        .map_err(|e| format!("Google Drive update failed: {e}"))?;
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading Google Drive update response: {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "Google Drive update error ({status}): {}",
+            String::from_utf8_lossy(&bytes)
+        ));
+    }
+    Ok(())
+}

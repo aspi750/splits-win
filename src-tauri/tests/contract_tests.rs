@@ -5433,3 +5433,339 @@ fn recent_activity_yesterday_includes_live_readiness_and_next_day_guidance() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// MARK: - Stage 4.1 Google Drive Cloud Sync Tests
+
+#[derive(Default)]
+struct MockDriveState {
+    files: Vec<(String, String, String, Vec<u8>)>, // (id, name, modified_time, bytes)
+    recorded_requests: Vec<(String, String, Vec<u8>)>, // (method, target, body)
+}
+
+async fn start_mock_drive_server(
+    state: std::sync::Arc<std::sync::Mutex<MockDriveState>>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let st = state.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 8192];
+                let header_end;
+                loop {
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let header_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let mut lines = header_str.lines();
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET").to_string();
+                let target = parts.next().unwrap_or("/").to_string();
+
+                let mut content_len: usize = 0;
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                while raw.len() < header_end + content_len {
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let body = raw[header_end..raw.len().min(header_end + content_len)].to_vec();
+
+                let (status, resp_body) = {
+                    let mut guard = st.lock().unwrap();
+                    guard
+                        .recorded_requests
+                        .push((method.clone(), target.clone(), body.clone()));
+
+                    if method == "POST" && target == "/token" {
+                        (
+                            "200 OK",
+                            br#"{"access_token":"fresh-access-123","expires_in":3600,"token_type":"Bearer"}"#.to_vec(),
+                        )
+                    } else if method == "GET" && target.starts_with("/drive/v3/files?spaces=appDataFolder") {
+                        let items: Vec<serde_json::Value> = guard
+                            .files
+                            .iter()
+                            .map(|(id, name, modified, bytes)| {
+                                serde_json::json!({
+                                    "id": id,
+                                    "name": name,
+                                    "modifiedTime": modified,
+                                    "md5Checksum": splits_win_lib::cloud_sync::md5_hex(bytes),
+                                    "size": bytes.len().to_string(),
+                                })
+                            })
+                            .collect();
+                        let json = serde_json::json!({ "files": items }).to_string();
+                        ("200 OK", json.into_bytes())
+                    } else if method == "GET" && target.starts_with("/drive/v3/files/") && target.ends_with("?alt=media") {
+                        let id = target
+                            .trim_start_matches("/drive/v3/files/")
+                            .trim_end_matches("?alt=media");
+                        if let Some((_, _, _, bytes)) = guard.files.iter().find(|(fid, _, _, _)| fid == id) {
+                            ("200 OK", bytes.clone())
+                        } else {
+                            ("404 Not Found", b"{}".to_vec())
+                        }
+                    } else if method == "POST" && target.starts_with("/upload/drive/v3/files?uploadType=multipart") {
+                        let new_id = format!("mock-id-{}", guard.files.len() + 1);
+                        let resp = serde_json::json!({
+                            "id": new_id,
+                            "name": "uploaded",
+                            "modifiedTime": "2026-12-03T10:00:00Z",
+                        })
+                        .to_string();
+                        ("200 OK", resp.into_bytes())
+                    } else if method == "PATCH" && target.starts_with("/upload/drive/v3/files/") {
+                        let id = target
+                            .trim_start_matches("/upload/drive/v3/files/")
+                            .split('?')
+                            .next()
+                            .unwrap_or("");
+                        if let Some(entry) = guard.files.iter_mut().find(|(fid, _, _, _)| fid == id) {
+                            entry.3 = body.clone();
+                        }
+                        let resp = serde_json::json!({
+                            "id": id,
+                            "name": "patched",
+                            "modifiedTime": "2026-12-03T10:00:00Z",
+                        })
+                        .to_string();
+                        ("200 OK", resp.into_bytes())
+                    } else {
+                        ("404 Not Found", b"{}".to_vec())
+                    }
+                };
+
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&resp_body).await;
+                let _ = socket.flush().await;
+            });
+        }
+    });
+
+    (base_url, handle)
+}
+
+#[test]
+fn pkce_s256_matches_rfc7636_test_vector() {
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    assert_eq!(splits_win_lib::cloud_sync::code_challenge_s256(verifier), expected);
+
+    let generated = splits_win_lib::cloud_sync::generate_code_verifier();
+    assert!(generated.len() >= 43);
+    assert!(!generated.contains('+'));
+    assert!(!generated.contains('/'));
+    assert!(!generated.contains('='));
+}
+
+#[test]
+fn cloud_sync_refreshes_expired_token_resolves_conflicts_and_enforces_whitelist() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        use splits_win_lib::cloud_sync::{
+            sync_now_at, valid_access_token_at, GoogleDriveSyncEndpoints,
+        };
+
+        let dir = make_temp_dir("cloud-sync");
+        let store = SharedStore::new(Some(dir.clone())).unwrap();
+        let creds_path = dir.join("test_credentials.json");
+
+        let mock_state = std::sync::Arc::new(std::sync::Mutex::new(MockDriveState::default()));
+        let (base_url, server_handle) = start_mock_drive_server(mock_state.clone()).await;
+        let endpoints = GoogleDriveSyncEndpoints {
+            auth_url: format!("{base_url}/auth"),
+            token_url: format!("{base_url}/token"),
+            drive_api_base: format!("{base_url}/drive/v3"),
+            drive_upload_base: format!("{base_url}/upload/drive/v3"),
+        };
+
+        // 1. Expired access token refreshes transparently and persists new token
+        let now = Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap();
+        CredentialStore::save_google_drive_client_config_at(
+            &creds_path,
+            "win-client-id",
+            Some("win-client-secret"),
+        )
+        .unwrap();
+        CredentialStore::save_google_drive_tokens_at(
+            &creds_path,
+            Some("refresh-win-1"),
+            "expired-token",
+            &(now - Duration::seconds(120)).to_rfc3339(),
+        )
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let fresh_token = valid_access_token_at(&client, &creds_path, &endpoints, now)
+            .await
+            .unwrap();
+        assert_eq!(fresh_token, "fresh-access-123");
+        assert_eq!(
+            CredentialStore::read_google_drive_credentials_at(&creds_path).access_token.as_deref(),
+            Some("fresh-access-123")
+        );
+        {
+            let guard = mock_state.lock().unwrap();
+            assert_eq!(guard.recorded_requests.len(), 1);
+            let body_str = String::from_utf8_lossy(&guard.recorded_requests[0].2);
+            assert!(body_str.contains("grant_type=refresh_token"));
+            assert!(body_str.contains("refresh_token=refresh-win-1"));
+        }
+
+        // Subsequent call within validity window uses cached token without hitting /token
+        let cached = valid_access_token_at(&client, &creds_path, &endpoints, now + Duration::seconds(30))
+            .await
+            .unwrap();
+        assert_eq!(cached, "fresh-access-123");
+        assert_eq!(mock_state.lock().unwrap().recorded_requests.len(), 1);
+
+        // Save valid far-future expiry in real-time UTC for sync_now_at
+        let real_now = Utc::now();
+        CredentialStore::save_google_drive_tokens_at(
+            &creds_path,
+            None,
+            "fresh-access-123",
+            &(real_now + Duration::hours(1)).to_rfc3339(),
+        )
+        .unwrap();
+
+        // 2. Revision-governed plan.json pull (with .backups/ snapshot) + Timestamp + MD5 no-op
+        let local_plan_rev2 = br#"{"version":1,"revision":2,"updated_at":"2026-12-01T10:00:00Z","updated_by":"local","sessions":[]}"#.to_vec();
+        let remote_plan_rev4 = br#"{"version":1,"revision":4,"updated_at":"2026-12-02T10:00:00Z","updated_by":"remote","sessions":[]}"#.to_vec();
+        let local_cfg_old = br#"{"updatedAt":"2026-12-01T08:00:00Z","specs":{"displayName":"Old"}}"#.to_vec();
+        let remote_cfg_new = br#"{"updatedAt":"2026-12-03T08:00:00Z","specs":{"displayName":"New"}}"#.to_vec();
+        let matching_profile = b"# Athlete Profile\nSynced\n".to_vec();
+
+        std::fs::write(dir.join("plan.json"), &local_plan_rev2).unwrap();
+        std::fs::write(dir.join("athlete_config.json"), &local_cfg_old).unwrap();
+        std::fs::write(dir.join("COACH_PROFILE.md"), &matching_profile).unwrap();
+
+        {
+            let mut guard = mock_state.lock().unwrap();
+            guard.recorded_requests.clear();
+            guard.files = vec![
+                ("id-plan".into(), "plan.json".into(), "2026-12-02T10:00:00Z".into(), remote_plan_rev4.clone()),
+                ("id-cfg".into(), "athlete_config.json".into(), "2026-12-03T08:00:00Z".into(), remote_cfg_new.clone()),
+                ("id-prof".into(), "COACH_PROFILE.md".into(), "2026-12-01T08:00:00Z".into(), matching_profile.clone()),
+            ];
+        }
+
+        let pull_report = sync_now_at(&store, &creds_path, &endpoints).await;
+        assert!(pull_report.error.is_none());
+        assert_eq!(pull_report.pulled, vec!["plan.json", "athlete_config.json"]);
+        assert_eq!(pull_report.equal, vec!["COACH_PROFILE.md"]);
+        assert!(pull_report.pushed.is_empty());
+
+        assert_eq!(std::fs::read(dir.join("plan.json")).unwrap(), remote_plan_rev4);
+        assert_eq!(std::fs::read(dir.join("athlete_config.json")).unwrap(), remote_cfg_new);
+
+        let backups: Vec<_> = std::fs::read_dir(dir.join(".backups"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
+        let plan_backup = backups
+            .iter()
+            .find(|p| p.file_name().and_then(|s| s.to_str()).unwrap_or("").starts_with("plan_"))
+            .expect("expected .backups/plan_*.json snapshot");
+        assert_eq!(std::fs::read(plan_backup).unwrap(), local_plan_rev2);
+
+        // Verify MD5-equal COACH_PROFILE.md never triggered download or upload
+        {
+            let guard = mock_state.lock().unwrap();
+            assert!(!guard.recorded_requests.iter().any(|(_, t, _)| t.contains("id-prof")));
+        }
+
+        // 3. Higher local revision & timestamp push via PATCH
+        let local_plan_rev5 = br#"{"version":1,"revision":5,"updated_at":"2026-12-03T12:00:00Z","updated_by":"local","sessions":[]}"#.to_vec();
+        let local_cfg_newest = br#"{"updatedAt":"2026-12-04T09:00:00Z","specs":{"displayName":"NewestLocal"}}"#.to_vec();
+        std::fs::write(dir.join("plan.json"), &local_plan_rev5).unwrap();
+        std::fs::write(dir.join("athlete_config.json"), &local_cfg_newest).unwrap();
+
+        let push_report = sync_now_at(&store, &creds_path, &endpoints).await;
+        assert!(push_report.error.is_none());
+        assert_eq!(push_report.pushed, vec!["plan.json", "athlete_config.json"]);
+        assert_eq!(push_report.equal, vec!["COACH_PROFILE.md"]);
+        {
+            let guard = mock_state.lock().unwrap();
+            let remote_plan = guard.files.iter().find(|f| f.0 == "id-plan").unwrap();
+            assert_eq!(remote_plan.3, local_plan_rev5);
+            let remote_cfg = guard.files.iter().find(|f| f.0 == "id-cfg").unwrap();
+            assert_eq!(remote_cfg.3, local_cfg_newest);
+        }
+
+        // 4. Governance whitelist enforcement: forbidden files never uploaded
+        let dir2 = make_temp_dir("cloud-sync-whitelist");
+        let store2 = SharedStore::new(Some(dir2.clone())).unwrap();
+        std::fs::write(dir2.join("default.store"), b"sqlite").unwrap();
+        std::fs::write(dir2.join("sample.fit"), b"fitbytes").unwrap();
+        std::fs::write(dir2.join("credentials.json"), b"{\"secret\":\"123\"}").unwrap();
+        std::fs::write(dir2.join("coach_usage.log"), b"{\"tokens\":10}\n").unwrap();
+        std::fs::write(dir2.join("COACH_PROFILE.md"), b"# Whitelisted\n").unwrap();
+
+        {
+            let mut guard = mock_state.lock().unwrap();
+            guard.files.clear();
+            guard.recorded_requests.clear();
+        }
+
+        let wl_report = sync_now_at(&store2, &creds_path, &endpoints).await;
+        assert!(wl_report.error.is_none());
+        assert_eq!(wl_report.pushed, vec!["COACH_PROFILE.md"]);
+        assert!(wl_report.pulled.is_empty());
+
+        {
+            let guard = mock_state.lock().unwrap();
+            let uploads: Vec<&(String, String, Vec<u8>)> = guard
+                .recorded_requests
+                .iter()
+                .filter(|(m, t, _)| m == "POST" && t.contains("uploadType=multipart"))
+                .collect();
+            assert_eq!(uploads.len(), 1);
+            let body_text = String::from_utf8_lossy(&uploads[0].2);
+            assert!(body_text.contains("COACH_PROFILE.md"));
+            assert!(!body_text.contains("default.store"));
+            assert!(!body_text.contains("sample.fit"));
+            assert!(!body_text.contains("credentials.json"));
+            assert!(!body_text.contains("coach_usage.log"));
+        }
+
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    });
+}
