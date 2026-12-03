@@ -1246,6 +1246,88 @@ pub fn default_temp_source() -> String {
     "watch_internal".to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SportFamily {
+    Running,
+    Swimming,
+    Cycling,
+    StrengthHiit,
+    OtherCardio,
+}
+
+impl SportFamily {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SportFamily::Running => "running",
+            SportFamily::Swimming => "swimming",
+            SportFamily::Cycling => "cycling",
+            SportFamily::StrengthHiit => "strength_hiit",
+            SportFamily::OtherCardio => "other_cardio",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            SportFamily::Running => "Running",
+            SportFamily::Swimming => "Swimming",
+            SportFamily::Cycling => "Cycling",
+            SportFamily::StrengthHiit => "Strength / HIIT",
+            SportFamily::OtherCardio => "Cardio / Cross-Training",
+        }
+    }
+}
+
+pub fn classify_sport_family(type_key: &str) -> SportFamily {
+    let k = type_key.trim().to_lowercase();
+    if k.contains("swim")
+        || matches!(
+            k.as_str(),
+            "open_water" | "pool_swim" | "lap_swimming" | "open_water_swimming"
+        )
+    {
+        SportFamily::Swimming
+    } else if k.contains("cycl") || k.contains("bik") || k.contains("ride") {
+        SportFamily::Cycling
+    } else if k.contains("run") || k.contains("jog") || matches!(k.as_str(), "treadmill" | "track") {
+        SportFamily::Running
+    } else if k.contains("strength")
+        || k.contains("hiit")
+        || k.contains("gym")
+        || k.contains("crossfit")
+        || k.contains("functional")
+        || k.contains("weight")
+        || k.contains("pilates")
+        || k.contains("yoga")
+        || k.contains("mobility")
+        || k.contains("breathwork")
+        || k.contains("core")
+    {
+        SportFamily::StrengthHiit
+    } else {
+        SportFamily::OtherCardio
+    }
+}
+
+pub fn is_water_sport(type_key: &str) -> bool {
+    let k = type_key.trim().to_lowercase();
+    k.contains("swim")
+        || k.contains("surf")
+        || k.contains("paddleboard")
+        || k.contains("kayak")
+        || k.contains("canoe")
+        || k.contains("water")
+        || k.contains("pool_swim")
+        || k.contains("open_water")
+        || k.contains("snorkel")
+        || k.contains("dive")
+        || k.contains("kitesurf")
+        || k.contains("windsurf")
+        || k.contains("wakeboard")
+        || k == "sup"
+        || k.contains("stand_up_paddle")
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct OrthopedicCheckIn {
     pub left_achilles: i32,
@@ -1286,9 +1368,32 @@ pub struct PostRunContext {
     pub post_weigh_in_offset_min: Option<i32>,
     #[serde(default)]
     pub garmin_notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpe: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_feel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub technique_notes: Option<String>,
 }
 
 impl PostRunContext {
+    pub fn without_sweat_metrics(mut self) -> Self {
+        self.pre_run_weight_kg = None;
+        self.post_run_weight_kg = None;
+        self.fluid_consumed_ml = None;
+        self.net_fluid_deficit_kg = None;
+        self.net_sweat_rate_l_hr = None;
+        self.fluid_intake_confirmed = false;
+        self.weight_source = None;
+        self.sweat_status = None;
+        self.provisional_sweat_rate_l_hr = None;
+        self.final_sweat_rate_l_hr = None;
+        self.tempe_sensor_used = None;
+        self.pre_weigh_in_offset_min = None;
+        self.post_weigh_in_offset_min = None;
+        self
+    }
+
     pub fn effective_temp_source(&self, fit_temp_source: Option<&str>) -> String {
         if fit_temp_source == Some("garmin_tempe_fit") {
             return "garmin_tempe_fit".to_string();
@@ -1382,7 +1487,7 @@ pub struct ResolvedWeight {
 }
 
 pub mod scale_matcher {
-    use super::{ActivityRecord, PostRunContext, ResolvedWeight, WeightEntry};
+    use super::{is_water_sport, ActivityRecord, PostRunContext, ResolvedWeight, WeightEntry};
     use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Timelike, Utc};
 
     pub const BASELINE_RECENCY_SECS: i64 = 14 * 86_400;
@@ -1554,6 +1659,29 @@ pub mod scale_matcher {
         }
 
         ctx.with_computed_sweat(duration_sec)
+    }
+
+    pub fn pair_scale_weigh_ins_for_activity(
+        type_key: &str,
+        activity_start_epoch: i64,
+        activity_end_epoch: i64,
+        duration_sec: f64,
+        weigh_ins: &[WeightEntry],
+        existing: PostRunContext,
+    ) -> PostRunContext {
+        if is_water_sport(type_key) {
+            let mut ctx = existing.without_sweat_metrics();
+            ctx.pre_weight_manually_edited = false;
+            ctx.post_weight_manually_edited = false;
+            return ctx;
+        }
+        pair_scale_weigh_ins(
+            activity_start_epoch,
+            activity_end_epoch,
+            duration_sec,
+            weigh_ins,
+            existing,
+        )
     }
 
     pub fn resolve_effective_weight(
@@ -1748,6 +1876,27 @@ pub struct CoachUsageEntry {
 pub struct CoachChatTurn {
     pub role: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredChatMessage {
+    pub role: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_text: Option<String>,
+    #[serde(default)]
+    pub hidden_in_ui: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_id: Option<String>,
+    #[serde(default)]
+    pub is_stage3_audit: bool,
+    #[serde(default)]
+    pub proposals: Vec<CoachUpdateProposal>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -1876,6 +2025,8 @@ pub struct CoachUpdateProposal {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FitTrackPoint {
     pub timestamp_sec: f64,
+    #[serde(default)]
+    pub time_sec: f64,
     pub distance_m: f64,
     pub speed_mps: f64,
     pub pace_sec_per_km: Option<f64>,
@@ -1934,12 +2085,86 @@ pub struct FitGuardrailAudit {
     pub pace_floor_exempt_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct FitLap {
     pub elapsed_sec: f64,
     pub moving_sec: f64,
     pub distance_m: f64,
     pub avg_hr_bpm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hr_bpm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_power_w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_cadence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_strokes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swim_stroke: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_active_lengths: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace_sec_per_100m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swolf: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SwimLength {
+    pub length_index: usize,
+    pub start_time_sec: f64,
+    pub elapsed_sec: f64,
+    pub timer_sec: f64,
+    pub is_active: bool,
+    pub distance_m: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strokes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_cadence_spm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace_sec_per_100m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swolf: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_hr_bpm: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SwimSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_length_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_length_unit: Option<String>,
+    pub total_lengths: usize,
+    pub active_lengths: usize,
+    pub rest_lengths: usize,
+    pub active_distance_m: f64,
+    pub active_time_sec: f64,
+    pub rest_time_sec: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_pace_sec_per_100m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_pace_sec_per_100m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_half_pace_sec_per_100m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_half_pace_sec_per_100m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace_drift_sec_per_100m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_swolf: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_strokes_per_length: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_stroke_rate_spm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_stroke: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_hr_bpm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hr_bpm: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2188,6 +2413,22 @@ pub struct FitTrackAnalysis {
     pub temp_source: String,
     pub decoupling_pct: Option<f64>,
     pub audit: FitGuardrailAudit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_sport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_sub_sport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swim_summary: Option<SwimSummary>,
+    #[serde(default)]
+    pub swim_lengths: Vec<SwimLength>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_calories: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aerobic_te: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anaerobic_te: Option<f64>,
+    #[serde(default)]
+    pub parser_version: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -48,8 +48,11 @@ import {
   CROSS_TRAINING_IMPACT_LEVELS,
   CROSS_TRAINING_MODALITIES,
   RACE_DISTANCE_PRESETS,
+  SESSION_FEEL_OPTIONS,
+  classifySportFamily,
   createDefaultCrossTrainingSlot,
   isHyroxDisciplineEnabled,
+  isWaterSport,
   parseValidHrBpm,
   presetDistanceKm,
   presetFromDistanceKm,
@@ -65,6 +68,7 @@ import {
   type BodyBatteryPoint,
   type BootstrapState,
   type CachedHealthTakes,
+  type ChatMessage,
   type CloudSyncReport,
   type CloudSyncStatus,
   type CoachUpdateProposal,
@@ -77,14 +81,19 @@ import {
   type ExplorerSportFilter,
   type ExplorerSummaryPayload,
   type FirstUseStage,
+  type FitLap,
   type FitTrackPoint,
   type GoalType,
+  type HrZoneSeconds,
   type ModelSettings,
   type PlanFile,
   type PostRunContext,
   type RaceDistancePreset,
   type RecordsPayload,
   type RecordsProgressEvent,
+  type SessionFeel,
+  type SportFamily,
+  type SwimLength,
   type ThemeMode,
   type ThinkingLevel,
   type TrainingDiscipline,
@@ -160,15 +169,7 @@ function thinkingShortLabel(level: ThinkingLevel): string {
   }
 }
 
-interface ChatMessage {
-  role: "user" | "assistant";
-  text: string;
-  proposals?: CoachUpdateProposal[];
-  hiddenInUI?: boolean;
-  stageLabel?: string;
-  anchorId?: string;
-  isStage3Audit?: boolean;
-}
+const CHAT_HISTORY_STORAGE_KEY = "splits_chat_history";
 
 const GEMINI_MODEL_OPTIONS = [
   { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", short: "Hydrogen" },
@@ -421,6 +422,23 @@ function formatPace(secPerKm: number | null | undefined): string {
   if (!secPerKm || !Number.isFinite(secPerKm) || secPerKm <= 0) return "–";
   const total = Math.round(secPerKm);
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}/km`;
+}
+
+function formatSwimPace(secPer100m: number | null | undefined): string {
+  if (!secPer100m || !Number.isFinite(secPer100m) || secPer100m <= 0) return "–";
+  const total = Math.round(secPer100m);
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}/100m`;
+}
+
+function formatElapsedAxis(sec: number): string {
+  const total = Math.max(0, Math.round(sec));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, "0")}`;
+  }
+  return `${m}:${String(s).padStart(2, "0")}`;
 }
 
 function formatDuration(sec: number): string {
@@ -873,6 +891,61 @@ export default function App() {
       (state.settings.profile_onboarded || state.user_profile?.onboarding_completed !== false) &&
       !showOnboarding
   );
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const rows = await invoke<ChatMessage[]>("get_chat_history");
+        if (active && Array.isArray(rows) && rows.length > 0) {
+          setMessages(rows);
+          return;
+        }
+      } catch {
+        // Fallback to localStorage below
+      }
+      try {
+        const raw = localStorage.getItem(CHAT_HISTORY_STORAGE_KEY);
+        if (active && raw) {
+          const parsed = JSON.parse(raw) as ChatMessage[];
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            setMessages(parsed);
+          }
+        }
+      } catch {
+        // Ignore malformed local chat cache
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  function persistChatHistory(nextMessages: ChatMessage[]) {
+    try {
+      localStorage.setItem(CHAT_HISTORY_STORAGE_KEY, JSON.stringify(nextMessages));
+    } catch {
+      // Ignore storage quota restrictions
+    }
+    void invoke("save_chat_history", { messages: nextMessages }).catch(() => {
+      // Best-effort SQLite persistence
+    });
+  }
+
+  function clearChatHistoryAll() {
+    setMessages([]);
+    setLastTurnPromptTokens(0);
+    setLastTurnCachedTokens(0);
+    setThreadPromptTokens(0);
+    try {
+      localStorage.removeItem(CHAT_HISTORY_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+    void invoke("clear_chat_history").catch(() => {
+      // Ignore backend errors
+    });
+  }
 
   useEffect(() => {
     if (!isOnboarded || tab !== "activities" || selectedActivity) return;
@@ -1690,7 +1763,13 @@ export default function App() {
 
   async function sendPrompt(
     promptText: string,
-    opts?: { hiddenInUI?: boolean; stageLabel?: string; planningMode?: boolean }
+    opts?: {
+      hiddenInUI?: boolean;
+      stageLabel?: string;
+      planningMode?: boolean;
+      displayText?: string;
+      streamingDisplayText?: string;
+    }
   ) {
     const trimmed = promptText.trim();
     if (!trimmed || busy) return;
@@ -1700,9 +1779,17 @@ export default function App() {
     const historySnapshot = messages
       .filter((m) => m.text.trim().length > 0)
       .map((m) => ({ role: m.role, text: m.text }));
+    const initialDisplay = opts?.streamingDisplayText ?? opts?.displayText;
+    const userMsgIndex = messages.length;
     setMessages((prev) => [
       ...prev,
-      { role: "user", text: trimmed, hiddenInUI: opts?.hiddenInUI, stageLabel: opts?.stageLabel },
+      {
+        role: "user",
+        text: trimmed,
+        displayText: initialDisplay,
+        hiddenInUI: opts?.hiddenInUI,
+        stageLabel: opts?.stageLabel,
+      },
       { role: "assistant", text: "" },
     ]);
     setBusy(true);
@@ -1740,6 +1827,9 @@ export default function App() {
       const proposals = res.proposals ?? [];
       setMessages((prev) => {
         const next = [...prev];
+        if (opts?.displayText && userMsgIndex < next.length && next[userMsgIndex].role === "user") {
+          next[userMsgIndex] = { ...next[userMsgIndex], displayText: opts.displayText };
+        }
         const idx = next.length - 1;
         if (idx >= 0 && next[idx].role === "assistant") {
           if (res.mode === "gemini_api") {
@@ -1756,6 +1846,7 @@ export default function App() {
             };
           }
         }
+        persistChatHistory(next);
         return next;
       });
       const firstPending = proposals.find((p) => p.status === "pending_user_approval");
@@ -1776,10 +1867,14 @@ export default function App() {
       setCoachError(msg);
       setMessages((prev) => {
         const next = [...prev];
+        if (opts?.displayText && userMsgIndex < next.length && next[userMsgIndex].role === "user") {
+          next[userMsgIndex] = { ...next[userMsgIndex], displayText: opts.displayText };
+        }
         const idx = next.length - 1;
         if (idx >= 0 && next[idx].role === "assistant" && !next[idx].text) {
           next[idx] = { role: "assistant", text: `Error: ${msg}` };
         }
+        persistChatHistory(next);
         return next;
       });
     } finally {
@@ -1799,8 +1894,42 @@ export default function App() {
 
   async function analyzeInCoach(activity: ActivityRecord) {
     setTab("coach");
-    const prompt = `Analyze my activity "${activity.name || activity.type_key}" on ${activity.start_iso.slice(0, 10)} (activity_id: ${activity.garmin_id}) in detail. Fetch its .fit splits and telemetry via get_activity_detail, evaluate per-km pacing, cardiac decoupling / HR drift, Garmin Connect notes if any, and interpret it against my active plan and readiness context.`;
-    await sendPrompt(prompt);
+    const nameLabel = activity.name || activity.type_key;
+    const dateLabel = activity.start_iso.slice(0, 10);
+    const family = classifySportFamily(activity.type_key);
+    const swimSlot = state?.athlete_config.availability.crossTrainingProfile?.find(
+      (s) => s.modality === "swimming"
+    );
+    const swimOffsetNote =
+      swimSlot?.hrOffsetBpm != null
+        ? ` Reference the athlete's configured swim HR offset (${swimSlot.hrOffsetBpm} bpm vs running HR zones).`
+        : "";
+
+    let sportInstructions: string;
+    if (family === "swimming") {
+      sportInstructions =
+        `This is a swimming session (${activity.type_key}). Fetch swim_summary, swim_lengths, laps, 1Hz HR telemetry, feel_matrix, and garmin_notes via get_activity_detail. ` +
+        `Use ONLY min/100m pace, distance in meters, pool length, active vs. rest lengths/time, stroke type, stroke count/rate, SWOLF, and HR.` +
+        swimOffsetNote +
+        ` Do NOT use min/km, km/h, running cadence (spm), ground contact time, stance balance, or running shoe/Sweat Matrix/Tempe questions.`;
+    } else if (family === "cycling") {
+      sportInstructions =
+        `This is a cycling session (${activity.type_key}). Fetch laps and 1Hz telemetry via get_activity_detail. ` +
+        `Evaluate speed in km/h, power (W), cadence (rpm), elevation gain, cardiac drift/HR zones, Garmin Connect notes if any, and readiness/plan alignment.`;
+    } else if (family === "strength_hiit" || family === "other_cardio") {
+      sportInstructions =
+        `This is a ${family === "strength_hiit" ? "strength/HIIT/mobility" : "cross-training/cardio"} session (${activity.type_key}). Fetch telemetry via get_activity_detail. ` +
+        `Focus on duration, HR zones, aerobic/anaerobic training effect, training load, Garmin Connect notes, and systemic/muscular recovery impact (do NOT apply running pace floors or min/km).`;
+    } else {
+      sportInstructions =
+        `Evaluate per-km pacing (min/km), VT1/VT2 adherence, Pw:Hr/Pa:Hr cardiac decoupling, cadence, GCT, stance balance, Sweat Matrix & Tempe context, Garmin Connect notes if any, and interpret against my active plan and readiness context.`;
+    }
+
+    const prompt = `Analyze my activity "${nameLabel}" on ${dateLabel} (activity_id: ${activity.garmin_id}, type: ${activity.type_key}) in detail using get_activity_detail. ${sportInstructions}`;
+    await sendPrompt(prompt, {
+      streamingDisplayText: `Analyzing activity: ${nameLabel} (${dateLabel})…`,
+      displayText: `Analyze: ${nameLabel} (${dateLabel})`,
+    });
   }
 
   async function openActivityDetail(activity: ActivityRecord) {
@@ -2072,6 +2201,7 @@ export default function App() {
             "- **Coach**: Ask questions anytime or run weekly/monthly block reviews from the Tools menu.",
         });
       }
+      persistChatHistory(updated);
       return updated;
     });
     if (!approve) {
@@ -3098,7 +3228,13 @@ export default function App() {
                         </div>
                       </div>
                       <div className="activity-row-metrics">
-                        <div>{(a.distance_m / 1000).toFixed(2)} km</div>
+                        <div>
+                          {classifySportFamily(a.type_key) === "swimming"
+                            ? `${Math.round(a.distance_m)} m`
+                            : a.distance_m > 50
+                              ? `${(a.distance_m / 1000).toFixed(2)} km`
+                              : formatDuration(a.moving_duration_sec || a.duration_sec)}
+                        </div>
                         <div className="muted">{a.average_hr ? `${Math.round(a.average_hr)} bpm` : "–"}</div>
                       </div>
                     </div>
@@ -3134,6 +3270,11 @@ export default function App() {
               selectedActivity.track?.audit.easy_hr_ceiling_bpm ??
               state.readiness_state?.prescription_summary.hr_ceiling_bpm ??
               null
+            }
+            swimHrOffsetBpm={
+              state.athlete_config.availability.crossTrainingProfile?.find(
+                (s) => s.modality === "swimming"
+              )?.hrOffsetBpm ?? null
             }
             onBack={() => {
               setSelectedActivity(null);
@@ -3350,10 +3491,7 @@ export default function App() {
                     style={{ display: "flex", alignItems: "center", gap: 6 }}
                     disabled={busy || messages.length === 0}
                     onClick={() => {
-                      setMessages([]);
-                      setLastTurnPromptTokens(0);
-                      setLastTurnCachedTokens(0);
-                      setThreadPromptTokens(0);
+                      clearChatHistoryAll();
                     }}
                   >
                     <SquarePen size={14} /> New Chat
@@ -3591,10 +3729,7 @@ export default function App() {
                       title="New Chat"
                       disabled={busy || messages.length === 0}
                       onClick={() => {
-                        setMessages([]);
-                        setLastTurnPromptTokens(0);
-                        setLastTurnCachedTokens(0);
-                        setThreadPromptTokens(0);
+                        clearChatHistoryAll();
                       }}
                     >
                       <SquarePen size={16} />
@@ -4094,7 +4229,11 @@ export default function App() {
                             {(m.isStage3Audit || m.anchorId === "stage-4-setup-complete") && m.text ? (
                               <MarkdownPreview markdown={m.text} />
                             ) : (
-                              <div>{m.text || (busy && m.role === "assistant" ? "Thinking…" : "")}</div>
+                              <div>
+                                {m.role === "user"
+                                  ? (m.displayText ?? m.text)
+                                  : m.text || (busy ? "Thinking…" : "")}
+                              </div>
                             )}
                             {m.isStage3Audit && firstUseStage !== "active" && (
                               <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
@@ -6272,6 +6411,7 @@ export default function App() {
                           // ignore storage restrictions
                         }
                         setMessages([]);
+                        clearChatHistoryAll();
                         setSelectedActivity(null);
                         setDraftConfig(null);
                         setDraftProfile(null);
@@ -6446,6 +6586,7 @@ function ActivityDetailView({
   detail,
   hyroxEnabled,
   vt1Bpm,
+  swimHrOffsetBpm,
   onBack,
   onAnalyze,
   onToggleHyrox,
@@ -6454,6 +6595,7 @@ function ActivityDetailView({
   detail: ActivityDetailPayload;
   hyroxEnabled: boolean;
   vt1Bpm?: number | null;
+  swimHrOffsetBpm?: number | null;
   onBack: () => void;
   onAnalyze: () => void;
   onToggleHyrox: (isHyrox: boolean) => Promise<void>;
@@ -6462,11 +6604,34 @@ function ActivityDetailView({
   const a = detail.activity;
   const track = detail.track;
   const forensic = track?.forensic_telemetry ?? null;
+  const sportFamily = classifySportFamily(a.type_key);
+  const waterSport = isWaterSport(a.type_key);
+  const isSwimming = sportFamily === "swimming";
+  const isCycling = sportFamily === "cycling";
+  const isStrengthOrNoGps =
+    sportFamily === "strength_hiit" || (sportFamily === "other_cardio" && a.distance_m < 100);
   const km = a.distance_m / 1000;
   const durSec = a.moving_duration_sec > 0 ? a.moving_duration_sec : a.duration_sec;
   const avgPace = km > 0.1 && a.moving_duration_sec > 0 ? a.moving_duration_sec / km : null;
+  const swimSummary = track?.swim_summary ?? null;
+  const swimLengths = track?.swim_lengths ?? [];
+  const swimAvgPace100 =
+    swimSummary?.avg_pace_sec_per_100m ??
+    (a.distance_m > 20 && durSec > 0 ? durSec / (a.distance_m / 100) : null);
+  const cyclingAvgSpeedKmh =
+    km > 0.05 && durSec > 0
+      ? km / (durSec / 3600)
+      : forensic?.sport_summary?.avg_speed_kmh ?? null;
   const isHyroxActive = Boolean(a.is_hyrox ?? track?.hyrox_dissection?.is_hyrox_sim);
   const [halfSim, setHalfSim] = useState(false);
+
+  const [rpe, setRpe] = useState<number | null>(a.post_run_context?.rpe ?? null);
+  const [sessionFeel, setSessionFeel] = useState<SessionFeel | null>(
+    a.post_run_context?.session_feel ?? null
+  );
+  const [techniqueNotes, setTechniqueNotes] = useState(
+    a.post_run_context?.technique_notes ?? ""
+  );
 
   const [shoeModel, setShoeModel] = useState(
     a.post_run_context?.shoe_model || a.shoe_name || ""
@@ -6534,6 +6699,9 @@ function ActivityDetailView({
     setLumbarSciatica(String(ctx?.orthopedic?.lumbar_sciatica ?? 0));
     setRightAnkle(String(ctx?.orthopedic?.right_ankle ?? 0));
     setCalvesSoleus(String(ctx?.orthopedic?.calves_soleus ?? 0));
+    setRpe(ctx?.rpe ?? null);
+    setSessionFeel(ctx?.session_feel ?? null);
+    setTechniqueNotes(ctx?.technique_notes ?? "");
     setContextNotice(null);
     setMetaNotice(null);
     setCsvNotice(null);
@@ -6660,6 +6828,48 @@ function ActivityDetailView({
     }
   }
 
+  async function handleSaveFeelMatrix() {
+    setSavingContext(true);
+    setContextNotice(null);
+    try {
+      const payload: PostRunContext = {
+        shoe_model: "",
+        shoe_size: "",
+        pre_run_weight_kg: null,
+        post_run_weight_kg: null,
+        fluid_consumed_ml: null,
+        net_fluid_deficit_kg: null,
+        net_sweat_rate_l_hr: null,
+        pre_weight_manually_edited: false,
+        post_weight_manually_edited: false,
+        fluid_intake_confirmed: false,
+        weight_source: null,
+        tempe_sensor_used: null,
+        pre_weigh_in_offset_min: null,
+        post_weigh_in_offset_min: null,
+        orthopedic: {
+          left_achilles: 0,
+          lumbar_sciatica: 0,
+          right_ankle: 0,
+          calves_soleus: 0,
+        },
+        rpe,
+        session_feel: sessionFeel,
+        technique_notes: techniqueNotes.trim() || null,
+      };
+      const updated = await invoke<ActivityRecord>("save_activity_post_run_context", {
+        activityId: a.garmin_id,
+        context: payload,
+      });
+      await onActivityUpdated(updated);
+      setContextNotice("Saved session feel matrix");
+    } catch (err) {
+      setContextNotice(`Save error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSavingContext(false);
+    }
+  }
+
   const HYROX_STATION_LABELS = [
     "1000m SkiErg",
     "50m Sled Push",
@@ -6701,7 +6911,7 @@ function ActivityDetailView({
             >
               <Download size={14} /> Export 1Hz CSV
             </button>
-            {hyroxEnabled && (
+            {hyroxEnabled && !waterSport && (
               <button
                 className={`${isHyroxActive ? "primary" : "secondary"} activity-btn-hyrox`}
                 onClick={() => void onToggleHyrox(!isHyroxActive)}
@@ -6823,45 +7033,353 @@ function ActivityDetailView({
           </div>
         )}
         <div className="grid activity-stat-grid">
-          <div className="card">
-            <div className="muted">Distance</div>
-            <div className="metric-val">{km.toFixed(2)} km</div>
-          </div>
-          <div className="card">
-            <div className="muted">Duration</div>
-            <div className="metric-val">{formatDuration(a.moving_duration_sec || a.duration_sec)}</div>
-          </div>
-          <div className="card">
-            <div className="muted">Avg Pace</div>
-            <div className="metric-val">{formatPace(avgPace)}</div>
-          </div>
-          <div className="card">
-            <div className="muted">Avg / Max HR</div>
-            <div className="metric-val">
-              {a.average_hr ? Math.round(a.average_hr) : "–"} / {a.max_hr ? Math.round(a.max_hr) : "–"}
-            </div>
-          </div>
-          <div className="card">
-            <div className="muted">Cadence / Elev</div>
-            <div className="metric-val">
-              {a.cadence_spm ? Math.round(a.cadence_spm) : "–"} · {Math.round(a.elevation_gain_m)}m
-            </div>
-          </div>
-          <div className="card">
-            <div className="muted">Cardiac Decoupling</div>
-            <div className="metric-val">
-              {track?.decoupling_pct != null ? `${track.decoupling_pct.toFixed(1)}%` : "–"}
-            </div>
-            {track && (
-              <span className={`pill ${track.audit.compliant ? "green" : "amber"}`}>
-                {track.audit.compliant ? "Guardrails Compliant" : "Guardrail Violation"}
-              </span>
-            )}
-          </div>
+          {isSwimming ? (
+            <>
+              <div className="card">
+                <div className="muted">Distance</div>
+                <div className="metric-val">{Math.round(swimSummary?.active_distance_m ?? a.distance_m)} m</div>
+              </div>
+              <div className="card">
+                <div className="muted">Active / Total Time</div>
+                <div className="metric-val">
+                  {formatDuration(swimSummary?.active_time_sec ?? durSec)}
+                  {swimSummary && swimSummary.rest_time_sec > 0
+                    ? ` / ${formatDuration(swimSummary.active_time_sec + swimSummary.rest_time_sec)}`
+                    : ""}
+                </div>
+              </div>
+              <div className="card">
+                <div className="muted">Avg Pace</div>
+                <div className="metric-val">{formatSwimPace(swimAvgPace100)}</div>
+              </div>
+              <div className="card">
+                <div className="muted">Avg / Max HR</div>
+                <div className="metric-val">
+                  {a.average_hr ? Math.round(a.average_hr) : swimSummary?.avg_hr_bpm ? Math.round(swimSummary.avg_hr_bpm) : "–"} /{" "}
+                  {a.max_hr ? Math.round(a.max_hr) : swimSummary?.max_hr_bpm ? Math.round(swimSummary.max_hr_bpm) : "–"}
+                </div>
+              </div>
+              <div className="card">
+                <div className="muted">Avg SWOLF / Stroke Rate</div>
+                <div className="metric-val">
+                  {swimSummary?.avg_swolf != null ? swimSummary.avg_swolf.toFixed(1) : "–"}
+                  {swimSummary?.avg_stroke_rate_spm != null
+                    ? ` · ${Math.round(swimSummary.avg_stroke_rate_spm)} spm`
+                    : ""}
+                </div>
+                {swimSummary?.primary_stroke && (
+                  <span className="pill">{swimSummary.primary_stroke}</span>
+                )}
+              </div>
+              <div className="card">
+                <div className="muted">Pool · Active Lengths</div>
+                <div className="metric-val">
+                  {swimSummary?.pool_length_m ? `${swimSummary.pool_length_m}m` : "Open Water"} ·{" "}
+                  {swimSummary ? swimSummary.active_lengths : track?.laps?.length ?? "–"}
+                </div>
+              </div>
+            </>
+          ) : isCycling ? (
+            <>
+              <div className="card">
+                <div className="muted">Distance</div>
+                <div className="metric-val">{km.toFixed(2)} km</div>
+              </div>
+              <div className="card">
+                <div className="muted">Duration</div>
+                <div className="metric-val">{formatDuration(durSec)}</div>
+              </div>
+              <div className="card">
+                <div className="muted">Avg Speed</div>
+                <div className="metric-val">
+                  {cyclingAvgSpeedKmh != null ? `${cyclingAvgSpeedKmh.toFixed(1)} km/h` : "–"}
+                </div>
+              </div>
+              <div className="card">
+                <div className="muted">Avg / Max HR</div>
+                <div className="metric-val">
+                  {a.average_hr ? Math.round(a.average_hr) : "–"} / {a.max_hr ? Math.round(a.max_hr) : "–"}
+                </div>
+              </div>
+              <div className="card">
+                <div className="muted">Power / Cadence</div>
+                <div className="metric-val">
+                  {forensic?.power_w ? `${Math.round(forensic.power_w.mean)} W` : "–"} ·{" "}
+                  {forensic?.cadence_spm
+                    ? `${Math.round(forensic.cadence_spm.mean)} rpm`
+                    : a.cadence_spm
+                      ? `${Math.round(a.cadence_spm)} rpm`
+                      : "–"}
+                </div>
+              </div>
+              <div className="card">
+                <div className="muted">Elevation Gain</div>
+                <div className="metric-val">{Math.round(a.elevation_gain_m)} m</div>
+              </div>
+            </>
+          ) : isStrengthOrNoGps ? (
+            <>
+              <div className="card">
+                <div className="muted">Duration</div>
+                <div className="metric-val">{formatDuration(durSec)}</div>
+              </div>
+              <div className="card">
+                <div className="muted">Avg / Max HR</div>
+                <div className="metric-val">
+                  {a.average_hr ? Math.round(a.average_hr) : "–"} / {a.max_hr ? Math.round(a.max_hr) : "–"}
+                </div>
+              </div>
+              <div className="card">
+                <div className="muted">Training Load</div>
+                <div className="metric-val">
+                  {a.training_load != null ? Math.round(a.training_load) : "–"}
+                </div>
+              </div>
+              <div className="card">
+                <div className="muted">Calories</div>
+                <div className="metric-val">
+                  {track?.session_calories != null ? `${Math.round(track.session_calories)} kcal` : "–"}
+                </div>
+              </div>
+              <div className="card">
+                <div className="muted">Laps / Sets</div>
+                <div className="metric-val">{track?.laps?.length ? track.laps.length : "–"}</div>
+              </div>
+              <div className="card">
+                <div className="muted">Aerobic / Anaerobic TE</div>
+                <div className="metric-val">
+                  {track?.aerobic_te != null ? track.aerobic_te.toFixed(1) : "–"} /{" "}
+                  {track?.anaerobic_te != null ? track.anaerobic_te.toFixed(1) : "–"}
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="card">
+                <div className="muted">Distance</div>
+                <div className="metric-val">{km.toFixed(2)} km</div>
+              </div>
+              <div className="card">
+                <div className="muted">Duration</div>
+                <div className="metric-val">{formatDuration(a.moving_duration_sec || a.duration_sec)}</div>
+              </div>
+              <div className="card">
+                <div className="muted">Avg Pace</div>
+                <div className="metric-val">{formatPace(avgPace)}</div>
+              </div>
+              <div className="card">
+                <div className="muted">Avg / Max HR</div>
+                <div className="metric-val">
+                  {a.average_hr ? Math.round(a.average_hr) : "–"} / {a.max_hr ? Math.round(a.max_hr) : "–"}
+                </div>
+              </div>
+              <div className="card">
+                <div className="muted">Cadence / Elev</div>
+                <div className="metric-val">
+                  {a.cadence_spm ? Math.round(a.cadence_spm) : "–"} · {Math.round(a.elevation_gain_m)}m
+                </div>
+              </div>
+              <div className="card">
+                <div className="muted">Cardiac Decoupling</div>
+                <div className="metric-val">
+                  {track?.decoupling_pct != null ? `${track.decoupling_pct.toFixed(1)}%` : "–"}
+                </div>
+                {track && sportFamily === "running" && (
+                  <span className={`pill ${track.audit.compliant ? "green" : "amber"}`}>
+                    {track.audit.compliant ? "Guardrails Compliant" : "Guardrail Violation"}
+                  </span>
+                )}
+              </div>
+            </>
+          )}
         </div>
       </div>
 
-      {track && track.chart_points.length > 1 && (
+      {isSwimming && (
+        <>
+          {track && track.chart_points.some((p) => p.heart_rate_bpm != null && p.heart_rate_bpm > 30) && (
+            <div className="card">
+              <div className="card-header" style={{ marginBottom: 8 }}>
+                <div>
+                  <h3 style={{ margin: 0 }}>Heart Rate (bpm) over Time</h3>
+                  <div className="muted" style={{ fontSize: 12 }}>
+                    Tap chart to expand, zoom X-axis, or scrub 1Hz heart rate
+                  </div>
+                </div>
+              </div>
+              <FitHrTimeChart
+                points={track.chart_points}
+                vt1Bpm={vt1Bpm != null && swimHrOffsetBpm != null ? vt1Bpm + swimHrOffsetBpm : vt1Bpm}
+                vt1Label={
+                  vt1Bpm != null && swimHrOffsetBpm != null
+                    ? `Swim VT1 (${vt1Bpm + swimHrOffsetBpm})`
+                    : vt1Bpm != null
+                      ? `VT1 (${vt1Bpm})`
+                      : undefined
+                }
+              />
+            </div>
+          )}
+
+          {(swimLengths.length > 0 || (track?.laps?.some((l) => l.distance_m > 0) ?? false)) && (
+            <div className="card">
+              <div className="card-header" style={{ marginBottom: 8 }}>
+                <div>
+                  <h3 style={{ margin: 0 }}>
+                    {swimLengths.length > 0
+                      ? "Swim Length Pace (/100m) & SWOLF"
+                      : "Swim Lap Pace (/100m) & SWOLF"}
+                  </h3>
+                  <div className="muted" style={{ fontSize: 12 }}>
+                    Active lengths highlighted; rest intervals shown muted · Tap to expand &amp; scrub
+                  </div>
+                </div>
+              </div>
+              <SwimLengthsChart lengths={swimLengths} laps={track?.laps ?? []} />
+            </div>
+          )}
+
+          {(swimSummary || forensic?.hr_zones) && (
+            <div className="card">
+              <div className="card-header">
+                <h3 style={{ margin: 0 }}>Swim Telemetry Summary</h3>
+                {swimSummary?.primary_stroke && (
+                  <span className="pill green">{swimSummary.primary_stroke}</span>
+                )}
+              </div>
+              {swimSummary && (
+                <div className="grid activity-stat-grid" style={{ marginBottom: forensic?.hr_zones ? 14 : 0 }}>
+                  <div className="card">
+                    <div className="muted">Best / Avg Pace</div>
+                    <div className="metric-val" style={{ fontSize: 16 }}>
+                      {formatSwimPace(swimSummary.best_pace_sec_per_100m)} /{" "}
+                      {formatSwimPace(swimSummary.avg_pace_sec_per_100m)}
+                    </div>
+                  </div>
+                  <div className="card">
+                    <div className="muted">1st vs 2nd Half Pace</div>
+                    <div className="metric-val" style={{ fontSize: 16 }}>
+                      {formatSwimPace(swimSummary.first_half_pace_sec_per_100m)} →{" "}
+                      {formatSwimPace(swimSummary.second_half_pace_sec_per_100m)}
+                    </div>
+                    {swimSummary.pace_drift_sec_per_100m != null && (
+                      <span className="pill">
+                        drift {swimSummary.pace_drift_sec_per_100m > 0 ? "+" : ""}
+                        {swimSummary.pace_drift_sec_per_100m.toFixed(1)}s/100m
+                      </span>
+                    )}
+                  </div>
+                  <div className="card">
+                    <div className="muted">Rest Time / Lengths</div>
+                    <div className="metric-val" style={{ fontSize: 16 }}>
+                      {formatDuration(swimSummary.rest_time_sec)} · {swimSummary.rest_lengths} rest
+                    </div>
+                  </div>
+                  <div className="card">
+                    <div className="muted">Strokes / Length</div>
+                    <div className="metric-val">
+                      {swimSummary.avg_strokes_per_length != null
+                        ? swimSummary.avg_strokes_per_length.toFixed(1)
+                        : "–"}
+                    </div>
+                  </div>
+                </div>
+              )}
+              {forensic?.hr_zones && <HrZoneBreakdownCard zones={forensic.hr_zones} />}
+            </div>
+          )}
+
+          {swimLengths.length > 0 && (
+            <div className="card">
+              <h3>Swim Lengths ({swimLengths.length})</h3>
+              <div className="table-scroll">
+                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+                  <thead>
+                    <tr style={{ textAlign: "left", borderBottom: "1px solid var(--border)" }}>
+                      <th style={{ padding: 6 }}>#</th>
+                      <th style={{ padding: 6 }}>Type</th>
+                      <th style={{ padding: 6 }}>Stroke</th>
+                      <th style={{ padding: 6 }}>Time</th>
+                      <th style={{ padding: 6 }}>Pace (/100m)</th>
+                      <th style={{ padding: 6 }}>Strokes</th>
+                      <th style={{ padding: 6 }}>SWOLF</th>
+                      <th style={{ padding: 6 }}>Avg HR</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {swimLengths.map((len) => (
+                      <tr
+                        key={len.length_index}
+                        style={{
+                          borderBottom: "1px solid var(--border)",
+                          opacity: len.is_active ? 1 : 0.65,
+                        }}
+                      >
+                        <td style={{ padding: 6 }}>{len.length_index}</td>
+                        <td style={{ padding: 6 }}>
+                          <span className={`pill ${len.is_active ? "green" : ""}`}>
+                            {len.is_active ? "Active" : "Rest"}
+                          </span>
+                        </td>
+                        <td style={{ padding: 6 }}>{len.is_active ? len.stroke_type ?? "–" : "rest"}</td>
+                        <td style={{ padding: 6 }}>{formatDuration(len.is_active ? len.timer_sec : len.elapsed_sec)}</td>
+                        <td style={{ padding: 6 }}>
+                          {len.is_active ? formatSwimPace(len.pace_sec_per_100m) : "–"}
+                        </td>
+                        <td style={{ padding: 6 }}>{len.is_active && len.strokes != null ? len.strokes : "–"}</td>
+                        <td style={{ padding: 6 }}>{len.is_active && len.swolf != null ? len.swolf.toFixed(0) : "–"}</td>
+                        <td style={{ padding: 6 }}>{len.avg_hr_bpm ? `${Math.round(len.avg_hr_bpm)} bpm` : "–"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {isCycling && track && track.chart_points.length > 1 && (
+        <>
+          <div className="card">
+            <div className="card-header" style={{ marginBottom: 8 }}>
+              <div>
+                <h3 style={{ margin: 0 }}>
+                  Heart Rate (bpm) &amp; Speed (km/h) across{" "}
+                  {(track.chart_points[track.chart_points.length - 1]?.distance_m ?? 0) > 100
+                    ? "Distance"
+                    : "Time"}
+                </h3>
+                <div className="muted" style={{ fontSize: 12 }}>
+                  Tap chart to expand, zoom X-axis, or scrub samples
+                </div>
+              </div>
+            </div>
+            <CyclingHrSpeedChart points={track.chart_points} vt1Bpm={vt1Bpm} />
+          </div>
+          <FitSecondaryChart
+            points={track.chart_points}
+            sportFamily="cycling"
+            useTimeAxis={(track.chart_points[track.chart_points.length - 1]?.distance_m ?? 0) <= 100}
+          />
+        </>
+      )}
+
+      {isStrengthOrNoGps && track && track.chart_points.some((p) => p.heart_rate_bpm != null && p.heart_rate_bpm > 30) && (
+        <div className="card">
+          <div className="card-header" style={{ marginBottom: 8 }}>
+            <div>
+              <h3 style={{ margin: 0 }}>Heart Rate (bpm) over Time</h3>
+              <div className="muted" style={{ fontSize: 12 }}>
+                Tap chart to expand, zoom X-axis, or scrub 1Hz heart rate
+              </div>
+            </div>
+          </div>
+          <FitHrTimeChart points={track.chart_points} vt1Bpm={vt1Bpm} />
+        </div>
+      )}
+
+      {!isSwimming && !isCycling && !isStrengthOrNoGps && track && track.chart_points.length > 1 && (
         <>
           <div className="card">
             <div className="card-header" style={{ marginBottom: 8 }}>
@@ -6874,11 +7392,11 @@ function ActivityDetailView({
             </div>
             <FitDualChart points={track.chart_points} vt1Bpm={vt1Bpm} />
           </div>
-          <FitSecondaryChart points={track.chart_points} />
+          <FitSecondaryChart points={track.chart_points} sportFamily={sportFamily} />
         </>
       )}
 
-      {track && track.splits.length > 0 && (
+      {!isSwimming && !isCycling && !isStrengthOrNoGps && track && track.splits.length > 0 && (
         <div className="card">
           <h3>Per-km Splits</h3>
           <div className="table-scroll">
@@ -6908,7 +7426,24 @@ function ActivityDetailView({
         </div>
       )}
 
-      {forensic && (
+      {(isCycling || isStrengthOrNoGps) && forensic && (
+        <div className="card">
+          <div className="card-header">
+            <h3 style={{ margin: 0 }}>
+              1Hz Session Telemetry ({forensic.sample_count} samples)
+            </h3>
+            {forensic.hr?.drift != null && (
+              <span className="pill">
+                HR drift {forensic.hr.drift > 0 ? "+" : ""}
+                {forensic.hr.drift.toFixed(1)} bpm
+              </span>
+            )}
+          </div>
+          {forensic.hr_zones && <HrZoneBreakdownCard zones={forensic.hr_zones} />}
+        </div>
+      )}
+
+      {!isSwimming && !isCycling && !isStrengthOrNoGps && forensic && (
         <div className="card">
           <div className="card-header">
             <h3 style={{ margin: 0 }}>1Hz Forensic Telemetry ({forensic.sample_count} samples)</h3>
@@ -7058,134 +7593,205 @@ function ActivityDetailView({
         </div>
       )}
 
-      <div className="card">
-        <div className="card-header">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <h3 style={{ margin: 0 }}>Post-Run Context &amp; Sweat Matrix</h3>
-            {a.post_run_context?.weight_source && (
-              <span className="pill">weight: {a.post_run_context.weight_source}</span>
-            )}
-            {pairingOffsetLabel && (
-              <span className="pill">{pairingOffsetLabel}</span>
-            )}
-            <span className={`pill ${effectiveTempSource === "watch_internal" ? "amber" : "green"}`}>
-              temp: {effectiveTempSource}
-            </span>
+      {waterSport ? (
+        <div className="card">
+          <div className="card-header">
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <h3 style={{ margin: 0 }}>Session Feel Matrix</h3>
+              {rpe != null && <span className="pill green">RPE {rpe}/10</span>}
+              {sessionFeel && (
+                <span className="pill">
+                  {SESSION_FEEL_OPTIONS.find((o) => o.id === sessionFeel)?.label ?? sessionFeel}
+                </span>
+              )}
+            </div>
+            {contextNotice && <span className="pill">{contextNotice}</span>}
           </div>
-          {contextNotice && <span className="pill">{contextNotice}</span>}
-        </div>
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-          <label>
-            <div className="muted" style={{ fontSize: 12 }}>Shoe Model</div>
+
+          <div style={{ marginBottom: 12 }}>
+            <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
+              Effort / RPE (1–10)
+            </div>
+            <div className="feel-rpe-grid">
+              {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((val) => (
+                <button
+                  key={val}
+                  type="button"
+                  className={`feel-pill rpe ${rpe === val ? "active" : ""}`}
+                  onClick={() => setRpe(rpe === val ? null : val)}
+                >
+                  {val}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div style={{ marginBottom: 12 }}>
+            <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
+              Session Feel
+            </div>
+            <div className="feel-pills-row">
+              {SESSION_FEEL_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className={`feel-pill ${sessionFeel === opt.id ? "active" : ""}`}
+                  onClick={() => setSessionFeel(sessionFeel === opt.id ? null : opt.id)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <label style={{ display: "block" }}>
+            <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>
+              Physical / Technique Check-In (optional)
+            </div>
             <input
               type="text"
-              value={shoeModel}
-              onChange={(e) => setShoeModel(e.target.value)}
-              placeholder="e.g. Superblast 2"
+              value={techniqueNotes}
+              onChange={(e) => setTechniqueNotes(e.target.value)}
+              placeholder="e.g. Smooth catch, left shoulder tight after 1200m, clean flip turns"
             />
           </label>
-          <label>
-            <div className="muted" style={{ fontSize: 12 }}>Shoe Size</div>
-            <input
-              type="text"
-              value={shoeSize}
-              onChange={(e) => setShoeSize(e.target.value)}
-              placeholder="e.g. EU 43"
-            />
-          </label>
-          <label>
-            <div className="muted" style={{ fontSize: 12 }}>Fluid Consumed (ml)</div>
-            <input
-              type="number"
-              value={fluidMl}
-              onChange={(e) => {
-                const v = e.target.value;
-                setFluidMl(v);
-                if (v.trim() !== "") setFluidIntakeConfirmed(true);
-              }}
-              placeholder="e.g. 500"
-            />
-          </label>
-          <label>
-            <div className="muted" style={{ fontSize: 12 }}>Garmin Tempe Sensor Used</div>
-            <select
-              value={tempeChoice}
-              onChange={(e) => setTempeChoice(e.target.value as "unconfirmed" | "yes" | "no")}
-            >
-              <option value="unconfirmed">Unconfirmed</option>
-              <option value="yes">Yes (Garmin Tempe)</option>
-              <option value="no">No (Watch Internal)</option>
-            </select>
-          </label>
-          <label>
-            <div className="muted" style={{ fontSize: 12 }}>Pre-Run Weight (kg)</div>
-            <input
-              type="number"
-              step="0.05"
-              value={preWeight}
-              onChange={(e) => setPreWeight(e.target.value)}
-              placeholder="e.g. 74.2"
-            />
-          </label>
-          <label>
-            <div className="muted" style={{ fontSize: 12 }}>Post-Run Weight (kg)</div>
-            <input
-              type="number"
-              step="0.05"
-              value={postWeight}
-              onChange={(e) => setPostWeight(e.target.value)}
-              placeholder="e.g. 73.1"
-            />
-          </label>
-        </div>
 
-        <label style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10 }}>
-          <input
-            type="checkbox"
-            checked={fluidIntakeConfirmed}
-            onChange={(e) => setFluidIntakeConfirmed(e.target.checked)}
-          />
-          <span style={{ fontSize: 13 }}>Confirm Intra-Run Fluid Intake (upgrades Sweat Matrix to Final Verified)</span>
-        </label>
-
-        <div className="muted" style={{ fontSize: 13, marginTop: 10, marginBottom: 10 }}>
-          {liveProvisionalSweatRateLHr == null && liveFinalSweatRateLHr == null ? (
-            <span>No pre/post weigh-in within activity window</span>
-          ) : (
-            <>
-              Provisional Rate (pre - post):{" "}
-              <strong>{liveProvisionalSweatRateLHr != null ? `${liveProvisionalSweatRateLHr.toFixed(2)} L/hr` : "–"}</strong>
-              {" · "}Final Verified:{" "}
-              <strong>{liveFinalSweatRateLHr != null ? `${liveFinalSweatRateLHr.toFixed(2)} L/hr` : "Pending Intake Confirmation"}</strong>
-            </>
-          )}
+          <div style={{ marginTop: 12, display: "flex", justifyContent: "flex-end" }}>
+            <button className="primary" disabled={savingContext} onClick={() => void handleSaveFeelMatrix()}>
+              {savingContext ? "Saving…" : "Save Session Feel"}
+            </button>
+          </div>
         </div>
+      ) : (
+        <div className="card">
+          <div className="card-header">
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <h3 style={{ margin: 0 }}>Post-Run Context &amp; Sweat Matrix</h3>
+              {a.post_run_context?.weight_source && (
+                <span className="pill">weight: {a.post_run_context.weight_source}</span>
+              )}
+              {pairingOffsetLabel && (
+                <span className="pill">{pairingOffsetLabel}</span>
+              )}
+              <span className={`pill ${effectiveTempSource === "watch_internal" ? "amber" : "green"}`}>
+                temp: {effectiveTempSource}
+              </span>
+            </div>
+            {contextNotice && <span className="pill">{contextNotice}</span>}
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+            <label>
+              <div className="muted" style={{ fontSize: 12 }}>Shoe Model</div>
+              <input
+                type="text"
+                value={shoeModel}
+                onChange={(e) => setShoeModel(e.target.value)}
+                placeholder="e.g. Superblast 2"
+              />
+            </label>
+            <label>
+              <div className="muted" style={{ fontSize: 12 }}>Shoe Size</div>
+              <input
+                type="text"
+                value={shoeSize}
+                onChange={(e) => setShoeSize(e.target.value)}
+                placeholder="e.g. EU 43"
+              />
+            </label>
+            <label>
+              <div className="muted" style={{ fontSize: 12 }}>Fluid Consumed (ml)</div>
+              <input
+                type="number"
+                value={fluidMl}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setFluidMl(v);
+                  if (v.trim() !== "") setFluidIntakeConfirmed(true);
+                }}
+                placeholder="e.g. 500"
+              />
+            </label>
+            <label>
+              <div className="muted" style={{ fontSize: 12 }}>Garmin Tempe Sensor Used</div>
+              <select
+                value={tempeChoice}
+                onChange={(e) => setTempeChoice(e.target.value as "unconfirmed" | "yes" | "no")}
+              >
+                <option value="unconfirmed">Unconfirmed</option>
+                <option value="yes">Yes (Garmin Tempe)</option>
+                <option value="no">No (Watch Internal)</option>
+              </select>
+            </label>
+            <label>
+              <div className="muted" style={{ fontSize: 12 }}>Pre-Run Weight (kg)</div>
+              <input
+                type="number"
+                step="0.05"
+                value={preWeight}
+                onChange={(e) => setPreWeight(e.target.value)}
+                placeholder="e.g. 74.2"
+              />
+            </label>
+            <label>
+              <div className="muted" style={{ fontSize: 12 }}>Post-Run Weight (kg)</div>
+              <input
+                type="number"
+                step="0.05"
+                value={postWeight}
+                onChange={(e) => setPostWeight(e.target.value)}
+                placeholder="e.g. 73.1"
+              />
+            </label>
+          </div>
 
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr", gap: 10 }}>
-          <label>
-            <div className="muted" style={{ fontSize: 12 }}>Left Achilles (0–10)</div>
-            <input type="number" min={0} max={10} value={leftAchilles} onChange={(e) => setLeftAchilles(e.target.value)} />
+          <label style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10 }}>
+            <input
+              type="checkbox"
+              checked={fluidIntakeConfirmed}
+              onChange={(e) => setFluidIntakeConfirmed(e.target.checked)}
+            />
+            <span style={{ fontSize: 13 }}>Confirm Intra-Run Fluid Intake (upgrades Sweat Matrix to Final Verified)</span>
           </label>
-          <label>
-            <div className="muted" style={{ fontSize: 12 }}>Lumbar / Sciatica (0–10)</div>
-            <input type="number" min={0} max={10} value={lumbarSciatica} onChange={(e) => setLumbarSciatica(e.target.value)} />
-          </label>
-          <label>
-            <div className="muted" style={{ fontSize: 12 }}>Right Ankle (0–10)</div>
-            <input type="number" min={0} max={10} value={rightAnkle} onChange={(e) => setRightAnkle(e.target.value)} />
-          </label>
-          <label>
-            <div className="muted" style={{ fontSize: 12 }}>Calves / Soleus (0–10)</div>
-            <input type="number" min={0} max={10} value={calvesSoleus} onChange={(e) => setCalvesSoleus(e.target.value)} />
-          </label>
-        </div>
 
-        <div style={{ marginTop: 12, display: "flex", justifyContent: "flex-end" }}>
-          <button className="primary" disabled={savingContext} onClick={() => void handleSavePostRunContext()}>
-            {savingContext ? "Saving…" : "Save Post-Run Context"}
-          </button>
+          <div className="muted" style={{ fontSize: 13, marginTop: 10, marginBottom: 10 }}>
+            {liveProvisionalSweatRateLHr == null && liveFinalSweatRateLHr == null ? (
+              <span>No pre/post weigh-in within activity window</span>
+            ) : (
+              <>
+                Provisional Rate (pre - post):{" "}
+                <strong>{liveProvisionalSweatRateLHr != null ? `${liveProvisionalSweatRateLHr.toFixed(2)} L/hr` : "–"}</strong>
+                {" · "}Final Verified:{" "}
+                <strong>{liveFinalSweatRateLHr != null ? `${liveFinalSweatRateLHr.toFixed(2)} L/hr` : "Pending Intake Confirmation"}</strong>
+              </>
+            )}
+          </div>
+
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr", gap: 10 }}>
+            <label>
+              <div className="muted" style={{ fontSize: 12 }}>Left Achilles (0–10)</div>
+              <input type="number" min={0} max={10} value={leftAchilles} onChange={(e) => setLeftAchilles(e.target.value)} />
+            </label>
+            <label>
+              <div className="muted" style={{ fontSize: 12 }}>Lumbar / Sciatica (0–10)</div>
+              <input type="number" min={0} max={10} value={lumbarSciatica} onChange={(e) => setLumbarSciatica(e.target.value)} />
+            </label>
+            <label>
+              <div className="muted" style={{ fontSize: 12 }}>Right Ankle (0–10)</div>
+              <input type="number" min={0} max={10} value={rightAnkle} onChange={(e) => setRightAnkle(e.target.value)} />
+            </label>
+            <label>
+              <div className="muted" style={{ fontSize: 12 }}>Calves / Soleus (0–10)</div>
+              <input type="number" min={0} max={10} value={calvesSoleus} onChange={(e) => setCalvesSoleus(e.target.value)} />
+            </label>
+          </div>
+
+          <div style={{ marginTop: 12, display: "flex", justifyContent: "flex-end" }}>
+            <button className="primary" disabled={savingContext} onClick={() => void handleSavePostRunContext()}>
+              {savingContext ? "Saving…" : "Save Post-Run Context"}
+            </button>
+          </div>
         </div>
-      </div>
+      )}
     </>
   );
 }
@@ -7217,6 +7823,590 @@ function findNearestTrackPoint(points: FitTrackPoint[], targetDistM: number): Fi
     }
   }
   return points[lo];
+}
+
+function findNearestTrackPointByTime(points: FitTrackPoint[], targetTimeSec: number): FitTrackPoint | null {
+  if (points.length === 0) return null;
+  let lo = 0;
+  let hi = points.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const t = points[mid].time_sec ?? points[mid].timestamp_sec;
+    if (t < targetTimeSec) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo > 0) {
+    const prev = points[lo - 1];
+    const curr = points[lo];
+    const prevT = prev.time_sec ?? prev.timestamp_sec;
+    const currT = curr.time_sec ?? curr.timestamp_sec;
+    if (Math.abs(prevT - targetTimeSec) <= Math.abs(currT - targetTimeSec)) {
+      return prev;
+    }
+  }
+  return points[lo];
+}
+
+function computeNiceTimeStepSec(maxTimeSec: number, zoom = 1): number {
+  const targetLabels = Math.min(18, Math.max(4, Math.round(5 * zoom)));
+  const raw = Math.max(15, maxTimeSec / targetLabels);
+  const candidates = [15, 30, 60, 120, 300, 600, 900, 1200, 1800, 3600];
+  return candidates.find((c) => c >= raw) ?? Math.ceil(raw / 600) * 600;
+}
+
+function HrZoneBreakdownCard({ zones }: { zones: HrZoneSeconds }) {
+  const total = Math.max(
+    1,
+    zones.z1_sec + zones.z2_sec + zones.z3_sec + zones.z4_sec + zones.z5_sec
+  );
+  const rows = [
+    { label: "Z1 Easy", sec: zones.z1_sec, color: "var(--muted)" },
+    { label: "Z2 Aero", sec: zones.z2_sec, color: "var(--accent-primary)" },
+    { label: "Z3 Tempo", sec: zones.z3_sec, color: "var(--chart-teal)" },
+    { label: "Z4 Thr", sec: zones.z4_sec, color: "var(--amber)" },
+    { label: "Z5 Max", sec: zones.z5_sec, color: "var(--red)" },
+  ];
+  return (
+    <div className="hr-zone-bars">
+      {rows.map((r) => {
+        const pct = Math.round((r.sec / total) * 100);
+        return (
+          <div key={r.label} className="hr-zone-row">
+            <strong>{r.label}</strong>
+            <div className="hr-zone-track">
+              <div
+                className="hr-zone-fill"
+                style={{ width: `${Math.min(100, pct)}%`, background: r.color }}
+              />
+            </div>
+            <span className="muted" style={{ textAlign: "right", fontVariantNumeric: "tabular-nums" }}>
+              {formatDuration(r.sec)} ({pct}%)
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function FitHrTimeChart({
+  points,
+  vt1Bpm,
+  vt1Label,
+}: {
+  points: FitTrackPoint[];
+  vt1Bpm?: number | null;
+  vt1Label?: string;
+}) {
+  const getT = (p: FitTrackPoint) => p.time_sec ?? p.timestamp_sec;
+  const maxTime = Math.max(1, getT(points[points.length - 1]));
+  const hrs = points.map((p) => p.heart_rate_bpm).filter((v): v is number => v != null && v > 30);
+  const minHrRaw = hrs.length ? Math.min(...hrs) - 5 : 85;
+  const maxHrRaw = hrs.length ? Math.max(...hrs, vt1Bpm ?? 0) + 5 : 185;
+  const minHr = Math.max(40, Math.floor(minHrRaw / 5) * 5);
+  const maxHr = Math.max(minHr + 20, Math.ceil(maxHrRaw / 5) * 5);
+
+  const W = 640;
+  const H = 215;
+  const left = 46;
+  const right = 616;
+  const top = 22;
+  const bottom = 183;
+  const plotW = right - left;
+  const plotH = bottom - top;
+
+  const toX = (tSec: number) => left + (tSec / maxTime) * plotW;
+  const toHrY = (hr: number) => bottom - ((hr - minHr) / Math.max(1, maxHr - minHr)) * plotH;
+
+  const fractions = [0, 0.25, 0.5, 0.75, 1];
+  const leftTicks = fractions.map((f) => {
+    const val = Math.round(minHr + f * (maxHr - minHr));
+    const y = toHrY(val);
+    return { val, y, label: `${val}`, yFrac: y / H, color: "var(--red)" };
+  });
+
+  const vt1Y = vt1Bpm != null && vt1Bpm >= minHr && vt1Bpm <= maxHr ? toHrY(vt1Bpm) : null;
+
+  return (
+    <ExpandableChart
+      title="Heart Rate (bpm) over Time"
+      subtitle={`${formatElapsedAxis(maxTime)} · Left axis HR (bpm)`}
+      plotLeftFrac={left / W}
+      plotRightFrac={right / W}
+      leftAxis={leftTicks.map((t) => ({ label: t.label, yFrac: t.yFrac, color: t.color }))}
+      resolveScrub={(xNorm) => {
+        const pt = findNearestTrackPointByTime(points, xNorm * maxTime);
+        if (!pt) return null;
+        const tVal = getT(pt);
+        const hrText = pt.heart_rate_bpm != null ? `${Math.round(pt.heart_rate_bpm)} bpm` : "HR –";
+        const extras: string[] = [];
+        if (pt.power_w != null) extras.push(`${Math.round(pt.power_w)} W`);
+        if (pt.cadence_spm != null) extras.push(`${Math.round(pt.cadence_spm)} rpm`);
+        return {
+          xFrac: toX(tVal) / W,
+          primary: `${formatElapsedAxis(tVal)} · ${hrText}`,
+          secondary: extras.length > 0 ? extras.join(" · ") : undefined,
+        };
+      }}
+      legend={
+        <div className="chart-legend" style={{ marginTop: 0 }}>
+          <span className="legend-item">
+            <span className="legend-line" style={{ background: "var(--red)" }} /> Heart Rate (bpm)
+          </span>
+          {vt1Bpm != null && (
+            <span className="legend-item">
+              <span className="legend-line" style={{ background: "var(--amber)" }} />{" "}
+              {vt1Label ?? `VT1 (${vt1Bpm} bpm)`}
+            </span>
+          )}
+        </div>
+      }
+    >
+      {({ expanded, zoom, compact }) => {
+        const useCompactBox = compact && !expanded;
+        const svgW = useCompactBox ? 420 : W;
+        const svgL = useCompactBox ? 42 : left;
+        const svgR = useCompactBox ? 404 : right;
+        const svgPlotW = svgR - svgL;
+        const xFor = (tSec: number) => svgL + (tSec / maxTime) * svgPlotW;
+        const axisFont = useCompactBox ? 13 : expanded && compact ? 12.5 : 10;
+
+        const hrPts = points.filter((p) => p.heart_rate_bpm != null && p.heart_rate_bpm > 30);
+        const hrDrawPath = hrPts
+          .map((p, i) => `${i === 0 ? "M" : "L"}${xFor(getT(p)).toFixed(1)},${toHrY(p.heart_rate_bpm!).toFixed(1)}`)
+          .join(" ");
+        const hrAreaPath =
+          hrPts.length >= 2
+            ? `${hrDrawPath} L${xFor(getT(hrPts[hrPts.length - 1])).toFixed(1)},${bottom} L${xFor(getT(hrPts[0])).toFixed(1)},${bottom} Z`
+            : "";
+
+        const stepSec = computeNiceTimeStepSec(maxTime, expanded ? zoom : useCompactBox ? 0.7 : 1);
+        const tTicks: number[] = [0];
+        for (let t = stepSec; t < maxTime - stepSec * 0.3; t += stepSec) {
+          tTicks.push(t);
+        }
+        if (maxTime > 30) tTicks.push(maxTime);
+
+        return (
+          <svg
+            viewBox={`0 0 ${svgW} ${H}`}
+            style={{ width: "100%", height: "auto", minHeight: expanded ? 220 : undefined, display: "block" }}
+          >
+            <text x={svgL - 6} y={14} textAnchor="end" fontSize={axisFont} fontWeight={600} fill="var(--red)">
+              bpm
+            </text>
+            {leftTicks.map((t, idx) => (
+              <g key={idx}>
+                <line x1={svgL} y1={t.y} x2={svgR} y2={t.y} stroke="var(--border)" strokeDasharray="3 3" />
+                <text x={svgL - 6} y={t.y + 4} textAnchor="end" fontSize={axisFont} fill="var(--red)" opacity={0.9}>
+                  {t.label}
+                </text>
+              </g>
+            ))}
+            {vt1Y != null && (
+              <>
+                <line x1={svgL} y1={vt1Y} x2={svgR} y2={vt1Y} stroke="var(--amber)" strokeDasharray="5 4" opacity={0.85} />
+                <text x={svgL + 4} y={Math.max(top + 11, vt1Y - 4)} fontSize={Math.max(9.5, axisFont - 1)} fontWeight={600} fill="var(--amber)">
+                  {vt1Label ?? `VT1 ${vt1Bpm}`}
+                </text>
+              </>
+            )}
+            {tTicks.map((tVal, idx) => {
+              const x = xFor(Math.min(maxTime, tVal));
+              const anchor = idx === 0 ? "start" : idx === tTicks.length - 1 ? "end" : "middle";
+              return (
+                <g key={`${tVal}-${idx}`}>
+                  <line x1={x} y1={top} x2={x} y2={bottom} stroke="var(--border)" strokeOpacity={0.45} />
+                  <text x={x} y={204} textAnchor={anchor} fontSize={axisFont} fill="var(--muted)">
+                    {formatElapsedAxis(tVal)}
+                  </text>
+                </g>
+              );
+            })}
+            {hrAreaPath && <path d={hrAreaPath} fill="var(--red)" opacity={0.12} />}
+            {hrDrawPath && <path d={hrDrawPath} fill="none" stroke="var(--red)" strokeWidth={useCompactBox ? 2.2 : 2} />}
+          </svg>
+        );
+      }}
+    </ExpandableChart>
+  );
+}
+
+function SwimLengthsChart({
+  lengths,
+  laps,
+}: {
+  lengths: SwimLength[];
+  laps: FitLap[];
+}) {
+  const items =
+    lengths.length > 0
+      ? lengths.map((l) => ({
+          index: l.length_index,
+          isActive: l.is_active,
+          pace100: l.pace_sec_per_100m ?? null,
+          swolf: l.swolf ?? null,
+          strokes: l.strokes ?? null,
+          strokeType: l.stroke_type ?? null,
+          hr: l.avg_hr_bpm ?? null,
+          durSec: l.is_active ? l.timer_sec : l.elapsed_sec,
+          unitLabel: "Len",
+        }))
+      : laps.map((lap, idx) => ({
+          index: idx + 1,
+          isActive: lap.distance_m > 0,
+          pace100:
+            lap.pace_sec_per_100m ??
+            (lap.distance_m > 0 && lap.moving_sec > 0 ? lap.moving_sec / (lap.distance_m / 100) : null),
+          swolf: lap.swolf ?? null,
+          strokes: lap.total_strokes ?? null,
+          strokeType: lap.swim_stroke ?? null,
+          hr: lap.avg_hr_bpm ?? null,
+          durSec: lap.moving_sec || lap.elapsed_sec,
+          unitLabel: "Lap",
+        }));
+
+  if (items.length === 0) return null;
+
+  const paces = items.map((i) => i.pace100).filter((v): v is number => v != null && v > 15 && v < 600);
+  const swolfs = items.map((i) => i.swolf).filter((v): v is number => v != null && v > 10 && v < 200);
+  const minPace = paces.length ? Math.max(20, Math.floor((Math.min(...paces) - 5) / 5) * 5) : 60;
+  const maxPace = paces.length ? Math.max(minPace + 20, Math.ceil((Math.max(...paces) + 5) / 5) * 5) : 160;
+  const hasSwolf = swolfs.length >= 2;
+  const minSwolf = hasSwolf ? Math.max(10, Math.floor((Math.min(...swolfs) - 3) / 2) * 2) : 20;
+  const maxSwolf = hasSwolf ? Math.max(minSwolf + 10, Math.ceil((Math.max(...swolfs) + 3) / 2) * 2) : 60;
+
+  const W = 640;
+  const H = 220;
+  const left = 48;
+  const right = 592;
+  const top = 22;
+  const bottom = 186;
+  const plotW = right - left;
+  const plotH = bottom - top;
+
+  const toPaceHeightY = (p: number) => bottom - ((maxPace - p) / Math.max(1, maxPace - minPace)) * plotH;
+  const toSwolfY = (s: number) => bottom - ((s - minSwolf) / Math.max(1, maxSwolf - minSwolf)) * plotH;
+
+  const fractions = [0, 0.25, 0.5, 0.75, 1];
+  const leftTicks = fractions.map((f) => {
+    const val = maxPace - f * (maxPace - minPace);
+    const y = toPaceHeightY(val);
+    return {
+      label: formatSwimPace(val).replace("/100m", ""),
+      y,
+      yFrac: y / H,
+      color: "var(--accent-primary)",
+    };
+  });
+  const rightTicks = hasSwolf
+    ? fractions.map((f) => {
+        const val = Math.round(minSwolf + f * (maxSwolf - minSwolf));
+        const y = toSwolfY(val);
+        return { label: `${val}`, y, yFrac: y / H, color: "var(--amber)" };
+      })
+    : undefined;
+
+  return (
+    <ExpandableChart
+      title={lengths.length > 0 ? "Swim Length Pace (/100m) & SWOLF" : "Swim Lap Pace (/100m) & SWOLF"}
+      subtitle={`${items.filter((i) => i.isActive).length} active · ${items.filter((i) => !i.isActive).length} rest`}
+      plotLeftFrac={left / W}
+      plotRightFrac={right / W}
+      leftAxis={leftTicks.map((t) => ({ label: t.label, yFrac: t.yFrac, color: t.color }))}
+      rightAxis={rightTicks?.map((t) => ({ label: t.label, yFrac: t.yFrac, color: t.color }))}
+      resolveScrub={(xNorm) => {
+        const idx = Math.min(items.length - 1, Math.max(0, Math.round(xNorm * (items.length - 1))));
+        const item = items[idx];
+        const xCenter = left + ((idx + 0.5) / items.length) * plotW;
+        const primary = item.isActive
+          ? `${item.unitLabel} #${item.index} (${item.strokeType ?? "active"}) · ${formatSwimPace(item.pace100)}`
+          : `${item.unitLabel} #${item.index} (Rest ${formatDuration(item.durSec)})`;
+        const extras: string[] = [];
+        if (item.isActive && item.swolf != null) extras.push(`SWOLF ${item.swolf.toFixed(0)}`);
+        if (item.isActive && item.strokes != null) extras.push(`${item.strokes} strokes`);
+        if (item.hr != null) extras.push(`${Math.round(item.hr)} bpm`);
+        return {
+          xFrac: xCenter / W,
+          primary,
+          secondary: extras.length > 0 ? extras.join(" · ") : undefined,
+        };
+      }}
+      legend={
+        <div className="chart-legend" style={{ marginTop: 0 }}>
+          <span className="legend-item">
+            <span className="legend-swatch" style={{ background: "var(--accent-primary)" }} /> Active Pace (/100m, taller = faster)
+          </span>
+          <span className="legend-item">
+            <span className="legend-swatch" style={{ background: "var(--muted)", opacity: 0.4 }} /> Rest Interval
+          </span>
+          {hasSwolf && (
+            <span className="legend-item">
+              <span className="legend-line" style={{ background: "var(--amber)" }} /> SWOLF
+            </span>
+          )}
+        </div>
+      }
+    >
+      {({ expanded, compact }) => {
+        const useCompactBox = compact && !expanded;
+        const svgW = useCompactBox ? 420 : W;
+        const svgL = useCompactBox ? 46 : left;
+        const svgR = useCompactBox ? 378 : right;
+        const svgPlotW = svgR - svgL;
+        const axisFont = useCompactBox ? 13 : expanded && compact ? 12.5 : 10;
+        const barSlot = svgPlotW / items.length;
+        const barW = Math.max(3, barSlot * 0.72);
+        const labelEvery = Math.max(1, Math.ceil(items.length / (useCompactBox ? 6 : 12)));
+
+        const swolfLine = hasSwolf
+          ? items
+              .map((item, idx) => ({ item, idx }))
+              .filter(({ item }) => item.isActive && item.swolf != null)
+              .map(
+                ({ item, idx }, i) =>
+                  `${i === 0 ? "M" : "L"}${(svgL + (idx + 0.5) * barSlot).toFixed(1)},${toSwolfY(item.swolf!).toFixed(1)}`
+              )
+              .join(" ")
+          : "";
+
+        return (
+          <svg
+            viewBox={`0 0 ${svgW} ${H}`}
+            style={{ width: "100%", height: "auto", minHeight: expanded ? 230 : undefined, display: "block" }}
+          >
+            <text x={svgL - 6} y={14} textAnchor="end" fontSize={axisFont} fontWeight={600} fill="var(--accent-primary)">
+              /100m
+            </text>
+            {rightTicks && (
+              <text x={svgR + 6} y={14} textAnchor="start" fontSize={axisFont} fontWeight={600} fill="var(--amber)">
+                SWOLF
+              </text>
+            )}
+            {leftTicks.map((t, idx) => (
+              <g key={idx}>
+                <line x1={svgL} y1={t.y} x2={svgR} y2={t.y} stroke="var(--border)" strokeDasharray="3 3" />
+                <text x={svgL - 6} y={t.y + 4} textAnchor="end" fontSize={axisFont} fill="var(--accent-primary)" opacity={0.9}>
+                  {t.label}
+                </text>
+                {rightTicks && (
+                  <text x={svgR + 6} y={rightTicks[idx].y + 4} textAnchor="start" fontSize={axisFont} fill="var(--amber)" opacity={0.9}>
+                    {rightTicks[idx].label}
+                  </text>
+                )}
+              </g>
+            ))}
+            {items.map((item, idx) => {
+              const x = svgL + idx * barSlot + (barSlot - barW) / 2;
+              const y =
+                item.isActive && item.pace100 != null
+                  ? Math.min(bottom - 4, Math.max(top, toPaceHeightY(item.pace100)))
+                  : bottom - 12;
+              const h = Math.max(3, bottom - y);
+              return (
+                <g key={item.index}>
+                  <rect
+                    x={x}
+                    y={y}
+                    width={barW}
+                    height={h}
+                    rx={2}
+                    fill={item.isActive ? "var(--accent-primary)" : "var(--muted)"}
+                    opacity={item.isActive ? 0.8 : 0.35}
+                  />
+                  {(idx % labelEvery === 0 || idx === items.length - 1) && (
+                    <text
+                      x={x + barW / 2}
+                      y={205}
+                      textAnchor="middle"
+                      fontSize={axisFont}
+                      fill="var(--muted)"
+                    >
+                      #{item.index}
+                    </text>
+                  )}
+                </g>
+              );
+            })}
+            {swolfLine && (
+              <path d={swolfLine} fill="none" stroke="var(--amber)" strokeWidth={2} />
+            )}
+          </svg>
+        );
+      }}
+    </ExpandableChart>
+  );
+}
+
+function CyclingHrSpeedChart({
+  points,
+  vt1Bpm,
+}: {
+  points: FitTrackPoint[];
+  vt1Bpm?: number | null;
+}) {
+  const maxDist = points[points.length - 1]?.distance_m ?? 0;
+  const useTimeAxis = maxDist <= 100;
+  const getT = (p: FitTrackPoint) => p.time_sec ?? p.timestamp_sec;
+  const maxX = Math.max(1, useTimeAxis ? getT(points[points.length - 1]) : maxDist);
+  const maxKm = maxDist / 1000;
+
+  const hrs = points.map((p) => p.heart_rate_bpm).filter((v): v is number => v != null && v > 30);
+  const minHr = Math.max(40, Math.floor((hrs.length ? Math.min(...hrs) - 5 : 85) / 5) * 5);
+  const maxHr = Math.max(minHr + 20, Math.ceil((hrs.length ? Math.max(...hrs, vt1Bpm ?? 0) + 5 : 185) / 5) * 5);
+
+  const speeds = points.map((p) => p.speed_mps * 3.6).filter((s) => s > 0.5 && s < 100);
+  const minSpd = speeds.length ? Math.max(0, Math.floor((Math.min(...speeds) - 3) / 5) * 5) : 0;
+  const maxSpd = speeds.length ? Math.max(minSpd + 15, Math.ceil((Math.max(...speeds) + 3) / 5) * 5) : 45;
+
+  const W = 640;
+  const H = 220;
+  const left = 46;
+  const right = 592;
+  const top = 22;
+  const bottom = 188;
+  const plotW = right - left;
+  const plotH = bottom - top;
+
+  const xValOf = (p: FitTrackPoint) => (useTimeAxis ? getT(p) : p.distance_m);
+  const toX = (v: number) => left + (v / maxX) * plotW;
+  const toHrY = (hr: number) => bottom - ((hr - minHr) / Math.max(1, maxHr - minHr)) * plotH;
+  const toSpdY = (spd: number) => bottom - ((spd - minSpd) / Math.max(1, maxSpd - minSpd)) * plotH;
+
+  const fractions = [0, 0.25, 0.5, 0.75, 1];
+  const leftTicks = fractions.map((f) => {
+    const val = Math.round(minHr + f * (maxHr - minHr));
+    const y = toHrY(val);
+    return { label: `${val}`, y, yFrac: y / H, color: "var(--red)" };
+  });
+  const rightTicks = fractions.map((f) => {
+    const val = Math.round(minSpd + f * (maxSpd - minSpd));
+    const y = toSpdY(val);
+    return { label: `${val}`, y, yFrac: y / H, color: "var(--accent-primary)" };
+  });
+
+  const vt1Y = vt1Bpm != null && vt1Bpm >= minHr && vt1Bpm <= maxHr ? toHrY(vt1Bpm) : null;
+
+  return (
+    <ExpandableChart
+      title="Heart Rate & Speed"
+      subtitle={`${useTimeAxis ? formatElapsedAxis(maxX) : `${maxKm.toFixed(2)} km`} · Left HR (bpm) · Right Speed (km/h)`}
+      plotLeftFrac={left / W}
+      plotRightFrac={right / W}
+      leftAxis={leftTicks.map((t) => ({ label: t.label, yFrac: t.yFrac, color: t.color }))}
+      rightAxis={rightTicks.map((t) => ({ label: t.label, yFrac: t.yFrac, color: t.color }))}
+      resolveScrub={(xNorm) => {
+        const pt = useTimeAxis
+          ? findNearestTrackPointByTime(points, xNorm * maxX)
+          : findNearestTrackPoint(points, xNorm * maxX);
+        if (!pt) return null;
+        const posLabel = useTimeAxis
+          ? formatElapsedAxis(getT(pt))
+          : `${(pt.distance_m / 1000).toFixed(2)} km`;
+        const hrText = pt.heart_rate_bpm != null ? `${Math.round(pt.heart_rate_bpm)} bpm` : "HR –";
+        const spdText = `${(pt.speed_mps * 3.6).toFixed(1)} km/h`;
+        const extras: string[] = [];
+        if (pt.power_w != null) extras.push(`${Math.round(pt.power_w)} W`);
+        if (pt.cadence_spm != null) extras.push(`${Math.round(pt.cadence_spm)} rpm`);
+        if (pt.altitude_m != null) extras.push(`Elev ${Math.round(pt.altitude_m)}m`);
+        return {
+          xFrac: toX(xValOf(pt)) / W,
+          primary: `${posLabel} · ${hrText} · ${spdText}`,
+          secondary: extras.length > 0 ? extras.join(" · ") : undefined,
+        };
+      }}
+      legend={
+        <div className="chart-legend" style={{ marginTop: 0 }}>
+          <span className="legend-item">
+            <span className="legend-line" style={{ background: "var(--red)" }} /> Heart Rate (bpm)
+          </span>
+          <span className="legend-item">
+            <span className="legend-line" style={{ background: "var(--accent-primary)" }} /> Speed (km/h)
+          </span>
+        </div>
+      }
+    >
+      {({ expanded, zoom, compact }) => {
+        const useCompactBox = compact && !expanded;
+        const svgW = useCompactBox ? 420 : W;
+        const svgL = useCompactBox ? 44 : left;
+        const svgR = useCompactBox ? 374 : right;
+        const svgPlotW = svgR - svgL;
+        const xFor = (v: number) => svgL + (v / maxX) * svgPlotW;
+        const axisFont = useCompactBox ? 13 : expanded && compact ? 12.5 : 10;
+
+        const hrPath = points
+          .filter((p) => p.heart_rate_bpm != null && p.heart_rate_bpm > 30)
+          .map((p, i) => `${i === 0 ? "M" : "L"}${xFor(xValOf(p)).toFixed(1)},${toHrY(p.heart_rate_bpm!).toFixed(1)}`)
+          .join(" ");
+        const spdPath = points
+          .filter((p) => p.speed_mps > 0.2)
+          .map((p, i) => `${i === 0 ? "M" : "L"}${xFor(xValOf(p)).toFixed(1)},${toSpdY(p.speed_mps * 3.6).toFixed(1)}`)
+          .join(" ");
+
+        const xTicks = useTimeAxis
+          ? (() => {
+              const step = computeNiceTimeStepSec(maxX, expanded ? zoom : useCompactBox ? 0.7 : 1);
+              const out = [0];
+              for (let t = step; t < maxX - step * 0.3; t += step) out.push(t);
+              if (maxX > 30) out.push(maxX);
+              return out.map((t) => ({ val: t, label: t === 0 ? "0:00" : formatElapsedAxis(t) }));
+            })()
+          : (() => {
+              const stepKm = computeNiceKmStep(maxKm, expanded ? zoom : useCompactBox ? 0.7 : 1);
+              const out = [0];
+              for (let k = stepKm; k < maxKm - stepKm * 0.3; k += stepKm) out.push(Number(k.toFixed(1)));
+              if (maxKm > 0.2) out.push(Number(maxKm.toFixed(1)));
+              return out.map((k) => ({ val: Math.min(maxX, k * 1000), label: k === 0 ? "0" : `${k} km` }));
+            })();
+
+        return (
+          <svg
+            viewBox={`0 0 ${svgW} ${H}`}
+            style={{ width: "100%", height: "auto", minHeight: expanded ? 240 : undefined, display: "block" }}
+          >
+            <text x={svgL - 6} y={14} textAnchor="end" fontSize={axisFont} fontWeight={600} fill="var(--red)">
+              bpm
+            </text>
+            <text x={svgR + 6} y={14} textAnchor="start" fontSize={axisFont} fontWeight={600} fill="var(--accent-primary)">
+              km/h
+            </text>
+            {leftTicks.map((t, idx) => (
+              <g key={idx}>
+                <line x1={svgL} y1={t.y} x2={svgR} y2={t.y} stroke="var(--border)" strokeDasharray="3 3" />
+                <text x={svgL - 6} y={t.y + 4} textAnchor="end" fontSize={axisFont} fill="var(--red)" opacity={0.9}>
+                  {t.label}
+                </text>
+                <text x={svgR + 6} y={rightTicks[idx].y + 4} textAnchor="start" fontSize={axisFont} fill="var(--accent-primary)" opacity={0.9}>
+                  {rightTicks[idx].label}
+                </text>
+              </g>
+            ))}
+            {vt1Y != null && (
+              <line x1={svgL} y1={vt1Y} x2={svgR} y2={vt1Y} stroke="var(--amber)" strokeDasharray="5 4" opacity={0.85} />
+            )}
+            {xTicks.map((tick, idx) => {
+              const x = xFor(tick.val);
+              const anchor = idx === 0 ? "start" : idx === xTicks.length - 1 ? "end" : "middle";
+              return (
+                <g key={`${tick.val}-${idx}`}>
+                  <line x1={x} y1={top} x2={x} y2={bottom} stroke="var(--border)" strokeOpacity={0.45} />
+                  <text x={x} y={209} textAnchor={anchor} fontSize={axisFont} fill="var(--muted)">
+                    {tick.label}
+                  </text>
+                </g>
+              );
+            })}
+            {spdPath && <path d={spdPath} fill="none" stroke="var(--accent-primary)" strokeWidth={useCompactBox ? 2.2 : 2} opacity={0.84} />}
+            {hrPath && <path d={hrPath} fill="none" stroke="var(--red)" strokeWidth={useCompactBox ? 2.2 : 2} />}
+          </svg>
+        );
+      }}
+    </ExpandableChart>
+  );
 }
 
 function FitDualChart({
@@ -7390,11 +8580,23 @@ function FitDualChart({
   );
 }
 
-function FitSecondaryChart({ points }: { points: FitTrackPoint[] }) {
+function FitSecondaryChart({
+  points,
+  sportFamily = "running",
+  useTimeAxis = false,
+}: {
+  points: FitTrackPoint[];
+  sportFamily?: SportFamily;
+  useTimeAxis?: boolean;
+}) {
+  const cadenceUnit = sportFamily === "cycling" ? "rpm" : "spm";
+  const getT = (p: FitTrackPoint) => p.time_sec ?? p.timestamp_sec;
   const maxDist = Math.max(1, points[points.length - 1]?.distance_m ?? 1);
+  const maxTime = Math.max(1, getT(points[points.length - 1] ?? { timestamp_sec: 1, distance_m: 0 }));
+  const maxX = useTimeAxis ? maxTime : maxDist;
   const maxKm = maxDist / 1000;
   const alts = points.map((p) => p.altitude_m).filter((v): v is number => v != null);
-  const cads = points.map((p) => p.cadence_spm).filter((v): v is number => v != null && v > 40);
+  const cads = points.map((p) => p.cadence_spm).filter((v): v is number => v != null && v > 20);
   const pows = points.map((p) => p.power_w).filter((v): v is number => v != null && v > 0);
 
   if (alts.length < 2 && cads.length < 2 && pows.length < 2) {
@@ -7409,18 +8611,22 @@ function FitSecondaryChart({ points }: { points: FitTrackPoint[] }) {
   const bottom = 175;
   const plotW = right - left;
   const plotH = bottom - top;
-  const toX = (distM: number) => left + (distM / maxDist) * plotW;
+  const xValOf = (p: FitTrackPoint) => (useTimeAxis ? getT(p) : p.distance_m);
+  const toX = (val: number) => left + (val / maxX) * plotW;
 
-  const hasAlt = alts.length >= 2;
+  const hasAlt = alts.length >= 2 && !useTimeAxis;
   const hasCad = cads.length >= 2;
   const hasPow = pows.length >= 2;
+  if (!hasAlt && !hasCad && !hasPow) {
+    return null;
+  }
 
   const minAlt = hasAlt ? Math.floor(Math.min(...alts) - 5) : 0;
   const maxAlt = hasAlt ? Math.max(minAlt + 10, Math.ceil(Math.max(...alts) + 5)) : 100;
   const toAltY = (alt: number) => bottom - ((alt - minAlt) / Math.max(1, maxAlt - minAlt)) * plotH;
 
-  const minCad = hasCad ? Math.max(80, Math.floor((Math.min(...cads) - 10) / 5) * 5) : 140;
-  const maxCad = hasCad ? Math.max(minCad + 20, Math.ceil((Math.max(...cads) + 10) / 5) * 5) : 200;
+  const minCad = hasCad ? Math.max(30, Math.floor((Math.min(...cads) - 10) / 5) * 5) : 70;
+  const maxCad = hasCad ? Math.max(minCad + 20, Math.ceil((Math.max(...cads) + 10) / 5) * 5) : 130;
   const toCadY = (cad: number) => bottom - ((cad - minCad) / Math.max(1, maxCad - minCad)) * plotH;
 
   const minPow = hasPow ? Math.max(0, Math.floor((Math.min(...pows) - 20) / 10) * 10) : 100;
@@ -7466,33 +8672,38 @@ function FitSecondaryChart({ points }: { points: FitTrackPoint[] }) {
     hasCad ? "Cadence" : null,
     hasPow ? "Power" : null,
   ].filter(Boolean);
+  const axisWord = useTimeAxis ? "Time" : "Distance";
 
   return (
     <div className="card">
       <div className="card-header" style={{ marginBottom: 8 }}>
         <div>
-          <h3 style={{ margin: 0 }}>{titleParts.join(" · ")} across Distance</h3>
+          <h3 style={{ margin: 0 }}>{titleParts.join(" · ")} across {axisWord}</h3>
           <div className="muted" style={{ fontSize: 12 }}>
             Tap chart to expand, zoom X-axis, or scrub samples
           </div>
         </div>
       </div>
       <ExpandableChart
-        title={`${titleParts.join(" · ")} across Distance`}
-        subtitle={`${maxKm.toFixed(2)} km`}
+        title={`${titleParts.join(" · ")} across ${axisWord}`}
+        subtitle={useTimeAxis ? formatElapsedAxis(maxTime) : `${maxKm.toFixed(2)} km`}
         plotLeftFrac={left / W}
         plotRightFrac={right / W}
         leftAxis={leftTicks.map((t) => ({ label: t.label, yFrac: t.yFrac, color: t.color }))}
         rightAxis={rightTicks?.map((t) => ({ label: t.label, yFrac: t.yFrac, color: t.color }))}
         resolveScrub={(xNorm) => {
-          const pt = findNearestTrackPoint(points, xNorm * maxDist);
+          const pt = useTimeAxis
+            ? findNearestTrackPointByTime(points, xNorm * maxTime)
+            : findNearestTrackPoint(points, xNorm * maxDist);
           if (!pt) return null;
-          const parts: string[] = [`${(pt.distance_m / 1000).toFixed(2)} km`];
-          if (pt.altitude_m != null) parts.push(`Elev ${Math.round(pt.altitude_m)} m`);
-          if (pt.cadence_spm != null) parts.push(`${Math.round(pt.cadence_spm)} spm`);
+          const parts: string[] = [
+            useTimeAxis ? formatElapsedAxis(getT(pt)) : `${(pt.distance_m / 1000).toFixed(2)} km`,
+          ];
+          if (hasAlt && pt.altitude_m != null) parts.push(`Elev ${Math.round(pt.altitude_m)} m`);
+          if (pt.cadence_spm != null) parts.push(`${Math.round(pt.cadence_spm)} ${cadenceUnit}`);
           if (pt.power_w != null) parts.push(`${Math.round(pt.power_w)} W`);
           return {
-            xFrac: toX(pt.distance_m) / W,
+            xFrac: toX(xValOf(pt)) / W,
             primary: parts.join(" · "),
           };
         }}
@@ -7505,7 +8716,7 @@ function FitSecondaryChart({ points }: { points: FitTrackPoint[] }) {
             )}
             {hasCad && (
               <span className="legend-item">
-                <span className="legend-line" style={{ background: "var(--chart-indigo)" }} /> Cadence (spm)
+                <span className="legend-line" style={{ background: "var(--chart-indigo)" }} /> Cadence ({cadenceUnit})
               </span>
             )}
             {hasPow && (
@@ -7522,35 +8733,44 @@ function FitSecondaryChart({ points }: { points: FitTrackPoint[] }) {
           const svgL = useCompactBox ? 44 : left;
           const svgR = useCompactBox ? 374 : right;
           const svgPlotW = svgR - svgL;
-          const xFor = (distM: number) => svgL + (distM / maxDist) * svgPlotW;
+          const xFor = (val: number) => svgL + (val / maxX) * svgPlotW;
           const axisFont = useCompactBox ? 13 : expanded && compact ? 12.5 : 10;
 
           const altDrawLine = hasAlt
-            ? altPts.map((p, i) => `${i === 0 ? "M" : "L"}${xFor(p.distance_m).toFixed(1)},${toAltY(p.altitude_m!).toFixed(1)}`).join(" ")
+            ? altPts.map((p, i) => `${i === 0 ? "M" : "L"}${xFor(xValOf(p)).toFixed(1)},${toAltY(p.altitude_m!).toFixed(1)}`).join(" ")
             : "";
           const altDrawArea =
             hasAlt && altPts.length >= 2
-              ? `${altDrawLine} L${xFor(altPts[altPts.length - 1].distance_m).toFixed(1)},${bottom} L${xFor(altPts[0].distance_m).toFixed(1)},${bottom} Z`
+              ? `${altDrawLine} L${xFor(xValOf(altPts[altPts.length - 1])).toFixed(1)},${bottom} L${xFor(xValOf(altPts[0])).toFixed(1)},${bottom} Z`
               : "";
           const cadDrawLine = hasCad
             ? points
-                .filter((p) => p.cadence_spm != null && p.cadence_spm > 40)
-                .map((p, i) => `${i === 0 ? "M" : "L"}${xFor(p.distance_m).toFixed(1)},${toCadY(p.cadence_spm!).toFixed(1)}`)
+                .filter((p) => p.cadence_spm != null && p.cadence_spm > 20)
+                .map((p, i) => `${i === 0 ? "M" : "L"}${xFor(xValOf(p)).toFixed(1)},${toCadY(p.cadence_spm!).toFixed(1)}`)
                 .join(" ")
             : "";
           const powDrawLine = hasPow
             ? points
                 .filter((p) => p.power_w != null && p.power_w > 0)
-                .map((p, i) => `${i === 0 ? "M" : "L"}${xFor(p.distance_m).toFixed(1)},${toPowY(p.power_w!).toFixed(1)}`)
+                .map((p, i) => `${i === 0 ? "M" : "L"}${xFor(xValOf(p)).toFixed(1)},${toPowY(p.power_w!).toFixed(1)}`)
                 .join(" ")
             : "";
 
-          const stepKm = computeNiceKmStep(maxKm, expanded ? zoom : useCompactBox ? 0.7 : 1);
-          const kmTicks: number[] = [0];
-          for (let k = stepKm; k < maxKm - stepKm * 0.3; k += stepKm) {
-            kmTicks.push(Number(k.toFixed(1)));
-          }
-          if (maxKm > 0.2) kmTicks.push(Number(maxKm.toFixed(1)));
+          const xTicks = useTimeAxis
+            ? (() => {
+                const step = computeNiceTimeStepSec(maxTime, expanded ? zoom : useCompactBox ? 0.7 : 1);
+                const out = [0];
+                for (let t = step; t < maxTime - step * 0.3; t += step) out.push(t);
+                if (maxTime > 30) out.push(maxTime);
+                return out.map((t) => ({ val: t, label: t === 0 ? "0:00" : formatElapsedAxis(t) }));
+              })()
+            : (() => {
+                const stepKm = computeNiceKmStep(maxKm, expanded ? zoom : useCompactBox ? 0.7 : 1);
+                const out = [0];
+                for (let k = stepKm; k < maxKm - stepKm * 0.3; k += stepKm) out.push(Number(k.toFixed(1)));
+                if (maxKm > 0.2) out.push(Number(maxKm.toFixed(1)));
+                return out.map((k) => ({ val: Math.min(maxDist, k * 1000), label: k === 0 ? "0" : `${k} km` }));
+              })();
 
           return (
             <svg
@@ -7558,11 +8778,11 @@ function FitSecondaryChart({ points }: { points: FitTrackPoint[] }) {
               style={{ width: "100%", height: "auto", minHeight: expanded ? 220 : undefined, display: "block" }}
             >
               <text x={svgL - 6} y={14} textAnchor="end" fontSize={axisFont} fontWeight={600} fill={leftTicks[0].color}>
-                {hasAlt ? "m" : hasCad ? "spm" : "W"}
+                {hasAlt ? "m" : hasCad ? cadenceUnit : "W"}
               </text>
               {rightTicks && (
                 <text x={svgR + 6} y={14} textAnchor="start" fontSize={axisFont} fontWeight={600} fill={rightTicks[0].color}>
-                  {hasPow ? "W" : "spm"}
+                  {hasPow ? "W" : cadenceUnit}
                 </text>
               )}
               {leftTicks.map((t, idx) => (
@@ -7578,14 +8798,14 @@ function FitSecondaryChart({ points }: { points: FitTrackPoint[] }) {
                   )}
                 </g>
               ))}
-              {kmTicks.map((kmVal, idx) => {
-                const x = xFor(Math.min(maxDist, kmVal * 1000));
-                const anchor = idx === 0 ? "start" : idx === kmTicks.length - 1 ? "end" : "middle";
+              {xTicks.map((tick, idx) => {
+                const x = xFor(tick.val);
+                const anchor = idx === 0 ? "start" : idx === xTicks.length - 1 ? "end" : "middle";
                 return (
-                  <g key={kmVal}>
+                  <g key={`${tick.val}-${idx}`}>
                     <line x1={x} y1={top} x2={x} y2={bottom} stroke="var(--border)" strokeOpacity={0.45} />
                     <text x={x} y={196} textAnchor={anchor} fontSize={axisFont} fill="var(--muted)">
-                      {kmVal === 0 ? "0" : `${kmVal} km`}
+                      {tick.label}
                     </text>
                   </g>
                 );

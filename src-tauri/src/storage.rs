@@ -1075,9 +1075,22 @@ impl Database {
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                role TEXT NOT NULL,
+                text TEXT NOT NULL,
+                display_text TEXT,
+                hidden_in_ui INTEGER NOT NULL DEFAULT 0,
+                stage_label TEXT,
+                anchor_id TEXT,
+                is_stage3_audit INTEGER NOT NULL DEFAULT 0,
+                proposals_json TEXT,
+                created_at TEXT NOT NULL
             );",
         )?;
         let conn = self.conn.lock().unwrap();
+        let _ = conn.execute("ALTER TABLE chat_messages ADD COLUMN display_text TEXT", []);
         // Backwards-compatible column additions on existing databases
         let _ = conn.execute("ALTER TABLE activities ADD COLUMN is_hyrox INTEGER", []);
         let _ = conn.execute("ALTER TABLE activities ADD COLUMN post_run_context_json TEXT", []);
@@ -1199,6 +1212,74 @@ impl Database {
             "UPDATE activities SET post_run_context_json = ?1 WHERE garmin_id = ?2",
             params![json, garmin_id],
         )?;
+        Ok(())
+    }
+
+    pub fn replace_chat_messages(&self, messages: &[StoredChatMessage]) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM chat_messages", [])?;
+        let now = chrono::Utc::now().to_rfc3339();
+        for msg in messages {
+            let proposals_json = if msg.proposals.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&msg.proposals)?)
+            };
+            tx.execute(
+                "INSERT INTO chat_messages (role, text, display_text, hidden_in_ui, stage_label, anchor_id, is_stage3_audit, proposals_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    msg.role,
+                    msg.text,
+                    msg.display_text,
+                    if msg.hidden_in_ui { 1 } else { 0 },
+                    msg.stage_label,
+                    msg.anchor_id,
+                    if msg.is_stage3_audit { 1 } else { 0 },
+                    proposals_json,
+                    now,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_chat_messages(&self) -> Result<Vec<StoredChatMessage>, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT role, text, display_text, hidden_in_ui, stage_label, anchor_id, is_stage3_audit, proposals_json
+             FROM chat_messages
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let hidden_int: i64 = r.get(3)?;
+            let stage3_int: i64 = r.get(6)?;
+            let proposals_str: Option<String> = r.get(7)?;
+            let proposals = proposals_str
+                .and_then(|s| serde_json::from_str::<Vec<CoachUpdateProposal>>(&s).ok())
+                .unwrap_or_default();
+            Ok(StoredChatMessage {
+                role: r.get(0)?,
+                text: r.get(1)?,
+                display_text: r.get(2)?,
+                hidden_in_ui: hidden_int != 0,
+                stage_label: r.get(4)?,
+                anchor_id: r.get(5)?,
+                is_stage3_audit: stage3_int != 0,
+                proposals,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_chat_messages(&self) -> Result<(), StorageError> {
+        self.conn.lock().unwrap().execute("DELETE FROM chat_messages", [])?;
         Ok(())
     }
 

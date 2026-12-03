@@ -1,4 +1,6 @@
-use crate::models::{FitLap, FitTrackPoint};
+use crate::models::{
+    AthleteConfig, CrossTrainingModality, FitLap, FitTrackPoint, SportFamily, SwimSummary,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,6 +75,59 @@ pub struct ForensicMicroEvent {
     pub temp_c: Option<f64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct HrZoneSeconds {
+    pub z1_sec: f64,
+    pub z2_sec: f64,
+    pub z3_sec: f64,
+    pub z4_sec: f64,
+    pub z5_sec: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SportTelemetrySummary {
+    pub sport_family: SportFamily,
+    pub total_duration_sec: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_duration_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_duration_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hr_avg_bpm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hr_max_bpm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hr_drift_bpm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hr_zones: Option<HrZoneSeconds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_lengths: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_length_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_pace_sec_per_100m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_pace_sec_per_100m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_half_pace_sec_per_100m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_half_pace_sec_per_100m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace_drift_sec_per_100m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_swolf: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_stroke_rate_spm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_speed_kmh: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_power_w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_power_w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_cadence: Option<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ForensicTelemetryReport {
     pub sample_count: usize,
@@ -104,6 +159,10 @@ pub struct ForensicTelemetryReport {
     pub temp_source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub garmin_notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hr_zones: Option<HrZoneSeconds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sport_summary: Option<SportTelemetrySummary>,
 }
 
 fn r1(v: f64) -> f64 {
@@ -117,6 +176,80 @@ fn r2(v: f64) -> f64 {
 fn fmt_pace(sec_per_km: f64) -> String {
     let total = sec_per_km.round().max(0.0) as i32;
     format!("{}:{:02}/km", total / 60, total % 60)
+}
+
+fn fmt_swim_pace(sec_per_100m: f64) -> String {
+    let total = sec_per_100m.round().max(0.0) as i32;
+    format!("{}:{:02}/100m", total / 60, total % 60)
+}
+
+fn fmt_mm_ss(sec: f64) -> String {
+    let total = sec.round().max(0.0) as i32;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn compute_hr_zones(
+    points: &[FitTrackPoint],
+    sport_family: SportFamily,
+    config: &AthleteConfig,
+) -> Option<HrZoneSeconds> {
+    let has_hr = points.iter().any(|p| p.heart_rate_bpm.map_or(false, |h| h > 30.0));
+    if !has_hr {
+        return None;
+    }
+    let base_max_hr = config.specs.max_hr.unwrap_or(185).clamp(130, 225) as f64;
+    let swim_offset = if sport_family == SportFamily::Swimming {
+        config
+            .availability
+            .cross_training_profile
+            .iter()
+            .find(|s| s.modality == CrossTrainingModality::Swimming)
+            .and_then(|s| s.hr_offset_bpm)
+            .unwrap_or(0) as f64
+    } else {
+        0.0
+    };
+    let eff_max = (base_max_hr + swim_offset).max(120.0);
+    let mut zones = HrZoneSeconds::default();
+    for i in 0..points.len() {
+        let Some(hr) = points[i].heart_rate_bpm.filter(|&h| h > 30.0) else {
+            continue;
+        };
+        let dt = if i == 0 {
+            if points.len() > 1 {
+                (points[1].timestamp_sec - points[0].timestamp_sec).clamp(0.5, 5.0)
+            } else {
+                1.0
+            }
+        } else {
+            (points[i].timestamp_sec - points[i - 1].timestamp_sec).clamp(0.5, 5.0)
+        };
+        let pct = hr / eff_max;
+        if pct < 0.60 {
+            zones.z1_sec += dt;
+        } else if pct < 0.70 {
+            zones.z2_sec += dt;
+        } else if pct < 0.80 {
+            zones.z3_sec += dt;
+        } else if pct < 0.90 {
+            zones.z4_sec += dt;
+        } else {
+            zones.z5_sec += dt;
+        }
+    }
+    zones.z1_sec = r1(zones.z1_sec);
+    zones.z2_sec = r1(zones.z2_sec);
+    zones.z3_sec = r1(zones.z3_sec);
+    zones.z4_sec = r1(zones.z4_sec);
+    zones.z5_sec = r1(zones.z5_sec);
+    Some(zones)
 }
 
 fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
@@ -169,6 +302,8 @@ pub fn extract_forensic_telemetry_with_source(
             micro_events: Vec::new(),
             temp_source: temp_source.to_string(),
             garmin_notes: None,
+            hr_zones: None,
+            sport_summary: None,
         };
     }
 
@@ -611,11 +746,406 @@ pub fn extract_forensic_telemetry_with_source(
         micro_events,
         temp_source: temp_source.to_string(),
         garmin_notes: None,
+        hr_zones: None,
+        sport_summary: None,
+    }
+}
+
+pub fn extract_forensic_telemetry_sport_aware(
+    points: &[FitTrackPoint],
+    laps: &[FitLap],
+    temp_source: &str,
+    sport_family: SportFamily,
+    swim_summary: Option<&SwimSummary>,
+    config: &AthleteConfig,
+) -> ForensicTelemetryReport {
+    let mut rep = extract_forensic_telemetry_with_source(points, laps, temp_source);
+    let hr_zones = compute_hr_zones(points, sport_family, config);
+    rep.hr_zones = hr_zones.clone();
+
+    let total_duration_sec = if points.len() >= 2 {
+        (points.last().unwrap().timestamp_sec - points.first().unwrap().timestamp_sec).max(0.0)
+    } else if let Some(sw) = swim_summary {
+        sw.active_time_sec + sw.rest_time_sec
+    } else {
+        laps.iter().map(|l| l.elapsed_sec.max(l.moving_sec)).sum()
+    };
+
+    match sport_family {
+        SportFamily::Running => {
+            rep.sport_summary = Some(SportTelemetrySummary {
+                sport_family,
+                total_duration_sec: r1(total_duration_sec),
+                active_duration_sec: Some(r1(rep.run_seconds)),
+                rest_duration_sec: None,
+                hr_avg_bpm: rep.hr.as_ref().map(|h| h.mean),
+                hr_max_bpm: rep.hr.as_ref().map(|h| h.max),
+                hr_drift_bpm: rep.hr.as_ref().and_then(|h| h.drift),
+                hr_zones,
+                active_lengths: None,
+                pool_length_m: None,
+                avg_pace_sec_per_100m: None,
+                best_pace_sec_per_100m: None,
+                first_half_pace_sec_per_100m: None,
+                second_half_pace_sec_per_100m: None,
+                pace_drift_sec_per_100m: None,
+                avg_swolf: None,
+                avg_stroke_rate_spm: None,
+                avg_speed_kmh: None,
+                avg_power_w: rep.power_w.as_ref().map(|p| p.mean),
+                max_power_w: rep.power_w.as_ref().map(|p| p.max),
+                avg_cadence: rep.cadence_spm.as_ref().map(|c| c.mean),
+            });
+            rep
+        }
+        SportFamily::Swimming => {
+            rep.pace_sec_per_km = None;
+            rep.gct_ms = None;
+            rep.vertical_oscillation_mm = None;
+            rep.stride_length_mm = None;
+            rep.stance_balance_l_pct = None;
+            rep.left_stance_over_52_8_pct = None;
+            rep.impact_load_total = None;
+            rep.pw_hr_decoupling_pct = None;
+            rep.pa_hr_decoupling_pct = None;
+            rep.walk_seconds = 0.0;
+            rep.run_seconds = 0.0;
+            rep.walk_segments = 0;
+            rep.run_segments = 0;
+            rep.directional_vectors = None;
+            rep.velocity_bands.clear();
+            rep.micro_events
+                .retain(|e| e.kind != "stop_pause" && e.kind != "thermal_swing");
+            for l in &mut rep.laps {
+                l.mean_pace_sec_per_km = None;
+                l.mean_gct_ms = None;
+                l.mean_vert_osc_mm = None;
+                l.mean_stride_mm = None;
+                l.mean_stance_balance_l_pct = None;
+            }
+
+            let sw_active_dur = swim_summary.map(|s| s.active_time_sec).filter(|&v| v > 0.0);
+            let sw_rest_dur = swim_summary.map(|s| s.rest_time_sec);
+            let eff_total_dur = if total_duration_sec > 0.0 {
+                total_duration_sec
+            } else {
+                swim_summary
+                    .map(|s| s.active_time_sec + s.rest_time_sec)
+                    .unwrap_or(0.0)
+            };
+            let hr_avg = rep
+                .hr
+                .as_ref()
+                .map(|h| h.mean)
+                .or_else(|| swim_summary.and_then(|s| s.avg_hr_bpm));
+            let hr_max = rep
+                .hr
+                .as_ref()
+                .map(|h| h.max)
+                .or_else(|| swim_summary.and_then(|s| s.max_hr_bpm));
+
+            rep.sport_summary = Some(SportTelemetrySummary {
+                sport_family,
+                total_duration_sec: r1(eff_total_dur),
+                active_duration_sec: sw_active_dur.map(r1),
+                rest_duration_sec: sw_rest_dur.map(r1),
+                hr_avg_bpm: hr_avg,
+                hr_max_bpm: hr_max,
+                hr_drift_bpm: rep.hr.as_ref().and_then(|h| h.drift),
+                hr_zones,
+                active_lengths: swim_summary.map(|s| s.active_lengths),
+                pool_length_m: swim_summary.and_then(|s| s.pool_length_m),
+                avg_pace_sec_per_100m: swim_summary.and_then(|s| s.avg_pace_sec_per_100m),
+                best_pace_sec_per_100m: swim_summary.and_then(|s| s.best_pace_sec_per_100m),
+                first_half_pace_sec_per_100m: swim_summary
+                    .and_then(|s| s.first_half_pace_sec_per_100m),
+                second_half_pace_sec_per_100m: swim_summary
+                    .and_then(|s| s.second_half_pace_sec_per_100m),
+                pace_drift_sec_per_100m: swim_summary.and_then(|s| s.pace_drift_sec_per_100m),
+                avg_swolf: swim_summary.and_then(|s| s.avg_swolf),
+                avg_stroke_rate_spm: swim_summary.and_then(|s| s.avg_stroke_rate_spm),
+                avg_speed_kmh: None,
+                avg_power_w: None,
+                max_power_w: None,
+                avg_cadence: swim_summary.and_then(|s| s.avg_stroke_rate_spm),
+            });
+            rep
+        }
+        SportFamily::Cycling => {
+            rep.pace_sec_per_km = None;
+            rep.gct_ms = None;
+            rep.vertical_oscillation_mm = None;
+            rep.stride_length_mm = None;
+            rep.stance_balance_l_pct = None;
+            rep.left_stance_over_52_8_pct = None;
+            rep.impact_load_total = None;
+            rep.pa_hr_decoupling_pct = None;
+            rep.walk_seconds = 0.0;
+            rep.run_seconds = 0.0;
+            rep.walk_segments = 0;
+            rep.run_segments = 0;
+            rep.velocity_bands.clear();
+
+            let active_speeds: Vec<f64> = points
+                .iter()
+                .filter(|p| p.speed_mps > 0.5)
+                .map(|p| p.speed_mps * 3.6)
+                .collect();
+            let avg_speed_kmh = if !active_speeds.is_empty() {
+                Some(r1(active_speeds.iter().sum::<f64>() / active_speeds.len() as f64))
+            } else {
+                None
+            };
+            rep.sport_summary = Some(SportTelemetrySummary {
+                sport_family,
+                total_duration_sec: r1(total_duration_sec),
+                active_duration_sec: None,
+                rest_duration_sec: None,
+                hr_avg_bpm: rep.hr.as_ref().map(|h| h.mean),
+                hr_max_bpm: rep.hr.as_ref().map(|h| h.max),
+                hr_drift_bpm: rep.hr.as_ref().and_then(|h| h.drift),
+                hr_zones,
+                active_lengths: None,
+                pool_length_m: None,
+                avg_pace_sec_per_100m: None,
+                best_pace_sec_per_100m: None,
+                first_half_pace_sec_per_100m: None,
+                second_half_pace_sec_per_100m: None,
+                pace_drift_sec_per_100m: None,
+                avg_swolf: None,
+                avg_stroke_rate_spm: None,
+                avg_speed_kmh,
+                avg_power_w: rep.power_w.as_ref().map(|p| p.mean),
+                max_power_w: rep.power_w.as_ref().map(|p| p.max),
+                avg_cadence: rep.cadence_spm.as_ref().map(|c| c.mean),
+            });
+            rep
+        }
+        SportFamily::StrengthHiit | SportFamily::OtherCardio => {
+            rep.pace_sec_per_km = None;
+            rep.gct_ms = None;
+            rep.vertical_oscillation_mm = None;
+            rep.stride_length_mm = None;
+            rep.stance_balance_l_pct = None;
+            rep.left_stance_over_52_8_pct = None;
+            rep.impact_load_total = None;
+            rep.pw_hr_decoupling_pct = None;
+            rep.pa_hr_decoupling_pct = None;
+            rep.walk_seconds = 0.0;
+            rep.run_seconds = 0.0;
+            rep.walk_segments = 0;
+            rep.run_segments = 0;
+            rep.velocity_bands.clear();
+            rep.micro_events.retain(|e| e.kind != "stop_pause");
+
+            let active_speeds: Vec<f64> = points
+                .iter()
+                .filter(|p| p.speed_mps > 0.3)
+                .map(|p| p.speed_mps * 3.6)
+                .collect();
+            let avg_speed_kmh = if !active_speeds.is_empty() {
+                Some(r1(active_speeds.iter().sum::<f64>() / active_speeds.len() as f64))
+            } else {
+                None
+            };
+            rep.sport_summary = Some(SportTelemetrySummary {
+                sport_family,
+                total_duration_sec: r1(total_duration_sec),
+                active_duration_sec: None,
+                rest_duration_sec: None,
+                hr_avg_bpm: rep.hr.as_ref().map(|h| h.mean),
+                hr_max_bpm: rep.hr.as_ref().map(|h| h.max),
+                hr_drift_bpm: rep.hr.as_ref().and_then(|h| h.drift),
+                hr_zones,
+                active_lengths: None,
+                pool_length_m: None,
+                avg_pace_sec_per_100m: None,
+                best_pace_sec_per_100m: None,
+                first_half_pace_sec_per_100m: None,
+                second_half_pace_sec_per_100m: None,
+                pace_drift_sec_per_100m: None,
+                avg_swolf: None,
+                avg_stroke_rate_spm: None,
+                avg_speed_kmh,
+                avg_power_w: rep.power_w.as_ref().map(|p| p.mean),
+                max_power_w: rep.power_w.as_ref().map(|p| p.max),
+                avg_cadence: rep.cadence_spm.as_ref().map(|c| c.mean),
+            });
+            rep
+        }
     }
 }
 
 impl ForensicTelemetryReport {
     pub fn to_markdown_summary(&self) -> String {
+        if let Some(ref summary) = self.sport_summary {
+            match summary.sport_family {
+                SportFamily::Swimming => {
+                    let mut lines = Vec::new();
+                    if let Some(pool) = summary.pool_length_m {
+                        lines.push(format!("- **Pool Length**: {:.0} m", pool));
+                    }
+                    let active_str = summary
+                        .active_duration_sec
+                        .map(fmt_mm_ss)
+                        .unwrap_or_else(|| fmt_mm_ss(summary.total_duration_sec));
+                    let rest_str = summary
+                        .rest_duration_sec
+                        .map(fmt_mm_ss)
+                        .unwrap_or_else(|| "0:00".to_string());
+                    let lengths_str = summary
+                        .active_lengths
+                        .map(|n| format!(" | **Active Lengths**: {n}"))
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "- **Active Swim vs Rest**: {active_str} / {rest_str}{lengths_str}"
+                    ));
+                    if let Some(avg_p) = summary.avg_pace_sec_per_100m {
+                        let best_part = summary
+                            .best_pace_sec_per_100m
+                            .map(|b| format!(" | **Best**: {}", fmt_swim_pace(b)))
+                            .unwrap_or_default();
+                        lines.push(format!(
+                            "- **Swim Pace**: {}{best_part}",
+                            fmt_swim_pace(avg_p)
+                        ));
+                    }
+                    if let (Some(p1), Some(p2)) = (
+                        summary.first_half_pace_sec_per_100m,
+                        summary.second_half_pace_sec_per_100m,
+                    ) {
+                        let drift = summary.pace_drift_sec_per_100m.unwrap_or(p2 - p1);
+                        lines.push(format!(
+                            "- **1st vs 2nd Half Pace**: {} vs {} ({:+.1} s/100m)",
+                            fmt_swim_pace(p1),
+                            fmt_swim_pace(p2),
+                            drift
+                        ));
+                    }
+                    if let Some(swolf) = summary.avg_swolf {
+                        let rate = summary
+                            .avg_stroke_rate_spm
+                            .map(|r| format!(" | **Stroke Rate**: {:.0} spm", r))
+                            .unwrap_or_default();
+                        lines.push(format!("- **Avg SWOLF**: {:.1}{rate}", swolf));
+                    } else if let Some(rate) = summary.avg_stroke_rate_spm {
+                        lines.push(format!("- **Stroke Rate**: {:.0} spm", rate));
+                    }
+                    if let Some(avg_hr) = summary.hr_avg_bpm {
+                        let max_hr = summary.hr_max_bpm.unwrap_or(avg_hr);
+                        let drift = summary
+                            .hr_drift_bpm
+                            .map(|d| format!(" (drift {:+.1} bpm)", d))
+                            .unwrap_or_default();
+                        lines.push(format!(
+                            "- **Heart Rate**: avg {:.0} bpm, max {:.0} bpm{drift} ({} 1Hz samples)",
+                            avg_hr, max_hr, self.sample_count
+                        ));
+                    }
+                    if let Some(ref z) = summary.hr_zones {
+                        lines.push(format!(
+                            "- **HR Zones (Z1–Z5)**: Z1 {} / Z2 {} / Z3 {} / Z4 {} / Z5 {}",
+                            fmt_mm_ss(z.z1_sec),
+                            fmt_mm_ss(z.z2_sec),
+                            fmt_mm_ss(z.z3_sec),
+                            fmt_mm_ss(z.z4_sec),
+                            fmt_mm_ss(z.z5_sec),
+                        ));
+                    }
+                    if let Some(notes) = self.garmin_notes.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        lines.push(format!("- **Garmin Connect Notes**: {notes}"));
+                    }
+                    return lines.join("\n");
+                }
+                SportFamily::Cycling => {
+                    let mut lines = vec![format!(
+                        "- **1Hz Samples**: {} | **Duration**: {}",
+                        self.sample_count,
+                        fmt_mm_ss(summary.total_duration_sec)
+                    )];
+                    if let Some(spd) = summary.avg_speed_kmh {
+                        lines.push(format!("- **Avg Speed**: {:.1} km/h", spd));
+                    }
+                    if let Some(pw) = summary.avg_power_w {
+                        let max_pw = summary
+                            .max_power_w
+                            .map(|m| format!(" (max {:.0} W)", m))
+                            .unwrap_or_default();
+                        lines.push(format!("- **Power**: avg {:.0} W{max_pw}", pw));
+                    }
+                    if let Some(cad) = summary.avg_cadence {
+                        lines.push(format!("- **Cadence**: {:.0} rpm", cad));
+                    }
+                    if let Some(avg_hr) = summary.hr_avg_bpm {
+                        let max_hr = summary.hr_max_bpm.unwrap_or(avg_hr);
+                        let drift = summary
+                            .hr_drift_bpm
+                            .map(|d| format!(" (drift {:+.1} bpm)", d))
+                            .unwrap_or_default();
+                        lines.push(format!(
+                            "- **Heart Rate**: avg {:.0} bpm, max {:.0} bpm{drift}",
+                            avg_hr, max_hr
+                        ));
+                    }
+                    if let Some(pw_dec) = self.pw_hr_decoupling_pct {
+                        lines.push(format!("- **Pw:Hr Decoupling**: {pw_dec:.2}%"));
+                    }
+                    if let Some(ref z) = summary.hr_zones {
+                        lines.push(format!(
+                            "- **HR Zones (Z1–Z5)**: Z1 {} / Z2 {} / Z3 {} / Z4 {} / Z5 {}",
+                            fmt_mm_ss(z.z1_sec),
+                            fmt_mm_ss(z.z2_sec),
+                            fmt_mm_ss(z.z3_sec),
+                            fmt_mm_ss(z.z4_sec),
+                            fmt_mm_ss(z.z5_sec),
+                        ));
+                    }
+                    if let Some(notes) = self.garmin_notes.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        lines.push(format!("- **Garmin Connect Notes**: {notes}"));
+                    }
+                    return lines.join("\n");
+                }
+                SportFamily::StrengthHiit | SportFamily::OtherCardio => {
+                    let mut lines = vec![format!(
+                        "- **1Hz Samples**: {} | **Duration**: {}",
+                        self.sample_count,
+                        fmt_mm_ss(summary.total_duration_sec)
+                    )];
+                    if let Some(avg_hr) = summary.hr_avg_bpm {
+                        let max_hr = summary.hr_max_bpm.unwrap_or(avg_hr);
+                        let drift = summary
+                            .hr_drift_bpm
+                            .map(|d| format!(" (drift {:+.1} bpm)", d))
+                            .unwrap_or_default();
+                        lines.push(format!(
+                            "- **Heart Rate**: avg {:.0} bpm, max {:.0} bpm{drift}",
+                            avg_hr, max_hr
+                        ));
+                    }
+                    if let Some(pw) = summary.avg_power_w {
+                        lines.push(format!("- **Power**: avg {:.0} W", pw));
+                    }
+                    if let Some(cad) = summary.avg_cadence {
+                        lines.push(format!("- **Cadence**: {:.0} rpm", cad));
+                    }
+                    if let Some(ref z) = summary.hr_zones {
+                        lines.push(format!(
+                            "- **HR Zones (Z1–Z5)**: Z1 {} / Z2 {} / Z3 {} / Z4 {} / Z5 {}",
+                            fmt_mm_ss(z.z1_sec),
+                            fmt_mm_ss(z.z2_sec),
+                            fmt_mm_ss(z.z3_sec),
+                            fmt_mm_ss(z.z4_sec),
+                            fmt_mm_ss(z.z5_sec),
+                        ));
+                    }
+                    if let Some(notes) = self.garmin_notes.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        lines.push(format!("- **Garmin Connect Notes**: {notes}"));
+                    }
+                    return lines.join("\n");
+                }
+                SportFamily::Running => {}
+            }
+        }
         let mut lines = vec![
             format!(
                 "- **1Hz Samples**: {} | **Walk vs Run**: {:.0}s ({} seg) / {:.0}s ({} seg)",

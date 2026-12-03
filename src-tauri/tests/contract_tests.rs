@@ -17,8 +17,8 @@ use splits_win_lib::reconcile_scale_weights_and_config;
 use splits_win_lib::forensic_extractor::extract_forensic_telemetry;
 use splits_win_lib::garmin::{
     analyze_fit_points, chunk_date_range, dissect_hyrox_laps, parse_body_battery_days_json,
-    parse_daily_summaries_json, parse_hrv_range_json, parse_sleep_summaries_json,
-    parse_steps_json, parse_weight_range_json,
+    parse_daily_summaries_json, parse_fit_track, parse_hrv_range_json,
+    parse_sleep_summaries_json, parse_steps_json, parse_weight_range_json,
 };
 use splits_win_lib::models::*;
 use splits_win_lib::readiness::{ReadinessEngine, ReadinessInput};
@@ -44,6 +44,7 @@ fn make_fit_point(
 ) -> FitTrackPoint {
     FitTrackPoint {
         timestamp_sec,
+        time_sec: timestamp_sec,
         distance_m,
         speed_mps,
         pace_sec_per_km: if speed_mps > 0.1 {
@@ -507,14 +508,14 @@ fn test_stage2_2_hybrid_hyrox_spacing_and_compromised_run_audit() {
 
     // CompromisedRunAudit
     let laps = vec![
-        FitLap { elapsed_sec: 260.0, moving_sec: 260.0, distance_m: 1000.0, avg_hr_bpm: Some(152.0) },
-        FitLap { elapsed_sec: 120.0, moving_sec: 120.0, distance_m: 50.0, avg_hr_bpm: Some(160.0) },
-        FitLap { elapsed_sec: 265.0, moving_sec: 265.0, distance_m: 1000.0, avg_hr_bpm: Some(156.0) },
-        FitLap { elapsed_sec: 140.0, moving_sec: 140.0, distance_m: 40.0, avg_hr_bpm: Some(166.0) },
-        FitLap { elapsed_sec: 290.0, moving_sec: 290.0, distance_m: 1000.0, avg_hr_bpm: Some(168.0) },
-        FitLap { elapsed_sec: 150.0, moving_sec: 150.0, distance_m: 30.0, avg_hr_bpm: Some(172.0) },
-        FitLap { elapsed_sec: 300.0, moving_sec: 300.0, distance_m: 1000.0, avg_hr_bpm: Some(172.0) },
-        FitLap { elapsed_sec: 130.0, moving_sec: 130.0, distance_m: 20.0, avg_hr_bpm: Some(175.0) },
+        FitLap { elapsed_sec: 260.0, moving_sec: 260.0, distance_m: 1000.0, avg_hr_bpm: Some(152.0), ..Default::default() },
+        FitLap { elapsed_sec: 120.0, moving_sec: 120.0, distance_m: 50.0, avg_hr_bpm: Some(160.0), ..Default::default() },
+        FitLap { elapsed_sec: 265.0, moving_sec: 265.0, distance_m: 1000.0, avg_hr_bpm: Some(156.0), ..Default::default() },
+        FitLap { elapsed_sec: 140.0, moving_sec: 140.0, distance_m: 40.0, avg_hr_bpm: Some(166.0), ..Default::default() },
+        FitLap { elapsed_sec: 290.0, moving_sec: 290.0, distance_m: 1000.0, avg_hr_bpm: Some(168.0), ..Default::default() },
+        FitLap { elapsed_sec: 150.0, moving_sec: 150.0, distance_m: 30.0, avg_hr_bpm: Some(172.0), ..Default::default() },
+        FitLap { elapsed_sec: 300.0, moving_sec: 300.0, distance_m: 1000.0, avg_hr_bpm: Some(172.0), ..Default::default() },
+        FitLap { elapsed_sec: 130.0, moving_sec: 130.0, distance_m: 20.0, avg_hr_bpm: Some(175.0), ..Default::default() },
     ];
     let audit = CompromisedRunAudit::compute(&laps).unwrap();
     assert_eq!(audit.run_segment_count, 4);
@@ -683,12 +684,14 @@ fn test_stage3_1_hyrox_16_lap_dissection_and_compromised_decay() {
             moving_sec: run_sec,
             distance_m: 1000.0,
             avg_hr_bpm: Some(160.0 + i as f64),
+            ..Default::default()
         });
         laps.push(FitLap {
             elapsed_sec: 150.0,
             moving_sec: 150.0,
             distance_m: 0.0,
             avg_hr_bpm: Some(172.0),
+            ..Default::default()
         });
     }
 
@@ -751,8 +754,8 @@ fn test_v0_2_1_forensic_extractor_bands_vectors_decoupling_and_events() {
     }
 
     let laps = vec![
-        FitLap { elapsed_sec: 50.0, moving_sec: 50.0, distance_m: 145.0, avg_hr_bpm: Some(136.0) },
-        FitLap { elapsed_sec: 50.0, moving_sec: 43.0, distance_m: 110.0, avg_hr_bpm: Some(146.0) },
+        FitLap { elapsed_sec: 50.0, moving_sec: 50.0, distance_m: 145.0, avg_hr_bpm: Some(136.0), ..Default::default() },
+        FitLap { elapsed_sec: 50.0, moving_sec: 43.0, distance_m: 110.0, avg_hr_bpm: Some(146.0), ..Default::default() },
     ];
     let rep = extract_forensic_telemetry(&pts, &laps);
     assert_eq!(rep.sample_count, 100);
@@ -3054,6 +3057,7 @@ fn v0_2_6_hyrox_records_aggregation_and_runner_gating() {
                 moving_sec: r_sec,
                 distance_m: 1_000.0,
                 avg_hr_bpm: Some(168.0),
+                ..Default::default()
             });
             if idx < station_secs.len() {
                 let s_sec = station_secs[idx];
@@ -3062,6 +3066,7 @@ fn v0_2_6_hyrox_records_aggregation_and_runner_gating() {
                     moving_sec: s_sec,
                     distance_m: 50.0,
                     avg_hr_bpm: Some(172.0),
+                    ..Default::default()
                 });
             }
         }
@@ -4480,11 +4485,11 @@ fn v0_2_7_records_active_time_clump_tolerance_and_hyrox_precision() {
         }
         clumped_pts.push(make_gps_fit_point(s as f64, cd, 3.40, Some(168.0), Some(178.0), Some(12.0)));
     }
-    let mut easy_laps = vec![FitLap { elapsed_sec: 113.5, moving_sec: 113.5, distance_m: 235.6, avg_hr_bpm: Some(132.0) }];
+    let mut easy_laps = vec![FitLap { elapsed_sec: 113.5, moving_sec: 113.5, distance_m: 235.6, avg_hr_bpm: Some(132.0), ..Default::default() }];
     for _ in 0..6 {
-        easy_laps.push(FitLap { elapsed_sec: 330.0, moving_sec: 330.0, distance_m: 1_000.0, avg_hr_bpm: Some(144.0) });
+        easy_laps.push(FitLap { elapsed_sec: 330.0, moving_sec: 330.0, distance_m: 1_000.0, avg_hr_bpm: Some(144.0), ..Default::default() });
     }
-    easy_laps.push(FitLap { elapsed_sec: 300.0, moving_sec: 300.0, distance_m: 385.0, avg_hr_bpm: Some(138.0) });
+    easy_laps.push(FitLap { elapsed_sec: 300.0, moving_sec: 300.0, distance_m: 385.0, avg_hr_bpm: Some(138.0), ..Default::default() });
     assert!(dissect_hyrox_laps(&easy_laps, false).is_none());
 
     let mut clumped_track = analyze_fit_points(9704, clumped_pts, &AthleteConfig::default());
@@ -4509,21 +4514,22 @@ fn v0_2_7_records_active_time_clump_tolerance_and_hyrox_precision() {
             moving_sec: if idx % 2 == 0 { 350.0 } else { 620.0 },
             distance_m: 1_000.0,
             avg_hr_bpm: Some(148.0),
+            ..Default::default()
         })
         .collect();
     assert!(dissect_hyrox_laps(&slow_km_laps, false).is_none());
 
     let mut workout_800_laps = Vec::new();
     for _ in 0..10 {
-        workout_800_laps.push(FitLap { elapsed_sec: 205.0, moving_sec: 205.0, distance_m: 800.0, avg_hr_bpm: Some(175.0) });
-        workout_800_laps.push(FitLap { elapsed_sec: 90.0, moving_sec: 90.0, distance_m: 120.0, avg_hr_bpm: Some(145.0) });
+        workout_800_laps.push(FitLap { elapsed_sec: 205.0, moving_sec: 205.0, distance_m: 800.0, avg_hr_bpm: Some(175.0), ..Default::default() });
+        workout_800_laps.push(FitLap { elapsed_sec: 90.0, moving_sec: 90.0, distance_m: 120.0, avg_hr_bpm: Some(145.0), ..Default::default() });
     }
     assert!(dissect_hyrox_laps(&workout_800_laps, false).is_none());
 
     let mut half_hyrox_laps = Vec::new();
     for _ in 0..4 {
-        half_hyrox_laps.push(FitLap { elapsed_sec: 255.0, moving_sec: 255.0, distance_m: 1_000.0, avg_hr_bpm: Some(168.0) });
-        half_hyrox_laps.push(FitLap { elapsed_sec: 150.0, moving_sec: 150.0, distance_m: 0.0, avg_hr_bpm: Some(172.0) });
+        half_hyrox_laps.push(FitLap { elapsed_sec: 255.0, moving_sec: 255.0, distance_m: 1_000.0, avg_hr_bpm: Some(168.0), ..Default::default() });
+        half_hyrox_laps.push(FitLap { elapsed_sec: 150.0, moving_sec: 150.0, distance_m: 0.0, avg_hr_bpm: Some(172.0), ..Default::default() });
     }
     assert_eq!(dissect_hyrox_laps(&half_hyrox_laps, false).map(|d| d.is_hyrox_sim), Some(true));
 
@@ -4715,10 +4721,12 @@ fn test_static_volatile_prompt_separation_and_cached_tokens() {
         CoachChatTurn {
             role: "user".to_string(),
             text: "How did Monday go?".to_string(),
+            display_text: None,
         },
         CoachChatTurn {
             role: "assistant".to_string(),
             text: "Controlled aerobic run.".to_string(),
+            display_text: None,
         },
     ];
     let contents = build_gemini_contents_with_volatile_prefix(
@@ -6193,6 +6201,432 @@ fn test_list_activities_page_pagination_search_and_sport_filters() {
 
     let by_date = db.list_activities_page(50, 0, Some("2026-12-"), None).unwrap();
     assert_eq!(by_date.total_count, 9); // indices 56..64
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn fit_crc16(bytes: &[u8]) -> u16 {
+    const CRC_TABLE: [u16; 16] = [
+        0x0000, 0xCC01, 0xD801, 0x1400, 0xF001, 0x3C00, 0x2800, 0xE401,
+        0xA001, 0x6C00, 0x7800, 0xB401, 0x5000, 0x9C01, 0x8801, 0x4400,
+    ];
+    let mut crc = 0u16;
+    for &b in bytes {
+        let tmp = CRC_TABLE[(crc & 0xF) as usize];
+        crc = (crc >> 4) & 0x0FFF;
+        crc = crc ^ tmp ^ CRC_TABLE[(b & 0xF) as usize];
+        let tmp = CRC_TABLE[(crc & 0xF) as usize];
+        crc = (crc >> 4) & 0x0FFF;
+        crc = crc ^ tmp ^ CRC_TABLE[((b >> 4) & 0xF) as usize];
+    }
+    crc
+}
+
+fn build_synthetic_pool_swim_fit() -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    let base_fit_ts: u32 = 1_100_000_000;
+
+    // Local msg 0: Session (global 18)
+    // fields: sport(5:enum), sub_sport(6:enum), total_elapsed_time(7:u32), total_timer_time(8:u32),
+    // total_distance(9:u32), pool_length(44:u16), swim_stroke(45:enum), pool_length_unit(46:enum), num_active_lengths(47:u16)
+    body.extend_from_slice(&[
+        0x40, 0x00, 0x00, 18, 0, 9,
+        5, 1, 0,
+        6, 1, 0,
+        7, 4, 134,
+        8, 4, 134,
+        9, 4, 134,
+        44, 2, 132,
+        45, 1, 0,
+        46, 1, 0,
+        47, 2, 132,
+    ]);
+
+    // Local msg 1: Record (global 20) — timestamp + heart_rate ONLY (no GPS, no distance)
+    body.extend_from_slice(&[
+        0x41, 0x00, 0x00, 20, 0, 2,
+        253, 4, 134,
+        3, 1, 2,
+    ]);
+
+    // Local msg 2: Length (global 101)
+    // fields: timestamp(253:u32), start_time(2:u32), total_elapsed_time(3:u32), total_timer_time(4:u32),
+    // total_strokes(5:u16), swim_stroke(7:enum), avg_swimming_cadence(9:u8), length_type(12:enum)
+    body.extend_from_slice(&[
+        0x42, 0x00, 0x00, 101, 0, 8,
+        253, 4, 134,
+        2, 4, 134,
+        3, 4, 134,
+        4, 4, 134,
+        5, 2, 132,
+        7, 1, 0,
+        9, 1, 2,
+        12, 1, 0,
+    ]);
+
+    // Emit 1Hz HR-only records for 130 seconds (active 25s + 25s + rest 15s + active 30s + 35s)
+    for s in 0..130u32 {
+        body.push(0x01); // data msg local 1
+        body.extend_from_slice(&(base_fit_ts + s).to_le_bytes());
+        let hr: u8 = if s < 50 {
+            132
+        } else if s < 65 {
+            112
+        } else {
+            146
+        };
+        body.push(hr);
+    }
+
+    // Emit Lengths: 2 active (25s, 25s @ 14 strokes), 1 idle rest (15s), 2 active (30s, 35s @ 16 strokes)
+    let length_specs: [(u32, u32, u16, u8, u8); 5] = [
+        (0, 25, 14, 34, 1),   // 25m in 25s => 100s/100m, SWOLF 39
+        (25, 25, 14, 34, 1),  // 25m in 25s => 100s/100m, SWOLF 39
+        (50, 15, 0, 0, 0),    // 15s idle rest
+        (65, 30, 16, 32, 1),  // 25m in 30s => 120s/100m, SWOLF 46
+        (95, 35, 16, 28, 1),  // 25m in 35s => 140s/100m, SWOLF 51
+    ];
+    for (offset, dur, strokes, cad, ltype) in length_specs {
+        let start = base_fit_ts + offset;
+        let end = start + dur;
+        body.push(0x02); // data msg local 2
+        body.extend_from_slice(&end.to_le_bytes());
+        body.extend_from_slice(&start.to_le_bytes());
+        body.extend_from_slice(&(dur * 1000).to_le_bytes());
+        body.extend_from_slice(&(dur * 1000).to_le_bytes());
+        body.extend_from_slice(&strokes.to_le_bytes());
+        body.push(0); // freestyle
+        body.push(cad);
+        body.push(ltype);
+    }
+
+    // Emit Session (sport=5 swimming, sub_sport=17 lap_swimming, 130s elapsed, 115s timer, 100m, 25m pool, freestyle, metric, 4 active lengths)
+    body.push(0x00); // data msg local 0
+    body.push(5); // swimming
+    body.push(17); // lap_swimming
+    body.extend_from_slice(&(130_000u32).to_le_bytes());
+    body.extend_from_slice(&(115_000u32).to_le_bytes());
+    body.extend_from_slice(&(10_000u32).to_le_bytes()); // 100.00 m
+    body.extend_from_slice(&(2500u16).to_le_bytes()); // 25.00 m
+    body.push(0); // freestyle
+    body.push(0); // metric
+    body.extend_from_slice(&(4u16).to_le_bytes());
+
+    let data_size = body.len() as u32;
+    let mut header = Vec::with_capacity(14);
+    header.push(14);
+    header.push(0x20);
+    header.extend_from_slice(&2146u16.to_le_bytes());
+    header.extend_from_slice(&data_size.to_le_bytes());
+    header.extend_from_slice(b".FIT");
+    let h_crc = fit_crc16(&header);
+    header.extend_from_slice(&h_crc.to_le_bytes());
+
+    let mut file = Vec::with_capacity(header.len() + body.len() + 2);
+    file.extend_from_slice(&header);
+    file.extend_from_slice(&body);
+    let f_crc = fit_crc16(&file);
+    file.extend_from_slice(&f_crc.to_le_bytes());
+    file
+}
+
+#[test]
+fn test_pool_swim_fit_parsing_hr_only_records_lengths_and_swolf() {
+    let bytes = build_synthetic_pool_swim_fit();
+    let mut cfg = AthleteConfig::default();
+    cfg.specs.max_hr = Some(190);
+    cfg.availability.cross_training_profile = vec![CrossTrainingSlot {
+        modality: CrossTrainingModality::Swimming,
+        available_days: vec![1, 3, 5],
+        max_sessions_per_week: 3,
+        max_minutes_per_session: 60,
+        hr_offset_bpm: Some(-8),
+        impact_level: CrossTrainingImpactLevel::Zero,
+        equipment_notes: "25m pool".to_string(),
+    }];
+
+    let track = parse_fit_track(99_001, &bytes, &cfg).expect("swim FIT should parse cleanly");
+    assert_eq!(track.parser_version, 2);
+    assert_eq!(track.fit_sport.as_deref(), Some("swimming"));
+    assert_eq!(track.fit_sub_sport.as_deref(), Some("lap_swimming"));
+
+    // HR-only records without GPS or per-second distance MUST be retained with elapsed time_sec
+    assert_eq!(track.full_points.len(), 130);
+    assert_eq!(track.full_points[0].time_sec, 0.0);
+    assert_eq!(track.full_points[129].time_sec, 129.0);
+    assert_eq!(track.full_points[129].heart_rate_bpm, Some(146.0));
+    assert!(track.splits.is_empty());
+    assert_eq!(track.decoupling_pct, None);
+
+    // SwimLength parsing: 4 active + 1 rest
+    assert_eq!(track.swim_lengths.len(), 5);
+    assert!(track.swim_lengths[0].is_active);
+    assert!(!track.swim_lengths[2].is_active);
+    assert_eq!(track.swim_lengths[0].pace_sec_per_100m, Some(100.0));
+    assert_eq!(track.swim_lengths[0].swolf, Some(39.0));
+    assert_eq!(track.swim_lengths[3].pace_sec_per_100m, Some(120.0));
+    assert_eq!(track.swim_lengths[3].swolf, Some(46.0));
+
+    let sw = track.swim_summary.as_ref().expect("swim_summary should exist");
+    assert_eq!(sw.pool_length_m, Some(25.0));
+    assert_eq!(sw.active_lengths, 4);
+    assert_eq!(sw.rest_lengths, 1);
+    assert_eq!(sw.active_distance_m, 100.0);
+    assert_eq!(sw.active_time_sec, 115.0);
+    assert_eq!(sw.rest_time_sec, 15.0);
+    assert_eq!(sw.avg_pace_sec_per_100m, Some(115.0));
+    assert_eq!(sw.best_pace_sec_per_100m, Some(100.0));
+    assert_eq!(sw.first_half_pace_sec_per_100m, Some(100.0));
+    assert_eq!(sw.second_half_pace_sec_per_100m, Some(130.0));
+    assert_eq!(sw.pace_drift_sec_per_100m, Some(30.0));
+    assert_eq!(sw.avg_swolf, Some(43.8));
+    assert_eq!(sw.primary_stroke.as_deref(), Some("freestyle"));
+
+    // Sport-aware forensic summary must NOT emit running walk/run seconds
+    let forensic = track.forensic_telemetry.as_ref().expect("forensic summary should exist");
+    assert_eq!(forensic.walk_seconds, 0.0);
+    assert_eq!(forensic.run_seconds, 0.0);
+    assert_eq!(forensic.pace_sec_per_km, None);
+    assert!(forensic.hr_zones.is_some());
+    let summary = forensic.sport_summary.as_ref().expect("sport_summary present");
+    assert_eq!(summary.sport_family, SportFamily::Swimming);
+    assert_eq!(summary.avg_pace_sec_per_100m, Some(115.0));
+    assert_eq!(summary.avg_swolf, Some(43.8));
+}
+
+#[test]
+fn test_water_sport_gate_suppresses_scale_pairing_and_persists_feel_matrix() {
+    assert!(is_water_sport("lap_swimming"));
+    assert!(is_water_sport("open_water_swimming"));
+    assert!(is_water_sport("swimming"));
+    assert!(is_water_sport("surfing"));
+    assert!(is_water_sport("paddleboarding"));
+    assert!(is_water_sport("kayaking"));
+    assert!(is_water_sport("open_water"));
+    assert!(is_water_sport("pool_swim"));
+    assert!(!is_water_sport("running"));
+    assert!(!is_water_sport("cycling"));
+    assert!(!is_water_sport("strength_training"));
+
+    let dir = make_temp_dir("water-sport-gate");
+    let store = SharedStore::new(Some(dir.clone())).unwrap();
+    let db = Database::open_in_memory().unwrap();
+
+    let act_start: i64 = 1_796_000_000;
+    let act_end: i64 = act_start + 2400;
+    let swim_act = ActivityRecord {
+        garmin_id: 88_101,
+        name: "Morning Pool Swim".to_string(),
+        type_key: "lap_swimming".to_string(),
+        start_iso: Utc.timestamp_opt(act_start, 0).unwrap().to_rfc3339(),
+        distance_m: 1_500.0,
+        duration_sec: 2_400.0,
+        moving_duration_sec: 2_100.0,
+        elevation_gain_m: 0.0,
+        average_hr: Some(134.0),
+        max_hr: Some(152.0),
+        cadence_spm: None,
+        training_load: Some(58.0),
+        shoe_name: None,
+        is_hyrox: None,
+        post_run_context: Some(PostRunContext {
+            rpe: Some(6),
+            session_feel: Some("smooth".to_string()),
+            technique_notes: Some("Clean catch and strong turns".to_string()),
+            // Simulate stale scale fields that must be stripped by water-sport gate
+            pre_run_weight_kg: Some(74.5),
+            post_run_weight_kg: Some(74.0),
+            weight_source: Some("garmin_scale".to_string()),
+            sweat_status: Some("provisional_no_intake".to_string()),
+            ..Default::default()
+        }),
+        fit_temp_source: Some("watch_internal".to_string()),
+        garmin_notes: Some("20x100m steady".to_string()),
+        is_pr: None,
+        start_latitude: None,
+        start_longitude: None,
+    };
+    db.upsert_activity(&swim_act).unwrap();
+
+    // Scale weigh-ins inside pre/post window MUST NOT pair onto lap_swimming
+    db.upsert_weight_entry(&WeightEntry {
+        timestamp_epoch_sec: act_start - 15 * 60,
+        timestamp_iso: Utc.timestamp_opt(act_start - 15 * 60, 0).unwrap().to_rfc3339(),
+        weight_kg: 74.5,
+        body_fat_pct: None,
+        body_water_pct: None,
+        muscle_mass_kg: None,
+        source: "garmin_scale".to_string(),
+    })
+    .unwrap();
+    db.upsert_weight_entry(&WeightEntry {
+        timestamp_epoch_sec: act_end + 10 * 60,
+        timestamp_iso: Utc.timestamp_opt(act_end + 10 * 60, 0).unwrap().to_rfc3339(),
+        weight_kg: 74.1,
+        body_fat_pct: None,
+        body_water_pct: None,
+        muscle_mass_kg: None,
+        source: "garmin_scale".to_string(),
+    })
+    .unwrap();
+
+    let _cfg = reconcile_scale_weights_and_config(&db, &store, act_end + 3600).unwrap();
+    let stored = db.get_activity(88_101).unwrap().unwrap();
+    let ctx = stored.post_run_context.as_ref().unwrap();
+    assert_eq!(ctx.pre_run_weight_kg, None);
+    assert_eq!(ctx.post_run_weight_kg, None);
+    assert_eq!(ctx.sweat_status, None);
+    assert_eq!(ctx.rpe, Some(6));
+    assert_eq!(ctx.session_feel.as_deref(), Some("smooth"));
+    assert_eq!(
+        ctx.technique_notes.as_deref(),
+        Some("Clean catch and strong turns")
+    );
+
+    let activities = db.list_activities(10).unwrap();
+    let detail = build_activity_detail_tool_payload(&stored, &store, Some(&db), &activities);
+    assert_eq!(detail["is_water_sport"].as_bool(), Some(true));
+    assert_eq!(detail["sport_family"].as_str(), Some("swimming"));
+    assert!(detail["sweat_status"].is_null());
+    assert!(detail["temp_source"].is_null());
+    assert_eq!(detail["feel_matrix"]["rpe"].as_i64(), Some(6));
+    assert_eq!(detail["feel_matrix"]["session_feel"].as_str(), Some("smooth"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_sport_specific_coach_context_and_chat_display_text() {
+    let dir = make_temp_dir("sport-coach-ctx");
+    let store = SharedStore::new(Some(dir.clone())).unwrap();
+    let db = Database::open_in_memory().unwrap();
+
+    let mut cfg = AthleteConfig::default();
+    cfg.specs.max_hr = Some(190);
+    cfg.medical.enforce_pace_floor = true;
+    cfg.medical.min_pace_sec_per_km = Some(360);
+    cfg.availability.cross_training_profile = vec![CrossTrainingSlot {
+        modality: CrossTrainingModality::Swimming,
+        available_days: vec![1, 3, 5],
+        max_sessions_per_week: 3,
+        max_minutes_per_session: 60,
+        hr_offset_bpm: Some(-8),
+        impact_level: CrossTrainingImpactLevel::Zero,
+        equipment_notes: String::new(),
+    }];
+    store.save_athlete_config(&cfg).unwrap();
+
+    // 1. Swim activity & FIT track
+    let swim_bytes = build_synthetic_pool_swim_fit();
+    let swim_track = parse_fit_track(99_002, &swim_bytes, &cfg).unwrap();
+    let swim_act = ActivityRecord {
+        garmin_id: 99_002,
+        name: "Pool Freestyle".to_string(),
+        type_key: "lap_swimming".to_string(),
+        start_iso: "2026-12-01T07:00:00Z".to_string(),
+        distance_m: 100.0,
+        duration_sec: 130.0,
+        moving_duration_sec: 115.0,
+        elevation_gain_m: 0.0,
+        average_hr: Some(136.0),
+        max_hr: Some(146.0),
+        cadence_spm: None,
+        training_load: Some(25.0),
+        shoe_name: None,
+        is_hyrox: None,
+        post_run_context: None,
+        fit_temp_source: None,
+        garmin_notes: None,
+        is_pr: None,
+        start_latitude: None,
+        start_longitude: None,
+    };
+    db.upsert_activity(&swim_act).unwrap();
+    db.upsert_fit_track(99_002, &swim_track).unwrap();
+
+    let swim_detail = build_activity_detail_tool_payload(
+        &swim_act,
+        &store,
+        Some(&db),
+        std::slice::from_ref(&swim_act),
+    );
+    assert_eq!(swim_detail["sport_family"].as_str(), Some("swimming"));
+    assert_eq!(swim_detail["coaching_units"]["primary_pace_unit"].as_str(), Some("min/100m"));
+    assert_eq!(swim_detail["coaching_units"]["swim_hr_offset_bpm"].as_i64(), Some(-8));
+    assert!(swim_detail["guardrail_audit"].is_null());
+    assert!(swim_detail["splits"].is_null());
+
+    let swim_md = swim_track.forensic_telemetry.as_ref().unwrap().to_markdown_summary();
+    assert!(swim_md.contains("/100m"));
+    assert!(swim_md.contains("SWOLF"));
+    assert!(!swim_md.contains("/km"));
+    assert!(!swim_md.contains("Walk vs Run"));
+
+    // 2. Cycling activity context uses km/h
+    let bike_act = ActivityRecord {
+        garmin_id: 99_003,
+        name: "Tempo Ride".to_string(),
+        type_key: "cycling".to_string(),
+        start_iso: "2026-12-02T07:00:00Z".to_string(),
+        distance_m: 32_000.0,
+        duration_sec: 3_600.0,
+        moving_duration_sec: 3_600.0,
+        elevation_gain_m: 340.0,
+        average_hr: Some(142.0),
+        max_hr: Some(165.0),
+        cadence_spm: Some(88.0),
+        training_load: Some(95.0),
+        shoe_name: None,
+        is_hyrox: None,
+        post_run_context: None,
+        fit_temp_source: None,
+        garmin_notes: None,
+        is_pr: None,
+        start_latitude: None,
+        start_longitude: None,
+    };
+    let bike_detail = build_activity_detail_tool_payload(
+        &bike_act,
+        &store,
+        Some(&db),
+        std::slice::from_ref(&bike_act),
+    );
+    assert_eq!(bike_detail["sport_family"].as_str(), Some("cycling"));
+    assert_eq!(bike_detail["coaching_units"]["primary_speed_unit"].as_str(), Some("km/h"));
+    assert_eq!(bike_detail["coaching_units"]["avg_speed_kmh"].as_f64(), Some(32.0));
+    assert!(bike_detail["guardrail_audit"].is_null());
+
+    // 3. Chat messages SQLite round-trip preserves displayText alongside full model prompt text
+    let chat = vec![
+        StoredChatMessage {
+            role: "user".to_string(),
+            text: "Analyze my activity Pool Freestyle ... [FULL HIDDEN PROMPT]".to_string(),
+            display_text: Some("Analyze: Pool Freestyle (2026-12-01)".to_string()),
+            hidden_in_ui: false,
+            stage_label: None,
+            anchor_id: None,
+            is_stage3_audit: false,
+            proposals: Vec::new(),
+        },
+        StoredChatMessage {
+            role: "assistant".to_string(),
+            text: "Solid aerobic pool session at 1:55/100m.".to_string(),
+            display_text: None,
+            hidden_in_ui: false,
+            stage_label: None,
+            anchor_id: None,
+            is_stage3_audit: false,
+            proposals: Vec::new(),
+        },
+    ];
+    db.replace_chat_messages(&chat).unwrap();
+    let loaded_chat = db.list_chat_messages().unwrap();
+    assert_eq!(loaded_chat.len(), 2);
+    assert_eq!(
+        loaded_chat[0].display_text.as_deref(),
+        Some("Analyze: Pool Freestyle (2026-12-01)")
+    );
+    assert!(loaded_chat[0].text.contains("[FULL HIDDEN PROMPT]"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

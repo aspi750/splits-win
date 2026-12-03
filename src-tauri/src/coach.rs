@@ -615,13 +615,16 @@ pub fn gemini_tool_declarations() -> Value {
         },
         {
             "name": "update_post_run_context",
-            "description": "Update an activity's PostRunContext with confirmed intra-run fluid intake (ml) and/or external Garmin Tempe usage, recomputing provisional vs final Sweat Matrix rates.",
+            "description": "Update an activity's PostRunContext with confirmed intra-run fluid intake (ml), external Garmin Tempe usage, or Water-Sport Session Feel Matrix fields (rpe, session_feel, technique_notes).",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
                     "activity_id": { "type": "STRING" },
                     "fluid_consumed_ml": { "type": "NUMBER" },
-                    "tempe_sensor_used": { "type": "BOOLEAN" }
+                    "tempe_sensor_used": { "type": "BOOLEAN" },
+                    "rpe": { "type": "INTEGER" },
+                    "session_feel": { "type": "STRING" },
+                    "technique_notes": { "type": "STRING" }
                 },
                 "required": ["activity_id"]
             }
@@ -1133,6 +1136,11 @@ pub fn compute_activity_compliance(
     Value::Object(result)
 }
 
+fn format_swim_pace(sec_per_100m: f64) -> String {
+    let total = sec_per_100m.round().max(0.0) as i32;
+    format!("{}:{:02}/100m", total / 60, total % 60)
+}
+
 pub fn build_activity_detail_tool_payload(
     act: &ActivityRecord,
     store: &SharedStore,
@@ -1140,6 +1148,8 @@ pub fn build_activity_detail_tool_payload(
     activities: &[ActivityRecord],
 ) -> Value {
     let track = db.and_then(|d| d.get_fit_track(act.garmin_id).ok()).flatten();
+    let sport_family = classify_sport_family(&act.type_key);
+    let water_sport = is_water_sport(&act.type_key);
     let notes = act.normalized_notes().map(str::to_string);
     let mut ctx_owned = act.post_run_context.clone();
     if let Some(ref n) = notes {
@@ -1148,77 +1158,206 @@ pub fn build_activity_detail_tool_payload(
             c.garmin_notes = Some(n.clone());
         }
     }
+    if water_sport {
+        ctx_owned = ctx_owned.map(|c| c.without_sweat_metrics());
+    }
     let ctx = ctx_owned.as_ref();
-    let effective_temp_source = ctx
-        .map(|c| c.effective_temp_source(track.as_ref().map(|t| t.temp_source.as_str()).or(act.fit_temp_source.as_deref())))
-        .unwrap_or_else(|| {
-            track
-                .as_ref()
-                .map(|t| t.temp_source.clone())
-                .or_else(|| act.fit_temp_source.clone())
-                .unwrap_or_else(default_temp_source)
-        });
+    let effective_temp_source = if water_sport {
+        None
+    } else {
+        Some(
+            ctx.map(|c| {
+                c.effective_temp_source(
+                    track
+                        .as_ref()
+                        .map(|t| t.temp_source.as_str())
+                        .or(act.fit_temp_source.as_deref()),
+                )
+            })
+            .unwrap_or_else(|| {
+                track
+                    .as_ref()
+                    .map(|t| t.temp_source.clone())
+                    .or_else(|| act.fit_temp_source.clone())
+                    .unwrap_or_else(default_temp_source)
+            }),
+        )
+    };
     let weights = db.and_then(|d| d.list_weight_entries(60).ok()).unwrap_or_default();
     let windows = scale_matcher::activity_windows(activities);
     let cfg = store.load_athlete_config().ok().flatten().unwrap_or_default();
     let ref_epoch = scale_matcher::parse_activity_epoch_sec(&act.start_iso)
         .unwrap_or_else(|| Utc::now().timestamp());
-    let resolved_weight = scale_matcher::resolve_effective_weight(
-        ctx,
-        ref_epoch,
-        &weights,
-        &windows,
-        cfg.specs.weight_kg,
-    );
+    let resolved_weight = if water_sport {
+        None
+    } else {
+        scale_matcher::resolve_effective_weight(
+            ctx,
+            ref_epoch,
+            &weights,
+            &windows,
+            cfg.specs.weight_kg,
+        )
+    };
     let mut forensic = track.as_ref().and_then(|t| t.forensic_telemetry.clone());
     if let Some(ref mut f) = forensic {
-        f.temp_source = effective_temp_source.clone();
-        f.garmin_notes = notes.clone();
-    }
-    let compliance = compute_activity_compliance(
-        act,
-        track.as_ref().map(|t| t.splits.as_slice()),
-        &cfg,
-    );
-    let trail_or_hilly = is_trail_or_hilly(&act.type_key, act.elevation_gain_m, act.distance_km());
-    let reconciled_audit = track.as_ref().map(|t| {
-        let mut a = t.audit.clone();
-        if trail_or_hilly {
-            a.is_trail_or_hilly = true;
-            if a.vert_m_per_km.is_none() && act.distance_km() > 0.0 {
-                a.vert_m_per_km = Some(round1(act.elevation_gain_m / act.distance_km().max(0.1)));
-            }
-            a.pace_floor_violations = 0;
-            a.compliant = a.hr_ceiling_violations == 0;
-            if a.pace_floor_sec_per_km.is_some() {
-                a.pace_floor_exempt_reason = Some("trail_or_hilly_elevation_profile".to_string());
-            }
+        if let Some(ref ts) = effective_temp_source {
+            f.temp_source = ts.clone();
         }
-        a
+        f.garmin_notes = notes.clone();
+    } else if sport_family == SportFamily::Swimming {
+        if let Some(ref t) = track {
+            let mut rep = crate::forensic_extractor::extract_forensic_telemetry_sport_aware(
+                &t.full_points,
+                &t.laps,
+                &t.temp_source,
+                SportFamily::Swimming,
+                t.swim_summary.as_ref(),
+                &cfg,
+            );
+            rep.garmin_notes = notes.clone();
+            forensic = Some(rep);
+        }
+    }
+
+    let is_running = sport_family == SportFamily::Running;
+    let compliance = if is_running {
+        compute_activity_compliance(
+            act,
+            track.as_ref().map(|t| t.splits.as_slice()),
+            &cfg,
+        )
+    } else {
+        Value::Object(serde_json::Map::new())
+    };
+    let trail_or_hilly = is_running && is_trail_or_hilly(&act.type_key, act.elevation_gain_m, act.distance_km());
+    let reconciled_audit = if is_running {
+        track.as_ref().map(|t| {
+            let mut a = t.audit.clone();
+            if trail_or_hilly {
+                a.is_trail_or_hilly = true;
+                if a.vert_m_per_km.is_none() && act.distance_km() > 0.0 {
+                    a.vert_m_per_km = Some(round1(act.elevation_gain_m / act.distance_km().max(0.1)));
+                }
+                a.pace_floor_violations = 0;
+                a.compliant = a.hr_ceiling_violations == 0;
+                if a.pace_floor_sec_per_km.is_some() {
+                    a.pace_floor_exempt_reason = Some("trail_or_hilly_elevation_profile".to_string());
+                }
+            }
+            a
+        })
+    } else {
+        None
+    };
+
+    let swim_hr_offset_bpm = cfg
+        .availability
+        .cross_training_profile
+        .iter()
+        .find(|s| s.modality == CrossTrainingModality::Swimming)
+        .and_then(|s| s.hr_offset_bpm);
+
+    let dur_sec = if act.moving_duration_sec > 0.0 {
+        act.moving_duration_sec
+    } else {
+        act.duration_sec
+    };
+    let avg_pace_sec_per_100m = if sport_family == SportFamily::Swimming {
+        track
+            .as_ref()
+            .and_then(|t| t.swim_summary.as_ref())
+            .and_then(|s| s.avg_pace_sec_per_100m)
+            .or_else(|| {
+                if act.distance_m > 20.0 && dur_sec > 0.0 {
+                    Some(round1(dur_sec / (act.distance_m / 100.0)))
+                } else {
+                    None
+                }
+            })
+    } else {
+        None
+    };
+    let avg_speed_kmh = if sport_family == SportFamily::Cycling && act.distance_m > 50.0 && dur_sec > 0.0 {
+        Some(round1((act.distance_m / 1000.0) / (dur_sec / 3600.0)))
+    } else {
+        track
+            .as_ref()
+            .and_then(|t| t.forensic_telemetry.as_ref())
+            .and_then(|f| f.sport_summary.as_ref())
+            .and_then(|s| s.avg_speed_kmh)
+    };
+
+    let feel_matrix = ctx.and_then(|c| {
+        if c.rpe.is_some() || c.session_feel.is_some() || c.technique_notes.as_ref().map_or(false, |s| !s.trim().is_empty()) {
+            Some(json!({
+                "rpe": c.rpe,
+                "session_feel": c.session_feel,
+                "technique_notes": c.technique_notes,
+            }))
+        } else {
+            None
+        }
     });
+
+    let coaching_units = match sport_family {
+        SportFamily::Swimming => json!({
+            "distance_unit": "m",
+            "primary_pace_unit": "min/100m",
+            "swim_hr_offset_bpm": swim_hr_offset_bpm,
+            "avg_pace_sec_per_100m": avg_pace_sec_per_100m,
+            "avg_pace_min_per_100m": avg_pace_sec_per_100m.map(format_swim_pace),
+            "forbidden_metrics": ["min/km", "km/h", "running_cadence_spm", "gct_ms", "stance_balance", "sweat_matrix", "tempe_sensor"],
+        }),
+        SportFamily::Cycling => json!({
+            "distance_unit": "km",
+            "primary_speed_unit": "km/h",
+            "avg_speed_kmh": avg_speed_kmh,
+            "cadence_unit": "rpm",
+            "power_unit": "W",
+        }),
+        SportFamily::StrengthHiit | SportFamily::OtherCardio => json!({
+            "primary_focus": "duration, HR zones, aerobic/anaerobic TE, training load, systemic & muscular recovery",
+            "skip_running_pace_floor": true,
+        }),
+        SportFamily::Running => json!({
+            "distance_unit": "km",
+            "primary_pace_unit": "min/km",
+            "cadence_unit": "spm",
+        }),
+    };
 
     let mut payload = json!({
         "activity": act,
+        "sport_family": sport_family.as_str(),
+        "is_water_sport": water_sport,
+        "coaching_units": coaching_units,
         "garmin_notes": notes,
         "is_hyrox": act.is_hyrox,
         "post_run_context": ctx_owned,
-        "sweat_status": ctx.and_then(|c| c.sweat_status.as_deref()),
-        "net_fluid_deficit_kg": ctx.and_then(|c| c.net_fluid_deficit_kg),
-        "provisional_sweat_rate_l_hr": ctx.and_then(|c| c.provisional_sweat_rate_l_hr),
-        "final_sweat_rate_l_hr": ctx.and_then(|c| c.final_sweat_rate_l_hr),
-        "pre_weigh_in_offset_min": ctx.and_then(|c| c.pre_weigh_in_offset_min),
-        "post_weigh_in_offset_min": ctx.and_then(|c| c.post_weigh_in_offset_min),
+        "feel_matrix": feel_matrix,
+        "sweat_status": if water_sport { None } else { ctx.and_then(|c| c.sweat_status.as_deref()) },
+        "net_fluid_deficit_kg": if water_sport { None } else { ctx.and_then(|c| c.net_fluid_deficit_kg) },
+        "provisional_sweat_rate_l_hr": if water_sport { None } else { ctx.and_then(|c| c.provisional_sweat_rate_l_hr) },
+        "final_sweat_rate_l_hr": if water_sport { None } else { ctx.and_then(|c| c.final_sweat_rate_l_hr) },
+        "pre_weigh_in_offset_min": if water_sport { None } else { ctx.and_then(|c| c.pre_weigh_in_offset_min) },
+        "post_weigh_in_offset_min": if water_sport { None } else { ctx.and_then(|c| c.post_weigh_in_offset_min) },
         "effective_weight_kg": resolved_weight.as_ref().map(|w| w.weight_kg),
         "weight_source": resolved_weight.as_ref().map(|w| w.source.as_str()),
         "is_weight_provisional": resolved_weight.as_ref().map(|w| w.is_provisional),
         "temp_source": effective_temp_source,
         "fit_track_cached": track.is_some(),
-        "splits": track.as_ref().map(|t| &t.splits),
+        "splits": if is_running { track.as_ref().map(|t| &t.splits) } else { None },
         "laps": track.as_ref().map(|t| &t.laps),
-        "compromised_run_audit": track.as_ref().and_then(|t| t.compromised_run_audit.as_ref()),
-        "hyrox_dissection": track.as_ref().and_then(|t| t.hyrox_dissection.as_ref()),
+        "swim_summary": track.as_ref().and_then(|t| t.swim_summary.as_ref()),
+        "swim_lengths": track.as_ref().map(|t| &t.swim_lengths),
+        "session_calories": track.as_ref().and_then(|t| t.session_calories),
+        "aerobic_te": track.as_ref().and_then(|t| t.aerobic_te),
+        "anaerobic_te": track.as_ref().and_then(|t| t.anaerobic_te),
+        "compromised_run_audit": if is_running { track.as_ref().and_then(|t| t.compromised_run_audit.as_ref()) } else { None },
+        "hyrox_dissection": if is_running { track.as_ref().and_then(|t| t.hyrox_dissection.as_ref()) } else { None },
         "forensic_telemetry": forensic,
-        "decoupling_pct": track.as_ref().and_then(|t| t.decoupling_pct),
+        "decoupling_pct": if is_running { track.as_ref().and_then(|t| t.decoupling_pct) } else { None },
         "guardrail_audit": reconciled_audit,
     });
     if !compliance.as_object().map_or(true, |m| m.is_empty()) {
@@ -1528,8 +1667,29 @@ fn execute_tool(
                 .unwrap_or_else(|| "latest".to_string());
             let fluid_ml = args.get("fluid_consumed_ml").and_then(|v| v.as_f64());
             let tempe_used = args.get("tempe_sensor_used").and_then(|v| v.as_bool());
+            let rpe = args.get("rpe").and_then(|v| v.as_i64()).map(|v| v.clamp(1, 10) as i32);
+            let session_feel = args
+                .get("session_feel")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let technique_notes = args
+                .get("technique_notes")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             if let (Some(database), Some(act)) = (db, resolve_activity_ref(&raw_id, activities)) {
-                match apply_post_run_context_tool_update(database, act, fluid_ml, tempe_used) {
+                match apply_post_run_context_tool_update_full(
+                    database,
+                    act,
+                    fluid_ml,
+                    tempe_used,
+                    rpe,
+                    session_feel,
+                    technique_notes,
+                ) {
                     Ok(v) => v,
                     Err(e) => json!({ "error": e }),
                 }
@@ -1562,36 +1722,80 @@ pub fn apply_post_run_context_tool_update(
     fluid_consumed_ml: Option<f64>,
     tempe_sensor_used: Option<bool>,
 ) -> Result<Value, String> {
+    apply_post_run_context_tool_update_full(
+        db,
+        activity,
+        fluid_consumed_ml,
+        tempe_sensor_used,
+        None,
+        None,
+        None,
+    )
+}
+
+pub fn apply_post_run_context_tool_update_full(
+    db: &Database,
+    activity: &ActivityRecord,
+    fluid_consumed_ml: Option<f64>,
+    tempe_sensor_used: Option<bool>,
+    rpe: Option<i32>,
+    session_feel: Option<String>,
+    technique_notes: Option<String>,
+) -> Result<Value, String> {
     let latest_act = db
         .get_activity(activity.garmin_id)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| activity.clone());
+    let water_sport = is_water_sport(&latest_act.type_key);
     let mut ctx = latest_act.post_run_context.clone().unwrap_or_default();
-    if let Some(fluid) = fluid_consumed_ml {
-        ctx.fluid_consumed_ml = Some(fluid.max(0.0));
-        ctx.fluid_intake_confirmed = true;
+    if let Some(r) = rpe {
+        ctx.rpe = Some(r.clamp(1, 10));
     }
-    if let Some(tempe) = tempe_sensor_used {
-        ctx.tempe_sensor_used = Some(tempe);
+    if let Some(feel) = session_feel {
+        ctx.session_feel = Some(feel);
+    }
+    if let Some(notes) = technique_notes {
+        ctx.technique_notes = Some(notes);
+    }
+    if !water_sport {
+        if let Some(fluid) = fluid_consumed_ml {
+            ctx.fluid_consumed_ml = Some(fluid.max(0.0));
+            ctx.fluid_intake_confirmed = true;
+        }
+        if let Some(tempe) = tempe_sensor_used {
+            ctx.tempe_sensor_used = Some(tempe);
+        }
     }
     let dur = if latest_act.moving_duration_sec > 0.0 {
         latest_act.moving_duration_sec
     } else {
         latest_act.duration_sec
     };
-    let computed = ctx.with_computed_sweat(dur);
+    let computed = if water_sport {
+        ctx.without_sweat_metrics()
+    } else {
+        ctx.with_computed_sweat(dur)
+    };
     db.save_post_run_context(latest_act.garmin_id, &computed)
         .map_err(|e| e.to_string())?;
     let track = db.get_fit_track(latest_act.garmin_id).ok().flatten();
-    let eff_temp = computed.effective_temp_source(
-        track
-            .as_ref()
-            .map(|t| t.temp_source.as_str())
-            .or(latest_act.fit_temp_source.as_deref()),
-    );
+    let eff_temp = if water_sport {
+        None
+    } else {
+        Some(computed.effective_temp_source(
+            track
+                .as_ref()
+                .map(|t| t.temp_source.as_str())
+                .or(latest_act.fit_temp_source.as_deref()),
+        ))
+    };
     Ok(json!({
         "status": "updated",
         "activity_id": latest_act.garmin_id,
+        "is_water_sport": water_sport,
+        "rpe": computed.rpe,
+        "session_feel": computed.session_feel,
+        "technique_notes": computed.technique_notes,
         "fluid_consumed_ml": computed.fluid_consumed_ml,
         "fluid_intake_confirmed": computed.fluid_intake_confirmed,
         "sweat_status": computed.sweat_status,
@@ -2951,7 +3155,7 @@ pub fn build_static_system_instruction(
 
     let mut sections = vec![
         role_intro,
-        "Rules: Use metric units (km, min/km, bpm, kg). Never give medical advice or dosing instructions; escalate chest pain, fainting, or sudden severe foot pain to emergency services immediately and stop planning. Never relax morning-coach gatekeeper hard blocks. Never prescribe unavailable activities from AVAILABILITY & CONTEXT. Always use `propose_coach_update` for Markdown changes, and CONSOLIDATE all sections for a given target file (`COACH_PROFILE.md` or `TRAINING_PLAN.md`) into ONE single `propose_coach_update` call per file rather than emitting separate proposals for individual sections. Never blend RunTypology categories or prescribe GATED/SIDELINED/FORBIDDEN types prematurely. Treat Splits Coach's synced activity store as the sole source of truth for workouts and recovery telemetry; use `get_recent_activities`, `get_activity_detail`, `get_wellness_history`, `get_training_load_and_records`, `get_readiness_and_plan`, `get_lifetime_and_yearly_history`, `get_crosstraining_block_impact`, `fetch_1hz_window`, `append_training_ledger`, `update_post_run_context`, and `query_run_slice` for drill-downs. Inspect `garmin_notes` on activities when present. Weight Authority Rule: Garmin Connect weigh-in data is the authoritative weight source and always supersedes any older or placeholder weight in COACH_PROFILE.md or TRAINING_PLAN.md. Sweat Matrix Rule: when analyzing a run with `sweat_status == \"provisional_no_intake\"`, report the provisional sweat rate and ask if the user had any intra-run fluid intake, then call `update_post_run_context` once confirmed (`0` ml if none). Weight Fallback Rule: inspect `weight_source` — when set to `\"profile_baseline\"` or `\"latest_14d_weigh_in\"`, label derived sweat/weight metrics provisional. Hybrid Tempe Rule: when `temp_source == \"watch_internal\"` and temperature data exists, check the user's post-run message for any mention of a Garmin Tempe sensor and call `update_post_run_context(tempe_sensor_used: true)` -> `\"user_confirmed_tempe\"` if mentioned, or ask the user to confirm whether a Tempe sensor was worn before treating temperature spikes as external ambient heat rather than wrist skin warmth. Never leak raw snake_case schema keys, enum names, or internal IDs into user-facing prose; translate them into natural language.".to_string(),
+        "Rules: Use metric units tailored to each sport family: Running (`km`, `min/km`, `bpm`, `kg`, VT1/VT2, Pw:Hr/Pa:Hr, GCT, stance balance); Swimming (`m`, `min/100m`, pool length, active vs rest lengths, stroke type/rate, SWOLF, and HR with any configured swim HR offset — NEVER report `min/km`, `km/h`, running cadence `spm`, GCT, stance balance, running shoes, Sweat Matrix, or Tempe prompts on swims); Cycling (`km`, `km/h`, power `W`, cadence `rpm`, elevation `m`, HR); Strength/HIIT/Mobility/Rowing/Walking (duration, HR zones, aerobic/anaerobic TE, training load, systemic/muscular recovery — no running pace floor or `min/km`). Never give medical advice or dosing instructions; escalate chest pain, fainting, or sudden severe foot pain to emergency services immediately and stop planning. Never relax morning-coach gatekeeper hard blocks. Never prescribe unavailable activities from AVAILABILITY & CONTEXT. Always use `propose_coach_update` for Markdown changes, and CONSOLIDATE all sections for a given target file (`COACH_PROFILE.md` or `TRAINING_PLAN.md`) into ONE single `propose_coach_update` call per file rather than emitting separate proposals for individual sections. Never blend RunTypology categories or prescribe GATED/SIDELINED/FORBIDDEN types prematurely. Treat Splits Coach's synced activity store as the sole source of truth for workouts and recovery telemetry; use `get_recent_activities`, `get_activity_detail`, `get_wellness_history`, `get_training_load_and_records`, `get_readiness_and_plan`, `get_lifetime_and_yearly_history`, `get_crosstraining_block_impact`, `fetch_1hz_window`, `append_training_ledger`, `update_post_run_context`, and `query_run_slice` for drill-downs. Inspect `garmin_notes` on activities when present. Weight Authority Rule: Garmin Connect weigh-in data is the authoritative weight source and always supersedes any older or placeholder weight in COACH_PROFILE.md or TRAINING_PLAN.md. Sweat Matrix Rule (non-water sports only): when analyzing a non-water-sport activity with `sweat_status == \"provisional_no_intake\"`, report the provisional sweat rate and ask if the user had any intra-run fluid intake, then call `update_post_run_context` once confirmed (`0` ml if none). For water sports (`is_water_sport == true`), skip Sweat Matrix & Tempe prompts completely and use `feel_matrix` (`rpe`, `session_feel`, `technique_notes`) instead. Weight Fallback Rule: inspect `weight_source` — when set to `\"profile_baseline\"` or `\"latest_14d_weigh_in\"`, label derived sweat/weight metrics provisional. Hybrid Tempe Rule (non-water sports only): when `!is_water_sport` and `temp_source == \"watch_internal\"` and temperature data exists, check the user's post-run message for any mention of a Garmin Tempe sensor and call `update_post_run_context(tempe_sensor_used: true)` -> `\"user_confirmed_tempe\"` if mentioned, or ask the user to confirm whether a Tempe sensor was worn before treating temperature spikes as external ambient heat rather than wrist skin warmth. Never leak raw snake_case schema keys, enum names, or internal IDs into user-facing prose; translate them into natural language.".to_string(),
         format!("=== ATHLETE CONFIG (athlete_config.json) ===\n{}", config.static_prompt_summary()),
     ];
     if let Some(profile) = user_profile {
@@ -3337,12 +3541,15 @@ pub fn append_forensic_section(
     resolved_weight: Option<&ResolvedWeight>,
 ) -> String {
     let mut blocks: Vec<String> = Vec::new();
-    if let Some(w) = resolved_weight {
-        let prov = if w.is_provisional { ", provisional" } else { "" };
-        blocks.push(format!(
-            "## Weight Source Metadata\n- **Effective Weight**: {:.1} kg (`weight_source`: {}{})",
-            w.weight_kg, w.source, prov
-        ));
+    let water_sport = activity.map_or(false, |a| is_water_sport(&a.type_key));
+    if !water_sport {
+        if let Some(w) = resolved_weight {
+            let prov = if w.is_provisional { ", provisional" } else { "" };
+            blocks.push(format!(
+                "## Weight Source Metadata\n- **Effective Weight**: {:.1} kg (`weight_source`: {}{})",
+                w.weight_kg, w.source, prov
+            ));
+        }
     }
     if let Some(rep) = report {
         let label = activity
@@ -3354,20 +3561,45 @@ pub fn append_forensic_section(
                     format!("{date} {}", a.name.trim())
                 }
             })
-            .unwrap_or_else(|| "Latest Tracked Run".to_string());
+            .unwrap_or_else(|| "Latest Tracked Activity".to_string());
         let mut rep_clone = rep.clone();
-        if let Some(ctx) = activity.and_then(|a| a.post_run_context.as_ref()) {
-            rep_clone.temp_source = ctx.effective_temp_source(Some(&rep.temp_source));
+        if !water_sport {
+            if let Some(ctx) = activity.and_then(|a| a.post_run_context.as_ref()) {
+                rep_clone.temp_source = ctx.effective_temp_source(Some(&rep.temp_source));
+            }
         }
         if rep_clone.garmin_notes.is_none() {
             rep_clone.garmin_notes = activity.and_then(|a| a.normalized_notes().map(str::to_string));
         }
         blocks.push(format!(
-            "## 1Hz Forensic Telemetry ({label})\n{}",
+            "## 1Hz Telemetry Summary ({label})\n{}",
             rep_clone.to_markdown_summary()
         ));
     }
-    if let Some(ctx) = activity.and_then(|a| a.post_run_context.as_ref()) {
+    if water_sport {
+        let mut lines = vec!["## Session Feel Matrix".to_string()];
+        if let Some(ctx) = activity.and_then(|a| a.post_run_context.as_ref()) {
+            if let Some(rpe) = ctx.rpe {
+                lines.push(format!("- **Effort (RPE)**: {rpe}/10"));
+            }
+            if let Some(ref feel) = ctx.session_feel {
+                if !feel.trim().is_empty() {
+                    lines.push(format!("- **Session Feel**: {}", feel.trim()));
+                }
+            }
+            if let Some(ref tech) = ctx.technique_notes {
+                if !tech.trim().is_empty() {
+                    lines.push(format!("- **Technique / Physical Check-In**: {}", tech.trim()));
+                }
+            }
+        }
+        if let Some(notes) = activity.and_then(|a| a.normalized_notes()) {
+            lines.push(format!("- **Garmin Connect Notes**: {notes}"));
+        }
+        if lines.len() > 1 {
+            blocks.push(lines.join("\n"));
+        }
+    } else if let Some(ctx) = activity.and_then(|a| a.post_run_context.as_ref()) {
         let mut lines = vec!["## Post-Run Context & Sweat Matrix".to_string()];
         if !ctx.shoe_model.trim().is_empty() || !ctx.shoe_size.trim().is_empty() {
             lines.push(format!(
@@ -5026,13 +5258,16 @@ pub fn build_activity_take_facts(
     ));
 
     let distance_km = activity.distance_km();
+    let sport_family = classify_sport_family(&activity.type_key);
     let pace_like = is_pace_sport(&activity.type_key);
     let moving_sec = if activity.moving_duration_sec > 0.0 {
         activity.moving_duration_sec
     } else {
         activity.duration_sec
     };
-    if distance_km > 0.05 {
+    if sport_family == SportFamily::Swimming && activity.distance_m > 10.0 {
+        lines.push(format!("Distance: {:.0} m", activity.distance_m));
+    } else if distance_km > 0.05 {
         lines.push(format!("Distance: {distance_km:.2} km"));
     }
     lines.push(format!(
@@ -5040,14 +5275,20 @@ pub fn build_activity_take_facts(
         format_duration(moving_sec),
         format_duration(activity.duration_sec)
     ));
-    if pace_like && distance_km > 0.1 && moving_sec > 0.0 {
+    if sport_family == SportFamily::Swimming && activity.distance_m > 20.0 && moving_sec > 0.0 {
+        let sec_per_100m = moving_sec / (activity.distance_m / 100.0);
+        lines.push(format!("Average swim pace: {}", format_swim_pace(sec_per_100m)));
+    } else if sport_family == SportFamily::Cycling && distance_km > 0.1 && moving_sec > 0.0 {
+        let avg_kmh = distance_km / (moving_sec / 3600.0);
+        lines.push(format!("Average speed: {avg_kmh:.1} km/h"));
+    } else if pace_like && distance_km > 0.1 && moving_sec > 0.0 {
         let sec_per_km = (moving_sec / distance_km).round() as i32;
         lines.push(format!(
             "Average pace: {}/km",
             AthleteConfig::format_pace(sec_per_km)
         ));
     }
-    if activity.elevation_gain_m > 0.0 {
+    if activity.elevation_gain_m > 0.0 && sport_family != SportFamily::Swimming {
         lines.push(format!("Climb: {:.0} m", activity.elevation_gain_m));
     }
     if let Some(hr) = activity.average_hr {
@@ -5061,6 +5302,10 @@ pub fn build_activity_take_facts(
     if pace_like {
         if let Some(cadence) = activity.cadence_spm {
             lines.push(format!("Cadence: {} spm", cadence.round() as i32));
+        }
+    } else if sport_family == SportFamily::Cycling {
+        if let Some(cadence) = activity.cadence_spm {
+            lines.push(format!("Cadence: {} rpm", cadence.round() as i32));
         }
     }
     if let Some(load) = activity.training_load {

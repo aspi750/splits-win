@@ -1,8 +1,9 @@
 use crate::models::{
-    default_temp_source, ActivityRecord, AthleteConfig, BodyBatteryPoint, ClassifiedLap,
-    CompromisedRunAudit, DayRecord, FitBaselineProbe, FitGuardrailAudit, FitLap, FitSplit,
-    FitTrackAnalysis, FitTrackPoint, HyroxDissection, LapKind, NightHrvDetail, NightHrvReading,
-    WeightEntry, APP_SERVICE, GARMIN_ACCOUNT, GARMIN_KEYRING_SERVICE,
+    classify_sport_family, default_temp_source, ActivityRecord, AthleteConfig, BodyBatteryPoint,
+    ClassifiedLap, CompromisedRunAudit, DayRecord, FitBaselineProbe, FitGuardrailAudit, FitLap,
+    FitSplit, FitTrackAnalysis, FitTrackPoint, HyroxDissection, LapKind, NightHrvDetail,
+    NightHrvReading, SportFamily, SwimLength, SwimSummary, WeightEntry, APP_SERVICE,
+    GARMIN_ACCOUNT, GARMIN_KEYRING_SERVICE,
 };
 use crate::storage::CredentialStore;
 use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, Utc};
@@ -1395,22 +1396,559 @@ fn is_external_tempe_device_info(msg: &fitparser::FitDataRecord) -> bool {
     (has_env_type && !is_local) || has_tempe_product
 }
 
+fn value_as_string_lossy(val: &fitparser::Value) -> Option<String> {
+    match val {
+        fitparser::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_lowercase())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_fit_sport_name(val: &fitparser::Value) -> Option<String> {
+    if let Some(s) = value_as_string_lossy(val) {
+        return Some(s);
+    }
+    match value_as_f64(val).map(|v| v.round() as i64) {
+        Some(0) => Some("generic".to_string()),
+        Some(1) => Some("running".to_string()),
+        Some(2) => Some("cycling".to_string()),
+        Some(3) => Some("transition".to_string()),
+        Some(4) => Some("fitness_equipment".to_string()),
+        Some(5) => Some("swimming".to_string()),
+        Some(10) => Some("training".to_string()),
+        Some(11) => Some("walking".to_string()),
+        Some(15) => Some("rowing".to_string()),
+        Some(17) => Some("hiking".to_string()),
+        Some(18) => Some("multisport".to_string()),
+        Some(37) => Some("stand_up_paddleboarding".to_string()),
+        Some(38) => Some("surfing".to_string()),
+        Some(41) => Some("kayaking".to_string()),
+        _ => None,
+    }
+}
+
+fn parse_fit_sub_sport_name(val: &fitparser::Value) -> Option<String> {
+    if let Some(s) = value_as_string_lossy(val) {
+        return Some(s);
+    }
+    match value_as_f64(val).map(|v| v.round() as i64) {
+        Some(0) => Some("generic".to_string()),
+        Some(1) => Some("treadmill".to_string()),
+        Some(3) => Some("trail".to_string()),
+        Some(4) => Some("track".to_string()),
+        Some(5) => Some("spin".to_string()),
+        Some(6) => Some("indoor_cycling".to_string()),
+        Some(7) => Some("road".to_string()),
+        Some(8) => Some("mountain".to_string()),
+        Some(14) => Some("indoor_rowing".to_string()),
+        Some(17) => Some("lap_swimming".to_string()),
+        Some(18) => Some("open_water".to_string()),
+        Some(20) => Some("strength_training".to_string()),
+        Some(26) => Some("cardio_training".to_string()),
+        Some(43) => Some("yoga".to_string()),
+        Some(44) => Some("pilates".to_string()),
+        Some(46) => Some("gravel_cycling".to_string()),
+        Some(58) => Some("virtual_activity".to_string()),
+        Some(62) => Some("hiit".to_string()),
+        _ => None,
+    }
+}
+
+fn parse_swim_stroke_name(val: &fitparser::Value) -> Option<String> {
+    if let Some(s) = value_as_string_lossy(val) {
+        return Some(s);
+    }
+    match value_as_f64(val).map(|v| v.round() as i64) {
+        Some(0) => Some("freestyle".to_string()),
+        Some(1) => Some("backstroke".to_string()),
+        Some(2) => Some("breaststroke".to_string()),
+        Some(3) => Some("butterfly".to_string()),
+        Some(4) => Some("drill".to_string()),
+        Some(5) => Some("mixed".to_string()),
+        Some(6) => Some("im".to_string()),
+        _ => None,
+    }
+}
+
+fn parse_length_type_active(val: &fitparser::Value) -> Option<bool> {
+    if let Some(s) = value_as_string_lossy(val) {
+        if s.contains("active") {
+            return Some(true);
+        }
+        if s.contains("idle") || s.contains("rest") {
+            return Some(false);
+        }
+    }
+    match value_as_f64(val).map(|v| v.round() as i64) {
+        Some(1) => Some(true),
+        Some(0) => Some(false),
+        _ => None,
+    }
+}
+
+fn round1_opt(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn build_swim_summary(
+    pool_length_m: Option<f64>,
+    pool_length_unit: Option<String>,
+    swim_lengths: &[SwimLength],
+    laps: &[FitLap],
+    points: &[FitTrackPoint],
+    session_distance_m: Option<f64>,
+    session_timer_sec: Option<f64>,
+    session_elapsed_sec: Option<f64>,
+    session_avg_stroke_count: Option<f64>,
+    session_swim_stroke: Option<&str>,
+    session_avg_hr: Option<f64>,
+    session_max_hr: Option<f64>,
+) -> SwimSummary {
+    let total_lengths = swim_lengths.len();
+    let active_lens: Vec<&SwimLength> = swim_lengths.iter().filter(|l| l.is_active).collect();
+    let rest_lens: Vec<&SwimLength> = swim_lengths.iter().filter(|l| !l.is_active).collect();
+
+    let mut active_time_sec: f64 = active_lens
+        .iter()
+        .map(|l| if l.timer_sec > 0.0 { l.timer_sec } else { l.elapsed_sec })
+        .sum();
+    let rest_time_sec: f64 = rest_lens
+        .iter()
+        .map(|l| if l.elapsed_sec > 0.0 { l.elapsed_sec } else { l.timer_sec })
+        .sum();
+    let mut active_distance_m: f64 = active_lens.iter().map(|l| l.distance_m).sum();
+
+    if active_time_sec <= 0.0 {
+        active_time_sec = session_timer_sec
+            .or(session_elapsed_sec)
+            .unwrap_or_else(|| laps.iter().map(|l| l.moving_sec.max(l.elapsed_sec)).sum());
+    }
+    if active_distance_m <= 0.0 {
+        active_distance_m = session_distance_m
+            .unwrap_or_else(|| laps.iter().map(|l| l.distance_m).sum());
+    }
+
+    let length_paces: Vec<f64> = active_lens
+        .iter()
+        .filter_map(|l| l.pace_sec_per_100m.filter(|&p| p > 15.0 && p < 600.0))
+        .collect();
+    let lap_paces: Vec<f64> = laps
+        .iter()
+        .filter_map(|l| l.pace_sec_per_100m.filter(|&p| p > 15.0 && p < 600.0))
+        .collect();
+
+    let avg_pace_sec_per_100m = if active_distance_m > 0.0 && active_time_sec > 0.0 {
+        Some(round1_opt(active_time_sec / (active_distance_m / 100.0)))
+    } else if !length_paces.is_empty() {
+        Some(round1_opt(
+            length_paces.iter().sum::<f64>() / length_paces.len() as f64,
+        ))
+    } else {
+        None
+    };
+
+    let best_pace_sec_per_100m = if !length_paces.is_empty() {
+        length_paces.iter().copied().reduce(f64::min).map(round1_opt)
+    } else if !lap_paces.is_empty() {
+        lap_paces.iter().copied().reduce(f64::min).map(round1_opt)
+    } else {
+        None
+    };
+
+    let (first_half_pace_sec_per_100m, second_half_pace_sec_per_100m, pace_drift_sec_per_100m) =
+        if active_lens.len() >= 2 {
+            let mid = active_lens.len() / 2;
+            let calc_half = |slice: &[&SwimLength]| -> Option<f64> {
+                let d: f64 = slice.iter().map(|l| l.distance_m).sum();
+                let t: f64 = slice
+                    .iter()
+                    .map(|l| if l.timer_sec > 0.0 { l.timer_sec } else { l.elapsed_sec })
+                    .sum();
+                if d > 0.0 && t > 0.0 {
+                    Some(round1_opt(t / (d / 100.0)))
+                } else {
+                    None
+                }
+            };
+            let p1 = calc_half(&active_lens[..mid]);
+            let p2 = calc_half(&active_lens[mid..]);
+            let drift = match (p1, p2) {
+                (Some(a), Some(b)) => Some(round1_opt(b - a)),
+                _ => None,
+            };
+            (p1, p2, drift)
+        } else {
+            let active_laps: Vec<&FitLap> = laps
+                .iter()
+                .filter(|l| l.distance_m > 0.0 && l.moving_sec > 0.0)
+                .collect();
+            if active_laps.len() >= 2 {
+                let mid = active_laps.len() / 2;
+                let calc_lap_half = |slice: &[&FitLap]| -> Option<f64> {
+                    let d: f64 = slice.iter().map(|l| l.distance_m).sum();
+                    let t: f64 = slice.iter().map(|l| l.moving_sec).sum();
+                    if d > 0.0 && t > 0.0 {
+                        Some(round1_opt(t / (d / 100.0)))
+                    } else {
+                        None
+                    }
+                };
+                let p1 = calc_lap_half(&active_laps[..mid]);
+                let p2 = calc_lap_half(&active_laps[mid..]);
+                let drift = match (p1, p2) {
+                    (Some(a), Some(b)) => Some(round1_opt(b - a)),
+                    _ => None,
+                };
+                (p1, p2, drift)
+            } else {
+                (None, None, None)
+            }
+        };
+
+    let swolfs: Vec<f64> = active_lens.iter().filter_map(|l| l.swolf).collect();
+    let avg_swolf = if !swolfs.is_empty() {
+        Some(round1_opt(swolfs.iter().sum::<f64>() / swolfs.len() as f64))
+    } else {
+        let lap_swolfs: Vec<f64> = laps.iter().filter_map(|l| l.swolf).collect();
+        if !lap_swolfs.is_empty() {
+            Some(round1_opt(
+                lap_swolfs.iter().sum::<f64>() / lap_swolfs.len() as f64,
+            ))
+        } else {
+            None
+        }
+    };
+
+    let stroke_counts: Vec<f64> = active_lens
+        .iter()
+        .filter_map(|l| l.strokes.map(|s| s as f64))
+        .collect();
+    let avg_strokes_per_length = if !stroke_counts.is_empty() {
+        Some(round1_opt(
+            stroke_counts.iter().sum::<f64>() / stroke_counts.len() as f64,
+        ))
+    } else {
+        session_avg_stroke_count.map(round1_opt)
+    };
+
+    let stroke_rates: Vec<f64> = active_lens
+        .iter()
+        .filter_map(|l| {
+            l.avg_cadence_spm.or_else(|| {
+                let t = if l.timer_sec > 0.0 { l.timer_sec } else { l.elapsed_sec };
+                match (l.strokes, t > 0.0) {
+                    (Some(s), true) if s > 0 => Some((s as f64 / t) * 60.0),
+                    _ => None,
+                }
+            })
+        })
+        .collect();
+    let avg_stroke_rate_spm = if !stroke_rates.is_empty() {
+        Some(round1_opt(
+            stroke_rates.iter().sum::<f64>() / stroke_rates.len() as f64,
+        ))
+    } else {
+        let lap_cads: Vec<f64> = laps.iter().filter_map(|l| l.avg_cadence).collect();
+        if !lap_cads.is_empty() {
+            Some(round1_opt(
+                lap_cads.iter().sum::<f64>() / lap_cads.len() as f64,
+            ))
+        } else {
+            None
+        }
+    };
+
+    let primary_stroke = if !active_lens.is_empty() {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for l in &active_lens {
+            if let Some(ref st) = l.stroke_type {
+                if st != "drill" {
+                    *counts.entry(st.as_str()).or_insert(0) += 1;
+                }
+            }
+        }
+        counts
+            .into_iter()
+            .max_by_key(|(_, c)| *c)
+            .map(|(s, _)| s.to_string())
+            .or_else(|| session_swim_stroke.map(str::to_string))
+    } else {
+        session_swim_stroke.map(str::to_string)
+    };
+
+    let hrs: Vec<f64> = points.iter().filter_map(|p| p.heart_rate_bpm).collect();
+    let avg_hr_bpm = if !hrs.is_empty() {
+        Some(round1_opt(hrs.iter().sum::<f64>() / hrs.len() as f64))
+    } else {
+        session_avg_hr
+    };
+    let max_hr_bpm = if !hrs.is_empty() {
+        hrs.iter().copied().reduce(f64::max)
+    } else {
+        session_max_hr
+    };
+
+    SwimSummary {
+        pool_length_m,
+        pool_length_unit,
+        total_lengths,
+        active_lengths: active_lens.len(),
+        rest_lengths: rest_lens.len(),
+        active_distance_m: round1_opt(active_distance_m),
+        active_time_sec: round1_opt(active_time_sec),
+        rest_time_sec: round1_opt(rest_time_sec),
+        avg_pace_sec_per_100m,
+        best_pace_sec_per_100m,
+        first_half_pace_sec_per_100m,
+        second_half_pace_sec_per_100m,
+        pace_drift_sec_per_100m,
+        avg_swolf,
+        avg_strokes_per_length,
+        avg_stroke_rate_spm,
+        primary_stroke,
+        avg_hr_bpm,
+        max_hr_bpm,
+    }
+}
+
 pub fn parse_fit_track(
     garmin_id: i64,
     bytes: &[u8],
     config: &AthleteConfig,
 ) -> Result<FitTrackAnalysis, String> {
     let records = fitparser::from_bytes(bytes).map_err(|e| format!("FIT parse error: {e}"))?;
+    let mut temp_source = default_temp_source();
+    let mut fit_sport: Option<String> = None;
+    let mut fit_sub_sport: Option<String> = None;
+    let mut raw_pool_length: Option<f64> = None;
+    let mut pool_length_unit: Option<String> = None;
+    let mut session_num_active_lengths: Option<u32> = None;
+    let mut session_avg_stroke_count: Option<f64> = None;
+    let mut session_swim_stroke: Option<String> = None;
+    let mut session_distance_m: Option<f64> = None;
+    let mut session_elapsed_sec: Option<f64> = None;
+    let mut session_timer_sec: Option<f64> = None;
+    let mut session_avg_hr: Option<f64> = None;
+    let mut session_max_hr: Option<f64> = None;
+    let mut session_calories: Option<f64> = None;
+    let mut aerobic_te: Option<f64> = None;
+    let mut anaerobic_te: Option<f64> = None;
+    let mut earliest_ts: Option<f64> = None;
+
+    // Pass 1: inspect DeviceInfo, Session metadata, and earliest timestamp
+    for msg in &records {
+        match msg.kind() {
+            fitparser::profile::MesgNum::DeviceInfo => {
+                if is_external_tempe_device_info(msg) {
+                    temp_source = "garmin_tempe_fit".to_string();
+                }
+            }
+            fitparser::profile::MesgNum::Session => {
+                for field in msg.fields() {
+                    match field.name() {
+                        "sport" => fit_sport = parse_fit_sport_name(field.value()),
+                        "sub_sport" => fit_sub_sport = parse_fit_sub_sport_name(field.value()),
+                        "pool_length" => raw_pool_length = value_as_f64(field.value()),
+                        "pool_length_unit" => {
+                            if let Some(s) = value_as_string_lossy(field.value()) {
+                                pool_length_unit = Some(s);
+                            } else if let Some(u) = value_as_f64(field.value()) {
+                                pool_length_unit = Some(if u.round() as i64 == 1 {
+                                    "statute".to_string()
+                                } else {
+                                    "metric".to_string()
+                                });
+                            }
+                        }
+                        "num_active_lengths" => {
+                            session_num_active_lengths =
+                                value_as_f64(field.value()).map(|v| v.max(0.0).round() as u32);
+                        }
+                        "avg_stroke_count" => {
+                            session_avg_stroke_count = value_as_f64(field.value());
+                        }
+                        "swim_stroke" => {
+                            session_swim_stroke = parse_swim_stroke_name(field.value());
+                        }
+                        "total_distance" => session_distance_m = value_as_f64(field.value()),
+                        "total_elapsed_time" => session_elapsed_sec = value_as_f64(field.value()),
+                        "total_timer_time" => session_timer_sec = value_as_f64(field.value()),
+                        "avg_heart_rate" => session_avg_hr = value_as_f64(field.value()),
+                        "max_heart_rate" => session_max_hr = value_as_f64(field.value()),
+                        "total_calories" => session_calories = value_as_f64(field.value()),
+                        "total_training_effect" => aerobic_te = value_as_f64(field.value()),
+                        "total_anaerobic_training_effect" => {
+                            anaerobic_te = value_as_f64(field.value());
+                        }
+                        "start_time" => {
+                            if let fitparser::Value::Timestamp(dt) = field.value() {
+                                let t = dt.timestamp() as f64;
+                                earliest_ts = Some(earliest_ts.map_or(t, |e| e.min(t)));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            fitparser::profile::MesgNum::Record | fitparser::profile::MesgNum::Length => {
+                for field in msg.fields() {
+                    if matches!(field.name(), "timestamp" | "start_time") {
+                        if let fitparser::Value::Timestamp(dt) = field.value() {
+                            let t = dt.timestamp() as f64;
+                            earliest_ts = Some(earliest_ts.map_or(t, |e| e.min(t)));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let pool_length_m = raw_pool_length
+        .filter(|&v| v > 0.0)
+        .map(|v| {
+            let meters = if pool_length_unit.as_deref() == Some("statute") {
+                v * 0.9144
+            } else {
+                v
+            };
+            (meters * 100.0).round() / 100.0
+        })
+        .or_else(|| {
+            match (session_distance_m, session_num_active_lengths) {
+                (Some(d), Some(n)) if d > 0.0 && n > 0 => Some(((d / n as f64) * 100.0).round() / 100.0),
+                _ => None,
+            }
+        });
+
+    let fit_family = if let Some(ref sub) = fit_sub_sport {
+        let fam = classify_sport_family(sub);
+        if fam != SportFamily::OtherCardio {
+            fam
+        } else {
+            fit_sport
+                .as_deref()
+                .map(classify_sport_family)
+                .unwrap_or(SportFamily::Running)
+        }
+    } else if let Some(ref sp) = fit_sport {
+        classify_sport_family(sp)
+    } else {
+        SportFamily::Running
+    };
+
+    // Pass 2: extract 1Hz Records, Lengths, and Laps
     let mut points = Vec::new();
     let mut laps = Vec::new();
-    let mut base_ts: Option<f64> = None;
-    let mut temp_source = default_temp_source();
+    let mut swim_lengths = Vec::new();
+    let mut base_ts = earliest_ts;
+    let mut last_distance_m = 0.0_f64;
+    let mut length_cursor_sec = 0.0_f64;
 
     for msg in records {
-        if msg.kind() == fitparser::profile::MesgNum::DeviceInfo {
-            if is_external_tempe_device_info(&msg) {
-                temp_source = "garmin_tempe_fit".to_string();
+        if msg.kind() == fitparser::profile::MesgNum::Length {
+            let mut start_ts: Option<f64> = None;
+            let mut end_ts: Option<f64> = None;
+            let mut elapsed_sec = 0.0;
+            let mut timer_sec = 0.0;
+            let mut strokes: Option<u32> = None;
+            let mut stroke_type: Option<String> = None;
+            let mut is_active_opt: Option<bool> = None;
+            let mut avg_cadence_spm: Option<f64> = None;
+            let mut avg_speed_mps: Option<f64> = None;
+
+            for field in msg.fields() {
+                match field.name() {
+                    "start_time" => {
+                        if let fitparser::Value::Timestamp(dt) = field.value() {
+                            start_ts = Some(dt.timestamp() as f64);
+                        }
+                    }
+                    "timestamp" => {
+                        if let fitparser::Value::Timestamp(dt) = field.value() {
+                            end_ts = Some(dt.timestamp() as f64);
+                        }
+                    }
+                    "total_elapsed_time" => elapsed_sec = value_as_f64(field.value()).unwrap_or(0.0),
+                    "total_timer_time" => timer_sec = value_as_f64(field.value()).unwrap_or(0.0),
+                    "total_strokes" => {
+                        strokes = value_as_f64(field.value()).map(|v| v.max(0.0).round() as u32);
+                    }
+                    "swim_stroke" => stroke_type = parse_swim_stroke_name(field.value()),
+                    "length_type" => is_active_opt = parse_length_type_active(field.value()),
+                    "avg_swimming_cadence" => avg_cadence_spm = value_as_f64(field.value()),
+                    "avg_speed" | "enhanced_avg_speed" => {
+                        if avg_speed_mps.is_none() || field.name() == "enhanced_avg_speed" {
+                            avg_speed_mps = value_as_f64(field.value());
+                        }
+                    }
+                    _ => {}
+                }
             }
+
+            let eff_elapsed = if elapsed_sec > 0.0 { elapsed_sec } else { timer_sec };
+            let eff_timer = if timer_sec > 0.0 { timer_sec } else { eff_elapsed };
+            if eff_elapsed <= 0.0 && eff_timer <= 0.0 {
+                continue;
+            }
+            let is_active = is_active_opt.unwrap_or_else(|| {
+                strokes.map_or(false, |s| s > 0)
+                    || avg_cadence_spm.map_or(false, |c| c > 0.0)
+                    || stroke_type.is_some()
+            });
+            let start_time_sec = if let Some(st) = start_ts {
+                let origin = *base_ts.get_or_insert(st);
+                (st - origin).max(0.0)
+            } else if let Some(et) = end_ts {
+                let origin = *base_ts.get_or_insert((et - eff_elapsed).max(0.0));
+                (et - eff_elapsed - origin).max(0.0)
+            } else {
+                length_cursor_sec
+            };
+            length_cursor_sec = (start_time_sec + eff_elapsed).max(length_cursor_sec);
+
+            let dist_m = if is_active {
+                pool_length_m
+                    .or_else(|| {
+                        avg_speed_mps
+                            .filter(|&s| s > 0.1 && eff_timer > 0.0)
+                            .map(|s| round1_opt(s * eff_timer))
+                    })
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let pace_sec_per_100m = if is_active && dist_m > 0.0 && eff_timer > 0.0 {
+                Some(round1_opt(eff_timer / (dist_m / 100.0)))
+            } else {
+                None
+            };
+            let swolf = if is_active {
+                strokes.map(|s| round1_opt(eff_timer + s as f64))
+            } else {
+                None
+            };
+
+            swim_lengths.push(SwimLength {
+                length_index: swim_lengths.len() + 1,
+                start_time_sec: round1_opt(start_time_sec),
+                elapsed_sec: round1_opt(eff_elapsed),
+                timer_sec: round1_opt(eff_timer),
+                is_active,
+                distance_m: dist_m,
+                strokes,
+                stroke_type,
+                avg_cadence_spm: avg_cadence_spm.map(round1_opt),
+                pace_sec_per_100m,
+                swolf,
+                avg_hr_bpm: None,
+            });
             continue;
         }
         if msg.kind() == fitparser::profile::MesgNum::Lap {
@@ -1418,21 +1956,75 @@ pub fn parse_fit_track(
             let mut moving_sec = 0.0;
             let mut distance_m = 0.0;
             let mut avg_hr_bpm: Option<f64> = None;
+            let mut max_hr_bpm: Option<f64> = None;
+            let mut avg_power_w: Option<f64> = None;
+            let mut avg_cadence: Option<f64> = None;
+            let mut total_strokes: Option<u32> = None;
+            let mut swim_stroke: Option<String> = None;
+            let mut num_active_lengths: Option<u32> = None;
             for field in msg.fields() {
                 match field.name() {
                     "total_elapsed_time" => elapsed_sec = value_as_f64(field.value()).unwrap_or(0.0),
                     "total_timer_time" => moving_sec = value_as_f64(field.value()).unwrap_or(0.0),
                     "total_distance" => distance_m = value_as_f64(field.value()).unwrap_or(0.0),
                     "avg_heart_rate" => avg_hr_bpm = value_as_f64(field.value()),
+                    "max_heart_rate" => max_hr_bpm = value_as_f64(field.value()),
+                    "avg_power" => avg_power_w = value_as_f64(field.value()),
+                    "avg_cadence" | "avg_running_cadence" | "avg_swimming_cadence" => {
+                        if avg_cadence.is_none() {
+                            let raw = value_as_f64(field.value());
+                            avg_cadence = if fit_family == SportFamily::Running {
+                                raw.map(|c| c * 2.0)
+                            } else {
+                                raw
+                            };
+                        }
+                    }
+                    "total_strokes" | "total_cycles" => {
+                        if total_strokes.is_none() {
+                            total_strokes =
+                                value_as_f64(field.value()).map(|v| v.max(0.0).round() as u32);
+                        }
+                    }
+                    "swim_stroke" => swim_stroke = parse_swim_stroke_name(field.value()),
+                    "num_active_lengths" => {
+                        num_active_lengths =
+                            value_as_f64(field.value()).map(|v| v.max(0.0).round() as u32);
+                    }
                     _ => {}
                 }
             }
+            let eff_moving = if moving_sec > 0.0 { moving_sec } else { elapsed_sec };
             if elapsed_sec > 0.0 || moving_sec > 0.0 || distance_m > 0.0 {
+                let pace_sec_per_100m =
+                    if fit_family == SportFamily::Swimming && distance_m > 0.0 && eff_moving > 0.0 {
+                        Some(round1_opt(eff_moving / (distance_m / 100.0)))
+                    } else {
+                        None
+                    };
+                let swolf = if fit_family == SportFamily::Swimming {
+                    match (total_strokes, num_active_lengths) {
+                        (Some(st), Some(nl)) if nl > 0 && eff_moving > 0.0 => {
+                            Some(round1_opt((eff_moving + st as f64) / nl as f64))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 laps.push(FitLap {
                     elapsed_sec,
-                    moving_sec: if moving_sec > 0.0 { moving_sec } else { elapsed_sec },
+                    moving_sec: eff_moving,
                     distance_m,
                     avg_hr_bpm,
+                    max_hr_bpm,
+                    avg_power_w,
+                    avg_cadence,
+                    total_strokes,
+                    swim_stroke,
+                    num_active_lengths,
+                    pace_sec_per_100m,
+                    swolf,
                 });
             }
             continue;
@@ -1473,7 +2065,14 @@ pub fn parse_fit_track(
                     }
                 }
                 "heart_rate" => hr = value_as_f64(field.value()),
-                "cadence" => cadence = value_as_f64(field.value()).map(|c| c * 2.0),
+                "cadence" => {
+                    let raw = value_as_f64(field.value());
+                    cadence = if fit_family == SportFamily::Running {
+                        raw.map(|c| c * 2.0)
+                    } else {
+                        raw
+                    };
+                }
                 "enhanced_altitude" | "altitude" => {
                     if altitude.is_none() || field.name() == "enhanced_altitude" {
                         altitude = value_as_f64(field.value());
@@ -1503,15 +2102,33 @@ pub fn parse_fit_track(
             }
         }
 
-        let Some(dist) = distance_m else { continue };
+        let has_sensor_sample = hr.is_some()
+            || power_w.is_some()
+            || cadence.is_some()
+            || speed_mps.is_some();
+        if distance_m.is_none() && !(ts_sec.is_some() && has_sensor_sample) {
+            continue;
+        }
+        let dist = match distance_m {
+            Some(d) => {
+                last_distance_m = d;
+                d
+            }
+            None => last_distance_m,
+        };
         let abs_ts = ts_sec.unwrap_or(points.len() as f64);
         let origin = *base_ts.get_or_insert(abs_ts);
         let rel_ts = (abs_ts - origin).max(0.0);
         let spd = speed_mps.unwrap_or(0.0).max(0.0);
-        let pace = if spd > 0.2 { Some(1000.0 / spd) } else { None };
+        let pace = if spd > 0.2 && fit_family != SportFamily::Swimming {
+            Some(1000.0 / spd)
+        } else {
+            None
+        };
 
         points.push(FitTrackPoint {
             timestamp_sec: rel_ts,
+            time_sec: rel_ts,
             distance_m: dist,
             speed_mps: spd,
             pace_sec_per_km: pace,
@@ -1533,15 +2150,71 @@ pub fn parse_fit_track(
         });
     }
 
+    for len in &mut swim_lengths {
+        let start = len.start_time_sec;
+        let end = start + len.elapsed_sec;
+        let hrs: Vec<f64> = points
+            .iter()
+            .filter(|p| p.timestamp_sec >= start - 0.5 && p.timestamp_sec <= end + 0.5)
+            .filter_map(|p| p.heart_rate_bpm)
+            .collect();
+        if !hrs.is_empty() {
+            len.avg_hr_bpm = Some(round1_opt(hrs.iter().sum::<f64>() / hrs.len() as f64));
+        }
+    }
+
+    let swim_summary = if fit_family == SportFamily::Swimming
+        || !swim_lengths.is_empty()
+        || pool_length_m.is_some()
+    {
+        Some(build_swim_summary(
+            pool_length_m,
+            pool_length_unit,
+            &swim_lengths,
+            &laps,
+            &points,
+            session_distance_m,
+            session_timer_sec,
+            session_elapsed_sec,
+            session_avg_stroke_count,
+            session_swim_stroke.as_deref(),
+            session_avg_hr,
+            session_max_hr,
+        ))
+    } else {
+        None
+    };
+
     let mut analysis = analyze_fit_points(garmin_id, points, config);
-    analysis.compromised_run_audit = CompromisedRunAudit::compute(&laps);
-    analysis.hyrox_dissection = dissect_hyrox_laps(&laps, false);
+    if !matches!(fit_family, SportFamily::Swimming | SportFamily::Cycling) {
+        analysis.compromised_run_audit = CompromisedRunAudit::compute(&laps);
+        analysis.hyrox_dissection = dissect_hyrox_laps(&laps, false);
+    }
+    if fit_family != SportFamily::Running {
+        analysis.decoupling_pct = None;
+        if fit_family == SportFamily::Swimming {
+            analysis.splits.clear();
+        }
+    }
     analysis.temp_source = temp_source.clone();
-    analysis.forensic_telemetry = Some(crate::forensic_extractor::extract_forensic_telemetry_with_source(
-        &analysis.full_points,
-        &laps,
-        &temp_source,
-    ));
+    analysis.fit_sport = fit_sport;
+    analysis.fit_sub_sport = fit_sub_sport;
+    analysis.swim_summary = swim_summary.clone();
+    analysis.swim_lengths = swim_lengths;
+    analysis.session_calories = session_calories;
+    analysis.aerobic_te = aerobic_te;
+    analysis.anaerobic_te = anaerobic_te;
+    analysis.parser_version = 2;
+    analysis.forensic_telemetry = Some(
+        crate::forensic_extractor::extract_forensic_telemetry_sport_aware(
+            &analysis.full_points,
+            &laps,
+            &temp_source,
+            fit_family,
+            swim_summary.as_ref(),
+            config,
+        ),
+    );
     analysis.laps = laps;
     Ok(analysis)
 }
@@ -1905,6 +2578,14 @@ pub fn analyze_fit_points(
                 None
             },
         },
+        fit_sport: None,
+        fit_sub_sport: None,
+        swim_summary: None,
+        swim_lengths: Vec::new(),
+        session_calories: None,
+        aerobic_te: None,
+        anaerobic_te: None,
+        parser_version: 2,
     }
 }
 

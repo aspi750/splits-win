@@ -569,7 +569,8 @@ pub fn reconcile_scale_weights_and_config(
             let dur = a.moving_duration_sec.max(a.duration_sec).max(0.0);
             let end_ep = start_ep + a.duration_sec.max(a.moving_duration_sec).max(0.0).round() as i64;
             let current = a.post_run_context.clone().unwrap_or_default();
-            let paired = scale_matcher::pair_scale_weigh_ins(
+            let paired = scale_matcher::pair_scale_weigh_ins_for_activity(
+                &a.type_key,
                 start_ep,
                 end_ep,
                 dur,
@@ -775,13 +776,40 @@ async fn load_or_fetch_fit_track(
     db: &Database,
     activity_id: i64,
 ) -> Result<Option<FitTrackAnalysis>, String> {
+    let config = store.load_athlete_config().map_err(|e| e.to_string())?.unwrap_or_default();
+    let activity_opt = db.get_activity(activity_id).map_err(|e| e.to_string())?;
+    let sport_family = activity_opt
+        .as_ref()
+        .map(|a| classify_sport_family(&a.type_key))
+        .unwrap_or(SportFamily::Running);
+
     if let Some(mut track) = db.get_fit_track(activity_id).map_err(|e| e.to_string())? {
-        if track.forensic_telemetry.is_none() && !track.full_points.is_empty() {
-            track.forensic_telemetry = Some(forensic_extractor::extract_forensic_telemetry_with_source(
-                &track.full_points,
-                &[],
-                &track.temp_source,
-            ));
+        let needs_v2_upgrade = track.parser_version < 2
+            && (track.full_points.is_empty()
+                || (sport_family == SportFamily::Swimming && track.swim_summary.is_none()));
+        if needs_v2_upgrade {
+            let client = garmin::GarminClient::new(None);
+            if let Ok(bytes) = client.download_fit_bytes(activity_id).await {
+                if let Ok(parsed) = garmin::parse_fit_track(activity_id, &bytes, &config) {
+                    let _ = db.upsert_fit_track(activity_id, &parsed);
+                    let _ = db.set_activity_fit_temp_source(activity_id, &parsed.temp_source);
+                    return Ok(Some(parsed));
+                }
+            }
+        }
+        if track.forensic_telemetry.is_none()
+            && (!track.full_points.is_empty() || track.swim_summary.is_some())
+        {
+            track.forensic_telemetry = Some(
+                forensic_extractor::extract_forensic_telemetry_sport_aware(
+                    &track.full_points,
+                    &track.laps,
+                    &track.temp_source,
+                    sport_family,
+                    track.swim_summary.as_ref(),
+                    &config,
+                ),
+            );
             let _ = db.upsert_fit_track(activity_id, &track);
         }
         let _ = db.set_activity_fit_temp_source(activity_id, &track.temp_source);
@@ -789,7 +817,6 @@ async fn load_or_fetch_fit_track(
     }
 
     // Lazily fetch & decode .fit if Garmin key is available
-    let config = store.load_athlete_config().map_err(|e| e.to_string())?.unwrap_or_default();
     let client = garmin::GarminClient::new(None);
     let track = match client.download_fit_bytes(activity_id).await {
         Ok(bytes) => match garmin::parse_fit_track(activity_id, &bytes, &config) {
@@ -1144,12 +1171,37 @@ fn save_activity_post_run_context(
     } else {
         activity.duration_sec
     };
-    let computed = context.with_computed_sweat(dur);
+    let computed = if is_water_sport(&activity.type_key) {
+        context.without_sweat_metrics()
+    } else {
+        context.with_computed_sweat(dur)
+    };
     db.save_post_run_context(activity_id, &computed)
         .map_err(|e| e.to_string())?;
     db.get_activity(activity_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Activity {activity_id} disappeared"))
+}
+
+#[tauri::command]
+fn get_chat_history(state: State<'_, AppState>) -> Result<Vec<StoredChatMessage>, String> {
+    let db = state.open_db()?;
+    db.list_chat_messages().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_chat_history(
+    state: State<'_, AppState>,
+    messages: Vec<StoredChatMessage>,
+) -> Result<(), String> {
+    let db = state.open_db()?;
+    db.replace_chat_messages(&messages).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn clear_chat_history(state: State<'_, AppState>) -> Result<(), String> {
+    let db = state.open_db()?;
+    db.clear_chat_messages().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2031,6 +2083,9 @@ pub fn run() {
             complete_history_sync_stage,
             build_coach_packet,
             send_coach_message,
+            get_chat_history,
+            save_chat_history,
+            clear_chat_history,
             apply_coach_proposal,
             build_local_profile_proposal,
             generate_starter_coach_files,

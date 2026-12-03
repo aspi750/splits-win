@@ -287,6 +287,90 @@ export interface UserProfile {
   hyrox_config: HyroxConfig;
 }
 
+export type SportFamily =
+  | "running"
+  | "swimming"
+  | "cycling"
+  | "strength_hiit"
+  | "other_cardio";
+
+export type SessionFeel = "smooth" | "strong" | "steady" | "heavy" | "fatigued";
+
+export const SESSION_FEEL_OPTIONS: { id: SessionFeel; label: string }[] = [
+  { id: "smooth", label: "Smooth" },
+  { id: "strong", label: "Strong" },
+  { id: "steady", label: "Steady" },
+  { id: "heavy", label: "Heavy" },
+  { id: "fatigued", label: "Fatigued" },
+];
+
+export function classifySportFamily(typeKey: string | null | undefined): SportFamily {
+  const k = (typeKey ?? "").trim().toLowerCase();
+  if (
+    k.includes("swim") ||
+    k === "open_water" ||
+    k === "pool_swim" ||
+    k === "lap_swimming" ||
+    k === "open_water_swimming"
+  ) {
+    return "swimming";
+  }
+  if (k.includes("cycl") || k.includes("bik") || k.includes("ride")) {
+    return "cycling";
+  }
+  if (k.includes("run") || k.includes("jog") || k === "treadmill" || k === "track") {
+    return "running";
+  }
+  if (
+    k.includes("strength") ||
+    k.includes("hiit") ||
+    k.includes("gym") ||
+    k.includes("crossfit") ||
+    k.includes("functional") ||
+    k.includes("weight") ||
+    k.includes("pilates") ||
+    k.includes("yoga") ||
+    k.includes("mobility") ||
+    k.includes("breathwork") ||
+    k.includes("core")
+  ) {
+    return "strength_hiit";
+  }
+  return "other_cardio";
+}
+
+export function isWaterSport(typeKey: string | null | undefined): boolean {
+  const k = (typeKey ?? "").trim().toLowerCase();
+  return (
+    k.includes("swim") ||
+    k.includes("surf") ||
+    k.includes("paddleboard") ||
+    k.includes("kayak") ||
+    k.includes("canoe") ||
+    k.includes("water") ||
+    k.includes("pool_swim") ||
+    k.includes("open_water") ||
+    k.includes("snorkel") ||
+    k.includes("dive") ||
+    k.includes("kitesurf") ||
+    k.includes("windsurf") ||
+    k.includes("wakeboard") ||
+    k === "sup" ||
+    k.includes("stand_up_paddle")
+  );
+}
+
+export interface ChatMessage {
+  role: "user" | "assistant";
+  text: string;
+  displayText?: string;
+  proposals?: CoachUpdateProposal[];
+  hiddenInUI?: boolean;
+  stageLabel?: string;
+  anchorId?: string;
+  isStage3Audit?: boolean;
+}
+
 export interface OrthopedicCheckIn {
   left_achilles: number;
   lumbar_sciatica: number;
@@ -314,6 +398,9 @@ export interface PostRunContext {
   pre_weigh_in_offset_min?: number | null;
   post_weigh_in_offset_min?: number | null;
   garmin_notes?: string | null;
+  rpe?: number | null;
+  session_feel?: SessionFeel | null;
+  technique_notes?: string | null;
 }
 
 export interface LatestGarminWeight {
@@ -498,6 +585,7 @@ export interface CoachUpdateProposal {
 
 export interface FitTrackPoint {
   timestamp_sec: number;
+  time_sec?: number;
   distance_m: number;
   speed_mps: number;
   pace_sec_per_km: number | null;
@@ -584,6 +672,38 @@ export interface ForensicMicroEvent {
   temp_c: number | null;
 }
 
+export interface HrZoneSeconds {
+  z1_sec: number;
+  z2_sec: number;
+  z3_sec: number;
+  z4_sec: number;
+  z5_sec: number;
+}
+
+export interface SportTelemetrySummary {
+  sport_family: SportFamily;
+  total_duration_sec: number;
+  active_duration_sec?: number | null;
+  rest_duration_sec?: number | null;
+  hr_avg_bpm?: number | null;
+  hr_max_bpm?: number | null;
+  hr_drift_bpm?: number | null;
+  hr_zones?: HrZoneSeconds | null;
+  active_lengths?: number | null;
+  pool_length_m?: number | null;
+  avg_pace_sec_per_100m?: number | null;
+  best_pace_sec_per_100m?: number | null;
+  first_half_pace_sec_per_100m?: number | null;
+  second_half_pace_sec_per_100m?: number | null;
+  pace_drift_sec_per_100m?: number | null;
+  avg_swolf?: number | null;
+  avg_stroke_rate_spm?: number | null;
+  avg_speed_kmh?: number | null;
+  avg_power_w?: number | null;
+  max_power_w?: number | null;
+  avg_cadence?: number | null;
+}
+
 export interface ForensicTelemetryReport {
   sample_count: number;
   hr: MetricDistribution | null;
@@ -612,6 +732,8 @@ export interface ForensicTelemetryReport {
   micro_events: ForensicMicroEvent[];
   temp_source?: string;
   garmin_notes?: string | null;
+  hr_zones?: HrZoneSeconds | null;
+  sport_summary?: SportTelemetrySummary | null;
 }
 
 export interface FitSplit {
@@ -658,15 +780,76 @@ export interface HyroxDissection {
   station_hr_recovery_sec: number | null;
 }
 
+export interface FitLap {
+  elapsed_sec: number;
+  moving_sec: number;
+  distance_m: number;
+  avg_hr_bpm: number | null;
+  max_hr_bpm?: number | null;
+  avg_power_w?: number | null;
+  avg_cadence?: number | null;
+  total_strokes?: number | null;
+  swim_stroke?: string | null;
+  num_active_lengths?: number | null;
+  pace_sec_per_100m?: number | null;
+  swolf?: number | null;
+}
+
+export interface SwimLength {
+  length_index: number;
+  start_time_sec: number;
+  elapsed_sec: number;
+  timer_sec: number;
+  is_active: boolean;
+  distance_m: number;
+  strokes?: number | null;
+  stroke_type?: string | null;
+  avg_cadence_spm?: number | null;
+  pace_sec_per_100m?: number | null;
+  swolf?: number | null;
+  avg_hr_bpm?: number | null;
+}
+
+export interface SwimSummary {
+  pool_length_m?: number | null;
+  pool_length_unit?: string | null;
+  total_lengths: number;
+  active_lengths: number;
+  rest_lengths: number;
+  active_distance_m: number;
+  active_time_sec: number;
+  rest_time_sec: number;
+  avg_pace_sec_per_100m?: number | null;
+  best_pace_sec_per_100m?: number | null;
+  first_half_pace_sec_per_100m?: number | null;
+  second_half_pace_sec_per_100m?: number | null;
+  pace_drift_sec_per_100m?: number | null;
+  avg_swolf?: number | null;
+  avg_strokes_per_length?: number | null;
+  avg_stroke_rate_spm?: number | null;
+  primary_stroke?: string | null;
+  avg_hr_bpm?: number | null;
+  max_hr_bpm?: number | null;
+}
+
 export interface FitTrackAnalysis {
   garmin_id: number;
   chart_points: FitTrackPoint[];
   splits: FitSplit[];
+  laps?: FitLap[];
   hyrox_dissection?: HyroxDissection | null;
   forensic_telemetry?: ForensicTelemetryReport | null;
   temp_source?: string;
   decoupling_pct: number | null;
   audit: FitGuardrailAudit;
+  fit_sport?: string | null;
+  fit_sub_sport?: string | null;
+  swim_summary?: SwimSummary | null;
+  swim_lengths?: SwimLength[];
+  session_calories?: number | null;
+  aerobic_te?: number | null;
+  anaerobic_te?: number | null;
+  parser_version?: number;
 }
 
 export interface FitBaselineProbe {
