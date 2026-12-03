@@ -34,12 +34,21 @@ pub struct AppSettings {
     pub profile_onboarded: bool,
 }
 
+static APP_DATA_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_app_data_dir_override(path: PathBuf) {
+    let _ = APP_DATA_DIR_OVERRIDE.set(path);
+}
+
 pub struct SharedStore {
     root_dir: PathBuf,
 }
 
 impl SharedStore {
     pub fn default_base_dir() -> PathBuf {
+        if let Some(override_dir) = APP_DATA_DIR_OVERRIDE.get() {
+            return override_dir.clone();
+        }
         dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("SplitsCoach")
@@ -531,6 +540,7 @@ impl CredentialStore {
         Self::delete_field_at(path, CredentialField::UIServer)
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn read_legacy_keyring(service: &str, account: &str) -> Option<String> {
         let entry = keyring::Entry::new(service, account).ok()?;
         entry
@@ -540,11 +550,20 @@ impl CredentialStore {
             .filter(|s| !s.is_empty())
     }
 
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn read_legacy_keyring(_service: &str, _account: &str) -> Option<String> {
+        None
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn delete_legacy_keyring(service: &str, account: &str) {
         if let Ok(entry) = keyring::Entry::new(service, account) {
             let _ = entry.delete_credential();
         }
     }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn delete_legacy_keyring(_service: &str, _account: &str) {}
 
     pub fn save_garmin_key(value: &str) -> Result<(), StorageError> {
         let path = Self::default_credentials_path();

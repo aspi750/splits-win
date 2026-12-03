@@ -3,8 +3,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { relaunch } from "@tauri-apps/plugin-process";
-import { check, type Update } from "@tauri-apps/plugin-updater";
+import type { Update } from "@tauri-apps/plugin-updater";
 import {
   Activity,
   AlertTriangle,
@@ -481,6 +480,8 @@ export default function App() {
   const [updateInstalling, setUpdateInstalling] = useState(false);
   const [updateReadyToRestart, setUpdateReadyToRestart] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<{ downloaded: number; total: number | null } | null>(null);
+  const isMobileViewport =
+    typeof navigator !== "undefined" && /Android|iPhone|iPad/i.test(navigator.userAgent);
   const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus | null>(null);
   const [googleClientIdInput, setGoogleClientIdInput] = useState("");
   const [googleClientSecretInput, setGoogleClientSecretInput] = useState("");
@@ -579,11 +580,13 @@ export default function App() {
   }
 
   async function runUpdateCheck(silent: boolean) {
+    if (isMobileViewport) return;
     if (!silent) {
       setUpdateChecking(true);
       setUpdateStatus("Checking…");
     }
     try {
+      const { check } = await import("@tauri-apps/plugin-updater");
       const update = await check();
       if (update) {
         setAvailableUpdate(update);
@@ -600,6 +603,16 @@ export default function App() {
       if (!silent) {
         setUpdateChecking(false);
       }
+    }
+  }
+
+  async function handleRelaunchApp() {
+    if (isMobileViewport) return;
+    try {
+      const { relaunch } = await import("@tauri-apps/plugin-process");
+      await relaunch();
+    } catch (err) {
+      setUpdateStatus(`Restart failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -634,7 +647,9 @@ export default function App() {
   useEffect(() => {
     void reload();
     void getVersion().then(setAppVersion).catch(() => {});
-    void runUpdateCheck(true);
+    if (!isMobileViewport) {
+      void runUpdateCheck(true);
+    }
   }, []);
 
   useEffect(() => {
@@ -1871,7 +1886,7 @@ export default function App() {
               </span>
             </div>
             {updateReadyToRestart ? (
-              <button className="primary" onClick={() => void relaunch()}>
+              <button className="primary" onClick={() => void handleRelaunchApp()}>
                 Restart Now
               </button>
             ) : (
@@ -5039,98 +5054,100 @@ export default function App() {
               );
             })()}
 
-            <div className="card">
-              <div className="card-header">
-                <div>
-                  <h3>App Updates</h3>
-                  <div className="muted">Installed version: v{appVersion}</div>
+            {!isMobileViewport && (
+              <div className="card">
+                <div className="card-header">
+                  <div>
+                    <h3>App Updates</h3>
+                    <div className="muted">Installed version: v{appVersion}</div>
+                  </div>
+                  <button
+                    className="secondary"
+                    style={{ display: "flex", alignItems: "center", gap: 6 }}
+                    disabled={updateChecking || updateInstalling}
+                    onClick={() => void runUpdateCheck(false)}
+                  >
+                    <RefreshCw size={14} />
+                    {updateChecking ? "Checking…" : "Check for Updates"}
+                  </button>
                 </div>
-                <button
-                  className="secondary"
-                  style={{ display: "flex", alignItems: "center", gap: 6 }}
-                  disabled={updateChecking || updateInstalling}
-                  onClick={() => void runUpdateCheck(false)}
-                >
-                  <RefreshCw size={14} />
-                  {updateChecking ? "Checking…" : "Check for Updates"}
-                </button>
-              </div>
-              {updateStatus && (
-                <div className="muted" style={{ marginBottom: 10 }}>
-                  Status: <strong>{updateStatus}</strong>
-                </div>
-              )}
-              {availableUpdate && (
-                <div
-                  style={{
-                    padding: 12,
-                    borderRadius: 8,
-                    border: "1px solid var(--border)",
-                    background: "var(--bg)",
-                  }}
-                >
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
-                    <div>
-                      <strong>Splits Coach v{availableUpdate.version}</strong>
-                      {availableUpdate.body && (
-                        <div className="muted" style={{ fontSize: 12, marginTop: 4, whiteSpace: "pre-wrap" }}>
-                          {availableUpdate.body}
-                        </div>
+                {updateStatus && (
+                  <div className="muted" style={{ marginBottom: 10 }}>
+                    Status: <strong>{updateStatus}</strong>
+                  </div>
+                )}
+                {availableUpdate && (
+                  <div
+                    style={{
+                      padding: 12,
+                      borderRadius: 8,
+                      border: "1px solid var(--border)",
+                      background: "var(--bg)",
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                      <div>
+                        <strong>Splits Coach v{availableUpdate.version}</strong>
+                        {availableUpdate.body && (
+                          <div className="muted" style={{ fontSize: 12, marginTop: 4, whiteSpace: "pre-wrap" }}>
+                            {availableUpdate.body}
+                          </div>
+                        )}
+                      </div>
+                      {updateReadyToRestart ? (
+                        <button className="primary" onClick={() => void handleRelaunchApp()}>
+                          Restart Now
+                        </button>
+                      ) : (
+                        <button
+                          className="primary"
+                          style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}
+                          disabled={updateInstalling}
+                          onClick={() => void handleInstallUpdate()}
+                        >
+                          <Download size={14} />
+                          {updateInstalling ? "Installing…" : "Download & Install"}
+                        </button>
                       )}
                     </div>
-                    {updateReadyToRestart ? (
-                      <button className="primary" onClick={() => void relaunch()}>
-                        Restart Now
-                      </button>
-                    ) : (
-                      <button
-                        className="primary"
-                        style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}
-                        disabled={updateInstalling}
-                        onClick={() => void handleInstallUpdate()}
-                      >
-                        <Download size={14} />
-                        {updateInstalling ? "Installing…" : "Download & Install"}
-                      </button>
-                    )}
-                  </div>
-                  {updateProgress && (
-                    <div style={{ marginTop: 10 }}>
-                      <div
-                        style={{
-                          height: 8,
-                          borderRadius: 999,
-                          background: "var(--border)",
-                          overflow: "hidden",
-                        }}
-                      >
+                    {updateProgress && (
+                      <div style={{ marginTop: 10 }}>
                         <div
                           style={{
-                            height: "100%",
-                            width: `${
-                              updateProgress.total && updateProgress.total > 0
-                                ? Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))
-                                : 100
-                            }%`,
-                            background: "var(--accent)",
-                            transition: "width 120ms ease",
+                            height: 8,
+                            borderRadius: 999,
+                            background: "var(--border)",
+                            overflow: "hidden",
                           }}
-                        />
+                        >
+                          <div
+                            style={{
+                              height: "100%",
+                              width: `${
+                                updateProgress.total && updateProgress.total > 0
+                                  ? Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))
+                                  : 100
+                              }%`,
+                              background: "var(--accent)",
+                              transition: "width 120ms ease",
+                            }}
+                          />
+                        </div>
+                        <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                          {(updateProgress.downloaded / (1024 * 1024)).toFixed(2)} MB
+                          {updateProgress.total
+                            ? ` / ${(updateProgress.total / (1024 * 1024)).toFixed(2)} MB (${Math.min(
+                                100,
+                                Math.round((updateProgress.downloaded / updateProgress.total) * 100)
+                              )}%)`
+                            : ""}
+                        </div>
                       </div>
-                      <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                        {(updateProgress.downloaded / (1024 * 1024)).toFixed(2)} MB
-                        {updateProgress.total
-                          ? ` / ${(updateProgress.total / (1024 * 1024)).toFixed(2)} MB (${Math.min(
-                              100,
-                              Math.round((updateProgress.downloaded / updateProgress.total) * 100)
-                            )}%)`
-                          : ""}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="card" style={{ borderColor: "rgba(224, 108, 117, 0.45)" }}>
               <h3 style={{ color: "var(--red)" }}>Danger Zone · Clean-Slate Reset</h3>
@@ -5214,6 +5231,43 @@ export default function App() {
           </>
         )}
       </main>
+      <nav className="mobile-bottom-nav" aria-label="Mobile Navigation">
+        <button
+          type="button"
+          className={`mobile-nav-btn ${tab === "today" ? "active" : ""}`}
+          onClick={() => setTab("today")}
+        >
+          <Sun size={18} />
+          <span>Today</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-nav-btn ${tab === "activities" ? "active" : ""}`}
+          onClick={() => {
+            setSelectedActivity(null);
+            setTab("activities");
+          }}
+        >
+          <Activity size={18} />
+          <span>Activities</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-nav-btn ${tab === "coach" ? "active" : ""}`}
+          onClick={() => setTab("coach")}
+        >
+          <MessageSquare size={18} />
+          <span>Coach</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-nav-btn ${tab === "settings" ? "active" : ""}`}
+          onClick={() => setTab("settings")}
+        >
+          <Settings size={18} />
+          <span>Settings</span>
+        </button>
+      </nav>
     </div>
   );
 }

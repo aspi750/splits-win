@@ -285,7 +285,7 @@ fn open_auth_browser(auth_url: &str) -> Result<(), String> {
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
 fn open_auth_browser(_auth_url: &str) -> Result<(), String> {
-    Err("Desktop loopback OAuth browser launch is not supported on mobile targets.".to_string())
+    Err("Desktop loopback OAuth is unavailable on mobile; native Android OAuth will be wired in Stage 4.2 Pass 2.".to_string())
 }
 
 async fn wait_for_loopback_code(

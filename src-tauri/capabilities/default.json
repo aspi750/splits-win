@@ -6,9 +6,6 @@
   "permissions": [
     "core:default",
     "dialog:default",
-    "notification:default",
-    "autostart:default",
-    "updater:default",
-    "process:default"
+    "notification:default"
   ]
 }
