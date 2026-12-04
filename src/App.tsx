@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -12,6 +12,7 @@ import {
   Calendar,
   Check,
   ChevronDown,
+  ChevronRight,
   Clipboard,
   Compass,
   Download,
@@ -20,6 +21,7 @@ import {
   FileText,
   Footprints,
   HeartPulse,
+  Menu,
   MessageSquare,
   Moon,
   MoreHorizontal,
@@ -39,6 +41,7 @@ import {
   X,
 } from "lucide-react";
 import { CalendarView } from "./components/CalendarView";
+import { CoachMarkdown } from "./components/CoachMarkdown";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ExpandableChart, closeActiveExpandedChart } from "./components/ExpandableChart";
 import { ExplorerView } from "./components/ExplorerView";
@@ -152,16 +155,14 @@ const ACTIVITY_SPORT_FILTERS: { id: ActivitySportFilter; label: string }[] = [
 ];
 
 const INSIGHTS_TABS: { id: NavTab; label: string }[] = [
-  { id: "calendar", label: "Calendar" },
   { id: "trends", label: "Trends" },
   { id: "sleep", label: "Sleep" },
   { id: "hrv", label: "HRV" },
   { id: "records", label: "Records" },
-  { id: "explorer", label: "Explorer" },
-  { id: "gear", label: "Gear" },
 ];
 
-const INSIGHTS_TAB_SET = new Set<NavTab>(["calendar", "trends", "sleep", "hrv", "records", "explorer", "gear"]);
+const INSIGHTS_TAB_SET = new Set<NavTab>(["trends", "sleep", "hrv", "records"]);
+const UTILITY_TAB_SET = new Set<NavTab>(["gear", "explorer", "settings"]);
 
 function computeLayoutTier(): LayoutTier {
   if (typeof window === "undefined") return "expanded";
@@ -306,131 +307,6 @@ const ISO_WEEKDAY_SHORT: { day: number; label: string }[] = [
   { day: 7, label: "Sun" },
 ];
 
-function renderInlineMarkdown(text: string): ReactNode[] {
-  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
-  return tokens.map((tok, idx) => {
-    if (tok.startsWith("**") && tok.endsWith("**") && tok.length > 4) {
-      return <strong key={idx}>{tok.slice(2, -2)}</strong>;
-    }
-    if (tok.startsWith("`") && tok.endsWith("`") && tok.length > 2) {
-      return <code key={idx}>{tok.slice(1, -1)}</code>;
-    }
-    return tok;
-  });
-}
-
-function MarkdownPreview({ markdown }: { markdown: string }) {
-  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
-  const blocks: ReactNode[] = [];
-  let i = 0;
-
-  while (i < lines.length) {
-    const raw = lines[i];
-    const trimmed = raw.trim();
-
-    if (!trimmed) {
-      i += 1;
-      continue;
-    }
-
-    if (trimmed.startsWith("### ")) {
-      blocks.push(<h3 key={i}>{renderInlineMarkdown(trimmed.slice(4))}</h3>);
-      i += 1;
-      continue;
-    }
-    if (trimmed.startsWith("## ")) {
-      blocks.push(<h2 key={i}>{renderInlineMarkdown(trimmed.slice(3))}</h2>);
-      i += 1;
-      continue;
-    }
-    if (trimmed.startsWith("# ")) {
-      blocks.push(<h1 key={i}>{renderInlineMarkdown(trimmed.slice(2))}</h1>);
-      i += 1;
-      continue;
-    }
-
-    if (trimmed.startsWith("> ")) {
-      const quoteLines: string[] = [];
-      while (i < lines.length && lines[i].trim().startsWith("> ")) {
-        quoteLines.push(lines[i].trim().slice(2));
-        i += 1;
-      }
-      blocks.push(
-        <blockquote key={`q-${i}`}>
-          {quoteLines.map((ql, qi) => (
-            <p key={qi}>{renderInlineMarkdown(ql)}</p>
-          ))}
-        </blockquote>
-      );
-      continue;
-    }
-
-    if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
-      const items: string[] = [];
-      while (i < lines.length && (lines[i].trim().startsWith("- ") || lines[i].trim().startsWith("* "))) {
-        items.push(lines[i].trim().slice(2));
-        i += 1;
-      }
-      blocks.push(
-        <ul key={`ul-${i}`}>
-          {items.map((it, ii) => (
-            <li key={ii}>{renderInlineMarkdown(it)}</li>
-          ))}
-        </ul>
-      );
-      continue;
-    }
-
-    if (trimmed.startsWith("|")) {
-      const tableLines: string[] = [];
-      while (i < lines.length && lines[i].trim().startsWith("|")) {
-        tableLines.push(lines[i].trim());
-        i += 1;
-      }
-      const parseRow = (row: string) =>
-        row
-          .replace(/^\|/, "")
-          .replace(/\|$/, "")
-          .split("|")
-          .map((c) => c.trim());
-      const rows = tableLines
-        .filter((r) => !/^\|?[\s:-]+(\|[\s:-]+)+\|?$/.test(r))
-        .map(parseRow);
-      if (rows.length > 0) {
-        const [header, ...body] = rows;
-        blocks.push(
-          <div key={`tbl-${i}`} className="md-table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  {header.map((cell, ci) => (
-                    <th key={ci}>{renderInlineMarkdown(cell)}</th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {body.map((row, ri) => (
-                  <tr key={ri}>
-                    {row.map((cell, ci) => (
-                      <td key={ci}>{renderInlineMarkdown(cell)}</td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        );
-        continue;
-      }
-    }
-
-    blocks.push(<p key={i}>{renderInlineMarkdown(trimmed)}</p>);
-    i += 1;
-  }
-
-  return <div className="md-preview">{blocks}</div>;
-}
-
 function formatPace(secPerKm: number | null | undefined): string {
   if (!secPerKm || !Number.isFinite(secPerKm) || secPerKm <= 0) return "–";
   const total = Math.round(secPerKm);
@@ -526,6 +402,8 @@ export default function App() {
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [onboardingKey, setOnboardingKey] = useState(0);
   const [showToolsMenu, setShowToolsMenu] = useState(false);
+  const [showUtilityMenu, setShowUtilityMenu] = useState(false);
+  const gearFetchEpochRef = useRef<number | null>(null);
   const [justCompletedGuidedSetup, setJustCompletedGuidedSetup] = useState(false);
   const [ledgerNotice, setLedgerNotice] = useState<string | null>(null);
   const [paceFloorInput, setPaceFloorInput] = useState("");
@@ -807,6 +685,21 @@ export default function App() {
       window.removeEventListener("resize", updateTier);
     };
   }, []);
+
+  useEffect(() => {
+    if (!showUtilityMenu) return;
+    if (layoutTier !== "compact") {
+      setShowUtilityMenu(false);
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setShowUtilityMenu(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showUtilityMenu, layoutTier]);
 
   useEffect(() => {
     if (INSIGHTS_TAB_SET.has(tab)) {
@@ -1124,24 +1017,38 @@ export default function App() {
   }, [isOnboarded, tab, syncEpoch]);
 
   useEffect(() => {
-    if (!isOnboarded || tab !== "gear") return;
+    if (!isOnboarded) return;
+    const isGearTab = tab === "gear";
+    const needsCompactBadgeFetch =
+      layoutTier === "compact" && gearFetchEpochRef.current !== syncEpoch;
+    if (!isGearTab && !needsCompactBadgeFetch) return;
     let cancelled = false;
-    setGearLoading(true);
-    setGearError(null);
+    if (isGearTab) {
+      setGearLoading(true);
+      setGearError(null);
+    }
     void invoke<GearForensicsSnapshot>("get_gear_forensics", { includeRetired: true })
       .then((res) => {
-        if (!cancelled) setGearData(res);
+        if (!cancelled) {
+          gearFetchEpochRef.current = syncEpoch;
+          setGearData(res);
+        }
       })
       .catch((err) => {
-        if (!cancelled) setGearError(err instanceof Error ? err.message : String(err));
+        if (!cancelled) {
+          gearFetchEpochRef.current = syncEpoch;
+          if (isGearTab) {
+            setGearError(err instanceof Error ? err.message : String(err));
+          }
+        }
       })
       .finally(() => {
-        if (!cancelled) setGearLoading(false);
+        if (!cancelled && isGearTab) setGearLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [isOnboarded, tab, syncEpoch]);
+  }, [isOnboarded, tab, syncEpoch, layoutTier]);
 
   async function handleFullHistoryBackfill() {
     if (backfillBusy) return;
@@ -1440,6 +1347,10 @@ export default function App() {
     showOnboarding || state.user_profile?.onboarding_completed === false;
 
   handleBackRef.current = () => {
+    if (showUtilityMenu) {
+      setShowUtilityMenu(false);
+      return "consumed";
+    }
     if (closeActiveExpandedChart()) return "consumed";
     if (showToolsMenu) {
       setShowToolsMenu(false);
@@ -2358,6 +2269,9 @@ export default function App() {
     { id: "plan_approval", label: "4. Plan Approval" },
   ];
   const currentStageIdx = stageSteps.findIndex((s) => s.id === firstUseStage);
+  const gearPendingNamingCount = (gearData?.shoes ?? []).filter((s) => s.is_pending_naming).length;
+  const gearAlertCount = gearData?.active_alert_count ?? 0;
+  const hasGearBadge = gearAlertCount > 0 || gearPendingNamingCount > 0;
 
   return (
     <div
@@ -2485,6 +2399,29 @@ export default function App() {
           )}
         </div>
       </aside>
+
+      {layoutTier === "compact" && tab !== "coach" && (
+        <header className="compact-top-bar">
+          <div className="compact-top-brand">
+            <span>Splits Coach</span>
+            {UTILITY_TAB_SET.has(tab) && (
+              <span className="pill accent compact-top-utility-pill">
+                {tab === "gear" ? "Gear" : tab === "explorer" ? "Explorer" : "Settings"}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            className={`secondary compact-menu-btn ${UTILITY_TAB_SET.has(tab) ? "active" : ""}`}
+            aria-label="Open Utility Menu"
+            aria-expanded={showUtilityMenu}
+            onClick={() => setShowUtilityMenu((v) => !v)}
+          >
+            <Menu size={18} />
+            {hasGearBadge && <span className="utility-menu-dot" aria-hidden="true" />}
+          </button>
+        </header>
+      )}
 
       <main className={`main ${tab === "coach" && layoutTier !== "expanded" ? "main-coach-shell" : ""}`}>
         {layoutTier === "compact" && INSIGHTS_TAB_SET.has(tab) && (
@@ -2680,8 +2617,21 @@ export default function App() {
                       {r.prescription_summary.duration_mins > 0
                         ? ` (${r.prescription_summary.duration_mins} min)`
                         : ""}{" "}
-                      · HR ceiling <strong>{r.prescription_summary.hr_ceiling_bpm} bpm</strong> ·{" "}
-                      {r.prescription_summary.shoe_platform}
+                      · HR ceiling <strong>{r.prescription_summary.hr_ceiling_bpm} bpm</strong>
+                      {r.prescription_summary.shoe_platform && (
+                        <>
+                          {" · "}
+                          <button
+                            type="button"
+                            className="readiness-shoe-link"
+                            onClick={() => setTab("gear")}
+                            title="Open Gear"
+                          >
+                            <Footprints size={13} aria-hidden="true" />
+                            <span>{r.prescription_summary.shoe_platform}</span>
+                          </button>
+                        </>
+                      )}
                     </span>
                   </div>
 
@@ -2731,29 +2681,6 @@ export default function App() {
                       </div>
                     );
                   })()}
-
-                  {(r.shoe_eligibility.eligible_run_shoes.length > 0 ||
-                    r.shoe_eligibility.gated_shoes.length > 0 ||
-                    r.shoe_eligibility.blocked_shoes.length > 0) && (
-                    <div className="footwear-row">
-                      <span className="muted" style={{ fontSize: 12 }}>Footwear:</span>
-                      {r.shoe_eligibility.eligible_run_shoes.map((shoe) => (
-                        <span key={`el-${shoe}`} className="shoe-chip eligible">
-                          {shoe}
-                        </span>
-                      ))}
-                      {r.shoe_eligibility.gated_shoes.map((shoe) => (
-                        <span key={`gt-${shoe}`} className="shoe-chip">
-                          {shoe} (gated)
-                        </span>
-                      ))}
-                      {r.shoe_eligibility.blocked_shoes.map((shoe) => (
-                        <span key={`bl-${shoe}`} className="shoe-chip blocked">
-                          {shoe} (blocked)
-                        </span>
-                      ))}
-                    </div>
-                  )}
                 </div>
               ) : (
                 <div className="muted">
@@ -3527,53 +3454,6 @@ export default function App() {
           </ErrorBoundary>
         )}
 
-        {tab === "gear" && (
-          <ErrorBoundary>
-            <GearView
-              snapshot={gearData}
-              activities={analyticsData?.activities ?? state.activities}
-              loading={gearLoading}
-              error={gearError}
-              onUpdateGear={async (args) => {
-                const updated = await invoke<GearForensicsSnapshot>("update_gear_item", {
-                  id: args.id,
-                  name: args.name ?? null,
-                  status: args.status ?? null,
-                  initialKm: args.initial_km ?? null,
-                  retirementThresholdKm: args.retirement_threshold_km ?? null,
-                  gateReason: args.gate_reason ?? null,
-                });
-                setGearData(updated);
-                await reload();
-              }}
-              onAddManualGear={async (args) => {
-                const updated = await invoke<GearForensicsSnapshot>("add_manual_gear_item", {
-                  name: args.name,
-                  status: args.status ?? null,
-                  initialKm: args.initial_km ?? null,
-                  retirementThresholdKm: args.retirement_threshold_km ?? null,
-                  gateReason: args.gate_reason ?? null,
-                });
-                setGearData(updated);
-                await reload();
-              }}
-              onNamePendingGear={async (args) => {
-                const updated = await invoke<GearForensicsSnapshot>("name_pending_gear_item", {
-                  uuid: args.uuid,
-                  name: args.name,
-                  status: args.status,
-                  initialKm: args.initial_km ?? null,
-                  retirementThresholdKm: args.retirement_threshold_km ?? null,
-                  gateReason: args.gate_reason ?? null,
-                });
-                setGearData(updated);
-                await reload();
-              }}
-              onOpenRecords={() => setTab("records")}
-            />
-          </ErrorBoundary>
-        )}
-
         {tab === "explorer" && (
           <ErrorBoundary>
             <ExplorerView
@@ -4137,6 +4017,23 @@ export default function App() {
                         </div>
                       )}
                     </div>
+                    {layoutTier === "compact" && (
+                      <button
+                        type="button"
+                        className={`secondary coach-icon-btn compact-menu-btn ${UTILITY_TAB_SET.has(tab) ? "active" : ""}`}
+                        aria-label="Open Utility Menu"
+                        aria-expanded={showUtilityMenu}
+                        title="More (Gear, Explorer, Settings)"
+                        onClick={() => {
+                          setShowModelPopover(false);
+                          setShowToolsMenu(false);
+                          setShowUtilityMenu((v) => !v);
+                        }}
+                      >
+                        <Menu size={17} />
+                        {hasGearBadge && <span className="utility-menu-dot" aria-hidden="true" />}
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>
@@ -4337,7 +4234,7 @@ export default function App() {
                         <strong>Stage 4 · Confirm Block Structure &amp; Approve Training Plan</strong>
                         {firstUseState.history_summary_markdown && (
                           <div style={{ marginTop: 8, marginBottom: 10 }}>
-                            <MarkdownPreview markdown={firstUseState.history_summary_markdown} />
+                            <CoachMarkdown content={firstUseState.history_summary_markdown} />
                           </div>
                         )}
                         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -4485,14 +4382,14 @@ export default function App() {
                           </div>
                         ) : (
                           <div key={i} id={m.anchorId} className={`bubble ${m.role}`}>
-                            {(m.isStage3Audit || m.anchorId === "stage-4-setup-complete") && m.text ? (
-                              <MarkdownPreview markdown={m.text} />
+                            {m.role === "assistant" ? (
+                              m.text ? (
+                                <CoachMarkdown content={m.text} />
+                              ) : (
+                                <div className="muted">{busy ? "Thinking…" : ""}</div>
+                              )
                             ) : (
-                              <div>
-                                {m.role === "user"
-                                  ? (m.displayText ?? m.text)
-                                  : m.text || (busy ? "Thinking…" : "")}
-                              </div>
+                              <div>{m.displayText ?? m.text}</div>
                             )}
                             {m.isStage3Audit && firstUseStage !== "active" && (
                               <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
@@ -4572,7 +4469,7 @@ export default function App() {
                                       Expires: {p.expires_on}
                                     </div>
                                   )}
-                                  <MarkdownPreview markdown={p.updated_section_markdown || p.diff_preview} />
+                                  <CoachMarkdown content={p.updated_section_markdown || p.diff_preview} />
                                   <div className="proposal-footer">
                                     {layoutTier === "compact" ? (
                                       <div className="proposal-footer-stacked">
@@ -6729,6 +6626,14 @@ export default function App() {
         </button>
         <button
           type="button"
+          className={`mobile-nav-btn ${tab === "calendar" ? "active" : ""}`}
+          onClick={() => setTab("calendar")}
+        >
+          <Calendar size={18} />
+          <span>Calendar</span>
+        </button>
+        <button
+          type="button"
           className={`mobile-nav-btn ${tab === "activities" ? "active" : ""}`}
           onClick={() => {
             setSelectedActivity(null);
@@ -6754,15 +6659,101 @@ export default function App() {
           <MessageSquare size={18} />
           <span>Coach</span>
         </button>
-        <button
-          type="button"
-          className={`mobile-nav-btn ${tab === "settings" ? "active" : ""}`}
-          onClick={() => setTab("settings")}
-        >
-          <Settings size={18} />
-          <span>Settings</span>
-        </button>
       </nav>
+      {layoutTier === "compact" && showUtilityMenu && (
+        <div
+          className="utility-sheet-backdrop"
+          onClick={() => setShowUtilityMenu(false)}
+        >
+          <div
+            className="utility-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Utility Menu"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="utility-sheet-handle" aria-hidden="true" />
+            <div className="utility-sheet-header">
+              <strong>More</strong>
+              <button
+                type="button"
+                className="secondary utility-sheet-close"
+                aria-label="Close Utility Menu"
+                onClick={() => setShowUtilityMenu(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="utility-sheet-list">
+              <button
+                type="button"
+                className={`utility-sheet-item ${tab === "gear" ? "active" : ""}`}
+                onClick={() => {
+                  setSelectedActivity(null);
+                  setTab("gear");
+                  setShowUtilityMenu(false);
+                }}
+              >
+                <span className="utility-sheet-icon">
+                  <Footprints size={18} />
+                </span>
+                <span className="utility-sheet-copy">
+                  <span className="utility-sheet-label-row">
+                    <strong>Gear</strong>
+                    {gearPendingNamingCount > 0 ? (
+                      <span className="utility-sheet-badge amber">
+                        {gearPendingNamingCount} pending
+                      </span>
+                    ) : gearAlertCount > 0 ? (
+                      <span className="utility-sheet-badge red">
+                        {gearAlertCount} {gearAlertCount === 1 ? "alert" : "alerts"}
+                      </span>
+                    ) : null}
+                  </span>
+                  <span className="utility-sheet-sub">Shoes, mileage &amp; wear alerts</span>
+                </span>
+                <ChevronRight size={16} className="utility-sheet-chevron" />
+              </button>
+              <button
+                type="button"
+                className={`utility-sheet-item ${tab === "explorer" ? "active" : ""}`}
+                onClick={() => {
+                  setSelectedActivity(null);
+                  setTab("explorer");
+                  setShowUtilityMenu(false);
+                }}
+              >
+                <span className="utility-sheet-icon">
+                  <Compass size={18} />
+                </span>
+                <span className="utility-sheet-copy">
+                  <strong>Explorer</strong>
+                  <span className="utility-sheet-sub">Activity heatmaps &amp; territory</span>
+                </span>
+                <ChevronRight size={16} className="utility-sheet-chevron" />
+              </button>
+              <button
+                type="button"
+                className={`utility-sheet-item ${tab === "settings" ? "active" : ""}`}
+                onClick={() => {
+                  setSelectedActivity(null);
+                  setTab("settings");
+                  setShowUtilityMenu(false);
+                }}
+              >
+                <span className="utility-sheet-icon">
+                  <Settings size={18} />
+                </span>
+                <span className="utility-sheet-copy">
+                  <strong>Settings</strong>
+                  <span className="utility-sheet-sub">Sync, API keys &amp; preferences</span>
+                </span>
+                <ChevronRight size={16} className="utility-sheet-chevron" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
