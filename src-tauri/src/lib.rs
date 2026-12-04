@@ -9,6 +9,7 @@ pub mod readiness;
 pub mod scheduler;
 pub mod storage;
 pub mod trends;
+pub mod workout_export;
 
 use chrono::{Local, Utc};
 use models::*;
@@ -1513,6 +1514,331 @@ fn save_plan_envelope(
     }))
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+struct WorkoutExportPayload {
+    filename: String,
+    mime_type: String,
+    content_base64: String,
+    saved_path: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct CalendarOutcomeEntry {
+    session_id: String,
+    date: String,
+    outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct CalendarDataPayload {
+    plan: Option<PlanFile>,
+    outcomes: Vec<CalendarOutcomeEntry>,
+    today_adapted_target: Option<AuthoritativeTarget>,
+    eligible_shoes: Vec<String>,
+    daily_load: Vec<trends::DailyLoadPoint>,
+    activities: Vec<ActivityRecord>,
+}
+
+fn load_calendar_outcomes(store: &SharedStore) -> Vec<CalendarOutcomeEntry> {
+    let Ok(Some(val)) = store.read_json::<serde_json::Value>("outcomes.json") else {
+        return Vec::new();
+    };
+    val.get("entries")
+        .and_then(|e| e.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let session_id = item.get("session_id")?.as_str()?.to_string();
+                    let date = item.get("date")?.as_str()?.to_string();
+                    let outcome = item.get("outcome")?.as_str()?.to_string();
+                    let reason = item
+                        .get("reason")
+                        .and_then(|r| r.as_str())
+                        .map(str::to_string);
+                    Some(CalendarOutcomeEntry {
+                        session_id,
+                        date,
+                        outcome,
+                        reason,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn load_eligible_shoe_names(store: &SharedStore) -> Vec<String> {
+    let Ok(Some(inv)) = store.read_json::<GearInventoryFile>("gear_inventory.json") else {
+        return Vec::new();
+    };
+    let mut shoes: Vec<String> = inv
+        .items
+        .values()
+        .filter(|item| item.canonical_status() == "eligible")
+        .map(|item| item.display_name())
+        .filter(|name| !name.is_empty())
+        .collect();
+    shoes.sort();
+    shoes
+}
+
+#[tauri::command]
+fn get_calendar_data(state: State<'_, AppState>) -> Result<CalendarDataPayload, String> {
+    let store = state.load_store()?;
+    let db = state.open_db()?;
+    let now = Utc::now();
+    let today_str = Local::now().format("%Y-%m-%d").to_string();
+    let config = store.load_athlete_config().map_err(|e| e.to_string())?.unwrap_or_default();
+    let plan = store
+        .load_plan_with_auto_rollover(&today_str, &now.to_rfc3339())
+        .map_err(|e| e.to_string())?;
+    let outcomes = load_calendar_outcomes(&store);
+    let today_adapted_target: Option<AuthoritativeTarget> =
+        store.read_json("today_adapted_target.json").ok().flatten();
+    let eligible_shoes = load_eligible_shoe_names(&store);
+
+    let activities = db.list_activities(500).map_err(|e| e.to_string())?;
+    let days = db.list_days(365).map_err(|e| e.to_string())?;
+    let user_profile = db.get_user_profile().ok();
+    let fit_cache = db.load_fit_efficiency_cache().unwrap_or_default();
+    let is_female = trends::infer_is_female(&config, user_profile.as_ref());
+    let trend_snap = trends::compute_fitness_and_efficiency_trends(
+        &activities,
+        &days,
+        &config,
+        &fit_cache,
+        is_female,
+        180,
+        Local::now().date_naive(),
+    );
+
+    Ok(CalendarDataPayload {
+        plan,
+        outcomes,
+        today_adapted_target,
+        eligible_shoes,
+        daily_load: trend_snap.daily_load,
+        activities,
+    })
+}
+
+fn recompute_readiness_after_plan_mutation(
+    store: &SharedStore,
+    db: &Database,
+    plan: &PlanFile,
+) -> Result<(ReadinessState, AuthoritativeTarget), String> {
+    let config = store.load_athlete_config().map_err(|e| e.to_string())?.unwrap_or_default();
+    let activities = db.list_activities(200).map_err(|e| e.to_string())?;
+    let days = db.list_days(60).map_err(|e| e.to_string())?;
+    let gear: Option<GearInventoryFile> =
+        store.read_json("gear_inventory.json").map_err(|e| e.to_string())?;
+
+    let output = ReadinessEngine::evaluate(ReadinessInput {
+        now: Utc::now(),
+        athlete_config: &config,
+        activities: &activities,
+        days: &days,
+        plan: Some(plan),
+        gear_inventory: gear.as_ref(),
+    });
+    output.persist(store.root()).map_err(|e| e.to_string())?;
+    spawn_cloud_sync_if_connected(store.root().to_path_buf());
+    Ok((output.readiness_state, output.authoritative_target))
+}
+
+#[tauri::command]
+fn reschedule_plan_session(
+    state: State<'_, AppState>,
+    session_id: String,
+    new_date: String,
+    expected_revision: Option<i32>,
+) -> Result<serde_json::Value, String> {
+    let store = state.load_store()?;
+    let db = state.open_db()?;
+    let saved = store
+        .reschedule_plan_session(&session_id, &new_date, expected_revision, "splits-win")
+        .map_err(|e| e.to_string())?;
+    let (readiness_state, today_adapted_target) =
+        recompute_readiness_after_plan_mutation(&store, &db, &saved)?;
+    Ok(serde_json::json!({
+        "plan": saved,
+        "readiness_state": readiness_state,
+        "today_adapted_target": today_adapted_target,
+    }))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn update_plan_session(
+    state: State<'_, AppState>,
+    session_id: String,
+    title: Option<String>,
+    session_type: Option<String>,
+    distance_km: Option<Vec<f64>>,
+    duration_min: Option<Vec<f64>>,
+    hr_cap_bpm: Option<i32>,
+    notes: Option<String>,
+    expected_revision: Option<i32>,
+) -> Result<serde_json::Value, String> {
+    let store = state.load_store()?;
+    let db = state.open_db()?;
+    let parsed_type = match session_type.as_deref() {
+        Some(raw) => Some(
+            RunTypology::from_str_lossy(raw)
+                .ok_or_else(|| format!("Unsupported session typology '{raw}'."))?,
+        ),
+        None => None,
+    };
+    let saved = store
+        .update_plan_session(
+            &session_id,
+            title.map(Some),
+            parsed_type,
+            distance_km,
+            duration_min,
+            hr_cap_bpm,
+            notes.map(Some),
+            expected_revision,
+            "splits-win",
+        )
+        .map_err(|e| e.to_string())?;
+    let (readiness_state, today_adapted_target) =
+        recompute_readiness_after_plan_mutation(&store, &db, &saved)?;
+    Ok(serde_json::json!({
+        "plan": saved,
+        "readiness_state": readiness_state,
+        "today_adapted_target": today_adapted_target,
+    }))
+}
+
+fn finalize_workout_export(
+    filename: String,
+    mime_type: &str,
+    bytes: &[u8],
+    target_path: Option<String>,
+    allowed_ext: &[&str],
+) -> Result<WorkoutExportPayload, String> {
+    let saved_path = if let Some(raw_path) = target_path.filter(|p| !p.trim().is_empty()) {
+        let validated = validate_path_extension(&raw_path, allowed_ext)?;
+        SharedStore::atomic_write_bytes(&validated, bytes).map_err(|e| e.to_string())?;
+        Some(validated.display().to_string())
+    } else {
+        None
+    };
+
+    Ok(WorkoutExportPayload {
+        filename,
+        mime_type: mime_type.to_string(),
+        content_base64: coach::base64_encode(bytes),
+        saved_path,
+    })
+}
+
+#[tauri::command]
+fn export_session_ics(
+    state: State<'_, AppState>,
+    session_id: String,
+    target_path: Option<String>,
+) -> Result<WorkoutExportPayload, String> {
+    let store = state.load_store()?;
+    let config = store.load_athlete_config().map_err(|e| e.to_string())?;
+    let gear: Option<GearInventoryFile> =
+        store.read_json("gear_inventory.json").map_err(|e| e.to_string())?;
+    let plan = store
+        .read_json::<PlanFile>("plan.json")
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "No active plan.json found.".to_string())?;
+    let session = plan
+        .sessions
+        .iter()
+        .find(|s| s.id == session_id)
+        .ok_or_else(|| format!("Session '{session_id}' not found in plan.json."))?;
+
+    let ics = workout_export::export_session_ics(
+        session,
+        config.as_ref(),
+        gear.as_ref(),
+        Utc::now(),
+    );
+    let filename = workout_export::ics_filename(session);
+    finalize_workout_export(
+        filename,
+        "text/calendar; charset=utf-8",
+        ics.as_bytes(),
+        target_path,
+        &["ics"],
+    )
+}
+
+#[tauri::command]
+fn export_plan_ics(
+    state: State<'_, AppState>,
+    target_path: Option<String>,
+) -> Result<WorkoutExportPayload, String> {
+    let store = state.load_store()?;
+    let config = store.load_athlete_config().map_err(|e| e.to_string())?;
+    let gear: Option<GearInventoryFile> =
+        store.read_json("gear_inventory.json").map_err(|e| e.to_string())?;
+    let plan = store
+        .read_json::<PlanFile>("plan.json")
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "No active plan.json found.".to_string())?;
+
+    let ics = workout_export::export_plan_ics(
+        &plan,
+        config.as_ref(),
+        gear.as_ref(),
+        Utc::now(),
+    );
+    let today_str = Local::now().format("%Y-%m-%d").to_string();
+    let filename = workout_export::plan_ics_filename(&plan, &today_str);
+    finalize_workout_export(
+        filename,
+        "text/calendar; charset=utf-8",
+        ics.as_bytes(),
+        target_path,
+        &["ics"],
+    )
+}
+
+#[tauri::command]
+fn export_session_fit(
+    state: State<'_, AppState>,
+    session_id: String,
+    target_path: Option<String>,
+) -> Result<WorkoutExportPayload, String> {
+    let store = state.load_store()?;
+    let db = state.open_db()?;
+    let config = store.load_athlete_config().map_err(|e| e.to_string())?;
+    let user_profile = db.get_user_profile().ok();
+    let plan = store
+        .read_json::<PlanFile>("plan.json")
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "No active plan.json found.".to_string())?;
+    let session = plan
+        .sessions
+        .iter()
+        .find(|s| s.id == session_id)
+        .ok_or_else(|| format!("Session '{session_id}' not found in plan.json."))?;
+
+    let bytes = workout_export::export_session_fit(
+        session,
+        config.as_ref(),
+        user_profile.as_ref().map(|p| &p.runner_config),
+        Utc::now(),
+    );
+    let filename = workout_export::fit_filename(session);
+    finalize_workout_export(
+        filename,
+        "application/octet-stream",
+        &bytes,
+        target_path,
+        &["fit"],
+    )
+}
+
 #[tauri::command]
 async fn refresh_today_body_battery(state: State<'_, AppState>) -> Result<Option<DayRecord>, String> {
     if CredentialStore::read_garmin_key().is_none() {
@@ -2650,6 +2976,12 @@ pub fn run() {
             refresh_today_body_battery,
             get_plan_file,
             save_plan_envelope,
+            get_calendar_data,
+            reschedule_plan_session,
+            update_plan_session,
+            export_session_ics,
+            export_plan_ics,
+            export_session_fit,
             set_theme_mode,
             get_cloud_sync_status,
             save_google_drive_client_config,

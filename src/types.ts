@@ -503,6 +503,21 @@ export interface PlanEnvelope {
   walk_hr_cap_bpm: number | null;
 }
 
+export interface PlanSession {
+  id: string;
+  date: string;
+  type: string;
+  target: { duration_min: number[]; distance_km: number[] };
+  hr_cap_bpm: number;
+  shoe_constraints: string[];
+  alternatives: string[];
+  modality?: string | null;
+  purpose?: string | null;
+  rpe_cap?: number | null;
+  title?: string | null;
+  notes?: string | null;
+}
+
 export interface PlanFile {
   version: number;
   revision: number;
@@ -511,18 +526,7 @@ export interface PlanFile {
   covers: { from: string; to: string };
   status: string;
   envelope: PlanEnvelope;
-  sessions: Array<{
-    id: string;
-    date: string;
-    type: string;
-    target: { duration_min: number[]; distance_km: number[] };
-    hr_cap_bpm: number;
-    shoe_constraints: string[];
-    alternatives: string[];
-    modality?: string | null;
-    purpose?: string | null;
-    rpe_cap?: number | null;
-  }>;
+  sessions: PlanSession[];
 }
 
 export interface BootstrapState {
@@ -1251,6 +1255,44 @@ export interface GearForensicsSnapshot {
   active_alert_count: number;
   indexed_fit_count: number;
   gear_sync_unavailable_reason?: string | null;
+}
+
+export interface WorkoutExportPayload {
+  filename: string;
+  mime_type: string;
+  content_base64: string;
+  saved_path?: string | null;
+}
+
+export interface CalendarOutcomeEntry {
+  session_id: string;
+  date: string;
+  outcome: string;
+  reason?: string | null;
+}
+
+export interface AuthoritativeTarget {
+  evaluation_date: string;
+  day_of_week?: string;
+  overall_readiness_summary?: string;
+  prescription?: {
+    decision?: string;
+    prescribed_title?: string;
+    distance_km?: number;
+    duration_mins?: number;
+    hr_ceiling_bpm?: number;
+    shoe_platform?: string;
+    status_badge?: string;
+  } | null;
+}
+
+export interface CalendarDataPayload {
+  plan: PlanFile | null;
+  outcomes: CalendarOutcomeEntry[];
+  today_adapted_target: AuthoritativeTarget | null;
+  eligible_shoes: string[];
+  daily_load: DailyLoadPoint[];
+  activities: ActivityRecord[];
 }
 
 export function isHyroxDisciplineEnabled(

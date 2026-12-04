@@ -4081,6 +4081,8 @@ fn test_deterministic_plan_auto_rollover_and_shoe_parity() {
                 modality: None,
                 purpose: None,
                 rpe_cap: None,
+                title: None,
+                notes: None,
             },
             PlanSession {
                 id: "2026-11-21-rw-4".to_string(),
@@ -4096,6 +4098,8 @@ fn test_deterministic_plan_auto_rollover_and_shoe_parity() {
                 modality: None,
                 purpose: None,
                 rpe_cap: None,
+                title: None,
+                notes: None,
             },
         ],
     };
@@ -4259,6 +4263,8 @@ fn test_deterministic_plan_auto_rollover_and_shoe_parity() {
             modality: None,
             purpose: None,
             rpe_cap: None,
+            title: None,
+            notes: None,
         }],
     };
 
@@ -4380,6 +4386,8 @@ fn test_prescription_distance_clamped_to_today_max_and_scales_duration() {
                     modality: None,
                     purpose: None,
                     rpe_cap: None,
+                    title: None,
+                    notes: None,
                 }]
             })
             .unwrap_or_default(),
@@ -5343,6 +5351,8 @@ fn seed_take_test_store(dir: &std::path::Path, now: chrono::DateTime<Utc>) -> (S
             modality: None,
             purpose: None,
             rpe_cap: None,
+            title: None,
+            notes: None,
         }],
     };
     store.write_json_atomic("plan.json", &plan).unwrap();
@@ -7054,3 +7064,436 @@ fn test_real_25267652009_pool_swim_fit_if_present() {
     assert_eq!(zones.z5_sec, 0.0);
     println!("25267652009.fit HR zones (total={total:.1}s): {zones:?}");
 }
+
+#[test]
+fn v0_3_0_c_fit_workout_encoder_header_crcs_intervals_and_fallback() {
+    use splits_win_lib::workout_export::*;
+
+    let mut cfg = AthleteConfig::default();
+    cfg.specs.display_name = "Elena".to_string();
+    cfg.specs.max_hr = Some(190);
+    cfg.specs.vt1_ceiling_bpm = Some(148);
+    cfg.specs.timezone_identifier = "Europe/Madrid".to_string();
+    cfg.medical.enforce_easy_hr_ceiling = true;
+    cfg.medical.easy_hr_ceiling_bpm = Some(148);
+    cfg.medical.enforce_pace_floor = true;
+    cfg.medical.min_pace_sec_per_km = Some(390);
+
+    let session = PlanSession {
+        id: "2026-12-08-int-1".to_string(),
+        date: "2026-12-08".to_string(),
+        session_type: RunTypology::SpeedIntervals,
+        target: PlanTargetRange {
+            duration_min: vec![45.0],
+            distance_km: vec![8.0],
+        },
+        hr_cap_bpm: 172,
+        shoe_constraints: vec!["Superblast 3".to_string()],
+        alternatives: vec!["30 min easy spin".to_string()],
+        modality: None,
+        purpose: Some("4x1000m @ 4:15-4:30/km with 90s recovery".to_string()),
+        rpe_cap: Some(8),
+        title: Some("Track 4x1000m Intervals".to_string()),
+        notes: Some("4x1000m @ 4:15-4:30/km with 90s recovery; stay relaxed.".to_string()),
+    };
+
+    let created_at = Utc.with_ymd_and_hms(2026, 12, 8, 7, 0, 0).unwrap();
+    let fit_bytes = export_session_fit(&session, Some(&cfg), None, created_at);
+
+    assert!(fit_bytes.len() >= 16);
+    assert_eq!(fit_bytes[0], 14);
+    assert_eq!(fit_bytes[1], 0x20);
+    assert_eq!(&fit_bytes[8..12], b".FIT");
+
+    let decoded = decode_workout_fit(&fit_bytes).expect("valid workout FIT must decode");
+    assert_eq!(decoded.header_crc, decoded.computed_header_crc);
+    assert_eq!(decoded.file_crc, decoded.computed_file_crc);
+    assert_eq!(decoded.data_size as usize, fit_bytes.len() - 16);
+    assert_eq!(decoded.file_id.file_type, 5);
+    assert_eq!(decoded.file_id.manufacturer, 1);
+    assert_eq!(
+        decoded.file_id.time_created_raw,
+        (created_at.timestamp() - FIT_EPOCH_OFFSET_SECS) as u32
+    );
+
+    assert_eq!(decoded.workout.sport, FitWorkoutSport::Running as u8);
+    assert_eq!(decoded.workout.num_valid_steps, 5);
+    assert_eq!(decoded.workout.name, "Track 4x1000m Intervals");
+    assert_eq!(decoded.steps.len(), 5);
+
+    // Warmup
+    assert_eq!(decoded.steps[0].intensity, FitWorkoutIntensity::Warmup as u8);
+    assert_eq!(decoded.steps[0].duration_type, FitWorkoutDurationType::Time as u8);
+    assert_eq!(decoded.steps[0].duration_value, 600_000);
+    assert_eq!(decoded.steps[0].target_type, FitWorkoutTargetType::HeartRate as u8);
+    assert_eq!(decoded.steps[0].custom_target_high, 148 + 100);
+
+    // Work (1000m = 100_000 cm, speed mm/s)
+    assert_eq!(decoded.steps[1].intensity, FitWorkoutIntensity::Active as u8);
+    assert_eq!(decoded.steps[1].duration_type, FitWorkoutDurationType::Distance as u8);
+    assert_eq!(decoded.steps[1].duration_value, 100_000);
+    assert_eq!(decoded.steps[1].target_type, FitWorkoutTargetType::Speed as u8);
+    assert_eq!(decoded.steps[1].custom_target_low, ((1000.0_f64 / 270.0) * 1000.0).round() as u32);
+    assert_eq!(decoded.steps[1].custom_target_high, ((1000.0_f64 / 255.0) * 1000.0).round() as u32);
+
+    // Recovery + Repeat + Cooldown
+    assert_eq!(decoded.steps[2].intensity, FitWorkoutIntensity::Recovery as u8);
+    assert_eq!(decoded.steps[2].duration_value, 90_000);
+    assert_eq!(
+        decoded.steps[3].duration_type,
+        FitWorkoutDurationType::RepeatUntilStepsCmplt as u8
+    );
+    assert_eq!(decoded.steps[3].duration_value, 1);
+    assert_eq!(decoded.steps[3].target_type, FitWorkoutTargetType::Invalid as u8);
+    assert_eq!(decoded.steps[3].target_value, 4);
+    assert_eq!(decoded.steps[4].intensity, FitWorkoutIntensity::Cooldown as u8);
+
+    // Cycling 5x3min HR target (+100 offset)
+    let bike = PlanSession {
+        id: "2026-12-09-xt-bike".to_string(),
+        date: "2026-12-09".to_string(),
+        session_type: RunTypology::CrossTrainAerobic,
+        target: PlanTargetRange {
+            duration_min: vec![45.0],
+            distance_km: Vec::new(),
+        },
+        hr_cap_bpm: 155,
+        shoe_constraints: Vec::new(),
+        alternatives: Vec::new(),
+        modality: Some("cycling_indoor".to_string()),
+        purpose: None,
+        rpe_cap: None,
+        title: Some("Trainer Threshold 5x3min".to_string()),
+        notes: Some("5x3min steady blocks, 2min recovery".to_string()),
+    };
+    let bike_decoded =
+        decode_workout_fit(&export_session_fit(&bike, Some(&cfg), None, created_at)).unwrap();
+    assert_eq!(bike_decoded.workout.sport, FitWorkoutSport::Cycling as u8);
+    assert_eq!(bike_decoded.workout.sub_sport, FitWorkoutSubSport::IndoorCycling as u8);
+    assert_eq!(bike_decoded.steps[1].duration_type, FitWorkoutDurationType::Time as u8);
+    assert_eq!(bike_decoded.steps[1].duration_value, 180_000);
+    assert_eq!(bike_decoded.steps[1].target_type, FitWorkoutTargetType::HeartRate as u8);
+    assert_eq!(bike_decoded.steps[1].custom_target_low, 140 + 100);
+    assert_eq!(bike_decoded.steps[1].custom_target_high, 155 + 100);
+    assert_eq!(bike_decoded.steps[2].duration_value, 120_000);
+    assert_eq!(bike_decoded.steps[3].target_value, 5);
+
+    // Strength single-step fallback + CRC tamper rejection
+    let strength = PlanSession {
+        id: "2026-12-10-str".to_string(),
+        date: "2026-12-10".to_string(),
+        session_type: RunTypology::Strength,
+        target: PlanTargetRange {
+            duration_min: vec![35.0],
+            distance_km: Vec::new(),
+        },
+        hr_cap_bpm: 0,
+        shoe_constraints: Vec::new(),
+        alternatives: Vec::new(),
+        modality: None,
+        purpose: None,
+        rpe_cap: None,
+        title: Some("Posterior Chain & Core".to_string()),
+        notes: None,
+    };
+    let mut str_bytes = export_session_fit(&strength, Some(&cfg), None, created_at);
+    let str_decoded = decode_workout_fit(&str_bytes).unwrap();
+    assert_eq!(str_decoded.workout.sport, FitWorkoutSport::Generic as u8);
+    assert_eq!(str_decoded.workout.sub_sport, FitWorkoutSubSport::StrengthTraining as u8);
+    assert_eq!(str_decoded.workout.num_valid_steps, 1);
+    assert_eq!(str_decoded.steps[0].duration_value, 35 * 60 * 1000);
+    assert_eq!(str_decoded.steps[0].target_type, FitWorkoutTargetType::Open as u8);
+
+    let tamper_idx = str_bytes.len() - 5;
+    str_bytes[tamper_idx] ^= 0xFF;
+    assert!(decode_workout_fit(&str_bytes).is_err());
+}
+
+#[test]
+fn v0_3_0_c_ics_single_session_and_plan_export_escaping_and_folding() {
+    use splits_win_lib::workout_export::*;
+
+    let mut cfg = AthleteConfig::default();
+    cfg.specs.display_name = "Elena".to_string();
+    cfg.specs.timezone_identifier = "Europe/Madrid".to_string();
+    cfg.medical.enforce_pace_floor = true;
+    cfg.medical.min_pace_sec_per_km = Some(390);
+
+    let mut gear_items = std::collections::HashMap::new();
+    gear_items.insert(
+        "shoe-sb3".to_string(),
+        GearItem {
+            alias: Some("Superblast 3".to_string()),
+            eligibility: Some(GearEligibility::Simple("eligible".to_string())),
+            garmin: None,
+            notes: None,
+            pending_naming: None,
+            retirement_threshold_km: Some(600.0),
+            initial_km: Some(0.0),
+            gate_reason: None,
+        },
+    );
+    let gear = GearInventoryFile {
+        version: 1,
+        revision: 1,
+        updated_at: "2026-12-04T10:00:00Z".to_string(),
+        updated_by: "test".to_string(),
+        items: gear_items,
+        pending: Vec::new(),
+    };
+
+    let s1 = PlanSession {
+        id: "2026-12-05-easy".to_string(),
+        date: "2026-12-05".to_string(),
+        session_type: RunTypology::EasyAerobic,
+        target: PlanTargetRange {
+            duration_min: vec![40.0, 45.0],
+            distance_km: vec![6.0, 7.0],
+        },
+        hr_cap_bpm: 148,
+        shoe_constraints: vec!["Superblast 3".to_string()],
+        alternatives: vec!["35 min indoor bike".to_string(), "Rest if legs feel heavy".to_string()],
+        modality: None,
+        purpose: None,
+        rpe_cap: Some(5),
+        title: Some("Aerobic Base, Cadence & Form; Smooth".to_string()),
+        notes: Some("Keep HR capped; watch Achilles, stay smooth\\relaxed on hills.\nFocus on 174+ spm.".to_string()),
+    };
+    let s2 = PlanSession {
+        id: "2026-12-06-swim".to_string(),
+        date: "2026-12-06".to_string(),
+        session_type: RunTypology::CrossTrainAerobic,
+        target: PlanTargetRange {
+            duration_min: vec![45.0],
+            distance_km: Vec::new(),
+        },
+        hr_cap_bpm: 138,
+        shoe_constraints: Vec::new(),
+        alternatives: Vec::new(),
+        modality: Some("swimming".to_string()),
+        purpose: None,
+        rpe_cap: None,
+        title: Some("Pool Aerobic Swim".to_string()),
+        notes: None,
+    };
+
+    let plan = PlanFile {
+        version: 1,
+        revision: 3,
+        updated_at: "2026-12-04T10:00:00Z".to_string(),
+        updated_by: "test".to_string(),
+        covers: PlanDateRange {
+            from: "2026-12-05".to_string(),
+            to: "2026-12-11".to_string(),
+        },
+        status: PlanStatus::Valid,
+        envelope: PlanEnvelope {
+            max_weekly_km: 25.0,
+            max_single_run_km: 12.0,
+            mesocycle_phase: "base_build".to_string(),
+            min_hours_between_runs: 36.0,
+            walk_hr_cap_bpm: None,
+        },
+        sessions: vec![s1.clone(), s2],
+    };
+
+    let gen_at = Utc.with_ymd_and_hms(2026, 12, 4, 12, 0, 0).unwrap();
+    let single_ics = export_session_ics(&s1, Some(&cfg), Some(&gear), gen_at);
+    let plan_ics = export_plan_ics(&plan, Some(&cfg), Some(&gear), gen_at);
+
+    assert!(single_ics.starts_with("BEGIN:VCALENDAR\r\n"));
+    assert!(single_ics.ends_with("END:VCALENDAR\r\n"));
+    assert_eq!(single_ics.matches("BEGIN:VEVENT").count(), 1);
+    assert_eq!(plan_ics.matches("BEGIN:VEVENT").count(), 2);
+
+    for ics in [&single_ics, &plan_ics] {
+        for line in ics.split("\r\n").filter(|l| !l.is_empty()) {
+            assert!(
+                line.len() <= 75,
+                "ICS line exceeded 75 UTF-8 octets ({}): {line}",
+                line.len()
+            );
+        }
+    }
+
+    let unfolded = plan_ics.replace("\r\n ", "");
+    assert!(unfolded.contains("UID:splits-coach-2026-12-05-easy@splits.coach"));
+    assert!(unfolded.contains("UID:splits-coach-2026-12-06-swim@splits.coach"));
+    assert!(unfolded.contains("DTSTART;TZID=Europe/Madrid:20261205T070000"));
+    assert!(unfolded.contains("DTEND;TZID=Europe/Madrid:20261205T074500"));
+    assert!(unfolded.contains("SUMMARY:Aerobic Base\\, Cadence & Form\\; Smooth (Running)"));
+    assert!(unfolded.contains("Recommended Shoe: Superblast 3"));
+    assert!(unfolded.contains("Pace Floor: <= 6:30 /km"));
+    assert!(unfolded.contains("stay smooth\\\\relaxed on hills.\\nFocus on 174+ spm."));
+    assert!(unfolded.contains("SUMMARY:Pool Aerobic Swim (Swimming)"));
+
+    assert_eq!(
+        ics_filename(&s1),
+        "2026-12-05_aerobic-base-cadence-form-smooth.ics"
+    );
+    assert_eq!(
+        fit_filename(&s1),
+        "2026-12-05_aerobic-base-cadence-form-smooth.fit"
+    );
+    assert_eq!(
+        plan_ics_filename(&plan, "2026-12-04"),
+        "Splits-Coach_Plan_2026-12-04.ics"
+    );
+}
+
+#[test]
+fn v0_3_0_c_calendar_reschedule_edit_atomic_and_prompt_cache_safe() {
+    use splits_win_lib::storage::StorageError;
+
+    let dir = make_temp_dir("cal-reschedule");
+    let store = SharedStore::new(Some(dir.clone())).unwrap();
+    let mut cfg = AthleteConfig::default();
+    cfg.specs.display_name = "Elena".to_string();
+    cfg.specs.timezone_identifier = "Europe/Madrid".to_string();
+    store.save_athlete_config(&cfg).unwrap();
+
+    let day_a = PlanSession {
+        id: "2026-12-05-easy".to_string(),
+        date: "2026-12-05".to_string(),
+        session_type: RunTypology::EasyAerobic,
+        target: PlanTargetRange {
+            duration_min: vec![40.0],
+            distance_km: vec![6.0],
+        },
+        hr_cap_bpm: 148,
+        shoe_constraints: vec!["Superblast 3".to_string()],
+        alternatives: Vec::new(),
+        modality: None,
+        purpose: None,
+        rpe_cap: None,
+        title: Some("Easy Aerobic Run".to_string()),
+        notes: None,
+    };
+    let day_b = PlanSession {
+        id: "2026-12-07-long".to_string(),
+        date: "2026-12-07".to_string(),
+        session_type: RunTypology::LongRun,
+        target: PlanTargetRange {
+            duration_min: vec![65.0],
+            distance_km: vec![10.0],
+        },
+        hr_cap_bpm: 148,
+        shoe_constraints: vec!["Superblast 3".to_string()],
+        alternatives: Vec::new(),
+        modality: None,
+        purpose: None,
+        rpe_cap: None,
+        title: Some("Sunday Long Run".to_string()),
+        notes: None,
+    };
+    let plan = PlanFile {
+        version: 1,
+        revision: 1,
+        updated_at: "2026-12-04T09:00:00Z".to_string(),
+        updated_by: "test".to_string(),
+        covers: PlanDateRange {
+            from: "2026-12-05".to_string(),
+            to: "2026-12-11".to_string(),
+        },
+        status: PlanStatus::Valid,
+        envelope: PlanEnvelope {
+            max_weekly_km: 20.0,
+            max_single_run_km: 12.0,
+            mesocycle_phase: "base_build".to_string(),
+            min_hours_between_runs: 36.0,
+            walk_hr_cap_bpm: None,
+        },
+        sessions: vec![day_a.clone(), day_b.clone()],
+    };
+    store.write_json_atomic("plan.json", &plan).unwrap();
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 4, 10, 0, 0).unwrap();
+    let static_before = build_static_system_instruction(&store, &cfg, None);
+    let volatile_before = build_volatile_turn_context(
+        &store,
+        &cfg,
+        &[],
+        &[],
+        &[],
+        None,
+        None,
+        false,
+        now,
+    );
+    assert!(volatile_before.contains("=== ACTIVE PLAN SCHEDULE (plan.json) ==="));
+    assert!(volatile_before.contains("2026-12-05 | Easy Aerobic Run"));
+
+    // Stale expected_revision must reject
+    let err = store
+        .reschedule_plan_session(&day_a.id, "2026-12-06", Some(0), "test")
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        StorageError::RevisionMismatch {
+            expected: 0,
+            actual: 1,
+            ..
+        }
+    ));
+
+    // Valid reschedule expands covers.to, leaves day_b intact, and creates backups
+    let rescheduled = store
+        .reschedule_plan_session(&day_a.id, "2026-12-12", Some(1), "test")
+        .unwrap();
+    assert_eq!(rescheduled.revision, 2);
+    assert_eq!(rescheduled.covers.to, "2026-12-12");
+    assert_eq!(rescheduled.sessions.len(), 2);
+    assert_eq!(
+        rescheduled
+            .sessions
+            .iter()
+            .find(|s| s.id == day_a.id)
+            .map(|s| s.date.as_str()),
+        Some("2026-12-12")
+    );
+    assert_eq!(
+        rescheduled.sessions.iter().find(|s| s.id == day_b.id),
+        Some(&day_b)
+    );
+    assert!(std::fs::read_dir(dir.join(".backups")).unwrap().next().is_some());
+    assert!(std::fs::read_dir(dir.join("history")).unwrap().next().is_some());
+
+    // Update target
+    let edited = store
+        .update_plan_session(
+            &day_a.id,
+            Some(Some("Threshold Tempo".to_string())),
+            Some(RunTypology::TempoVt2),
+            Some(vec![8.5]),
+            Some(vec![48.0]),
+            Some(162),
+            Some(Some("Warmup + 20min VT2 + Cooldown".to_string())),
+            Some(2),
+            "test",
+        )
+        .unwrap();
+    assert_eq!(edited.revision, 3);
+    let updated_a = edited.sessions.iter().find(|s| s.id == day_a.id).unwrap();
+    assert_eq!(updated_a.resolved_title(), "Threshold Tempo");
+    assert_eq!(updated_a.session_type, RunTypology::TempoVt2);
+    assert_eq!(updated_a.hr_cap_bpm, 162);
+
+    let static_after = build_static_system_instruction(&store, &cfg, None);
+    let volatile_after = build_volatile_turn_context(
+        &store,
+        &cfg,
+        &[],
+        &[],
+        &[],
+        None,
+        None,
+        true,
+        now + Duration::hours(1),
+    );
+    assert_eq!(static_before, static_after);
+    assert!(!static_after.contains("=== ACTIVE PLAN SCHEDULE (plan.json) ==="));
+    assert!(volatile_after.contains("2026-12-12 | Threshold Tempo"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

@@ -9,6 +9,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowUp,
+  Calendar,
   Check,
   ChevronDown,
   Clipboard,
@@ -37,6 +38,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { CalendarView } from "./components/CalendarView";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ExpandableChart, closeActiveExpandedChart } from "./components/ExpandableChart";
 import { ExplorerView } from "./components/ExplorerView";
@@ -70,6 +72,7 @@ import {
   type BodyBatteryPoint,
   type BootstrapState,
   type CachedHealthTakes,
+  type CalendarDataPayload,
   type ChatMessage,
   type CloudSyncReport,
   type CloudSyncStatus,
@@ -90,6 +93,7 @@ import {
   type HrZoneSeconds,
   type ModelSettings,
   type PlanFile,
+  type PlanSession,
   type PostRunContext,
   type RaceDistancePreset,
   type RecordsPayload,
@@ -105,6 +109,7 @@ import {
 
 type NavTab =
   | "today"
+  | "calendar"
   | "activities"
   | "trends"
   | "sleep"
@@ -117,6 +122,7 @@ type NavTab =
 
 const SIDEBAR_TABS: NavTab[] = [
   "today",
+  "calendar",
   "activities",
   "trends",
   "sleep",
@@ -146,6 +152,7 @@ const ACTIVITY_SPORT_FILTERS: { id: ActivitySportFilter; label: string }[] = [
 ];
 
 const INSIGHTS_TABS: { id: NavTab; label: string }[] = [
+  { id: "calendar", label: "Calendar" },
   { id: "trends", label: "Trends" },
   { id: "sleep", label: "Sleep" },
   { id: "hrv", label: "HRV" },
@@ -154,7 +161,7 @@ const INSIGHTS_TABS: { id: NavTab; label: string }[] = [
   { id: "gear", label: "Gear" },
 ];
 
-const INSIGHTS_TAB_SET = new Set<NavTab>(["trends", "sleep", "hrv", "records", "explorer", "gear"]);
+const INSIGHTS_TAB_SET = new Set<NavTab>(["calendar", "trends", "sleep", "hrv", "records", "explorer", "gear"]);
 
 function computeLayoutTier(): LayoutTier {
   if (typeof window === "undefined") return "expanded";
@@ -497,6 +504,9 @@ export default function App() {
   const [gearData, setGearData] = useState<GearForensicsSnapshot | null>(null);
   const [gearLoading, setGearLoading] = useState(false);
   const [gearError, setGearError] = useState<string | null>(null);
+  const [calendarData, setCalendarData] = useState<CalendarDataPayload | null>(null);
+  const [calendarLoading, setCalendarLoading] = useState(false);
+  const [calendarError, setCalendarError] = useState<string | null>(null);
   const [backfillBusy, setBackfillBusy] = useState(false);
   const [syncWatchBusy, setSyncWatchBusy] = useState(false);
   const [backfillProgress, setBackfillProgress] = useState<BackfillProgressEvent | null>(null);
@@ -892,8 +902,13 @@ export default function App() {
         setTab("settings");
         return;
       }
+      if (e.key === "0" && SIDEBAR_TABS.length >= 10) {
+        e.preventDefault();
+        setTab(SIDEBAR_TABS[9]);
+        return;
+      }
       const num = Number(e.key);
-      if (Number.isInteger(num) && num >= 1 && num <= SIDEBAR_TABS.length) {
+      if (Number.isInteger(num) && num >= 1 && num <= Math.min(9, SIDEBAR_TABS.length)) {
         e.preventDefault();
         const nextTab = SIDEBAR_TABS[num - 1];
         if (nextTab === "activities") {
@@ -1074,6 +1089,39 @@ export default function App() {
       cancelled = true;
     };
   }, [isOnboarded, tab, explorerFilter, syncEpoch]);
+
+  async function refreshCalendarData() {
+    setCalendarLoading(true);
+    setCalendarError(null);
+    try {
+      const res = await invoke<CalendarDataPayload>("get_calendar_data");
+      setCalendarData(res);
+    } catch (err) {
+      setCalendarError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCalendarLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!isOnboarded || tab !== "calendar") return;
+    let cancelled = false;
+    setCalendarLoading(true);
+    setCalendarError(null);
+    void invoke<CalendarDataPayload>("get_calendar_data")
+      .then((res) => {
+        if (!cancelled) setCalendarData(res);
+      })
+      .catch((err) => {
+        if (!cancelled) setCalendarError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setCalendarLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOnboarded, tab, syncEpoch]);
 
   useEffect(() => {
     if (!isOnboarded || tab !== "gear") return;
@@ -1988,6 +2036,25 @@ export default function App() {
     });
   }
 
+  async function handleAskCoachSwapSession(session: PlanSession) {
+    setTab("coach");
+    const titleLabel =
+      session.title?.trim() || session.purpose?.trim() || session.type.replace(/_/g, " ");
+    const dist = session.target.distance_km.filter((v) => v > 0).map((v) => v.toFixed(1)).join("-");
+    const dur = session.target.duration_min.filter((v) => v > 0).map((v) => Math.round(v)).join("-");
+    const noteClause = session.notes?.trim() ? ` Notes: ${session.notes.trim()}.` : "";
+    const prompt =
+      `The athlete wants to swap or adjust the planned session "${titleLabel}" (\`${session.id}\`) scheduled on ${session.date} ` +
+      `(typology: ${session.type}, distance: ${dist || "open"} km, duration: ${dur || "open"} min, HR cap: <= ${session.hr_cap_bpm} bpm).${noteClause} ` +
+      `First call get_readiness_and_plan to inspect the latest plan.json, readiness gatekeeper, and athlete availability/spacing constraints. ` +
+      `Then propose a compliant session swap or rescheduling option (respecting hard blocks, min_hours_between_runs, and active guardrails) ` +
+      `and deliver it via propose_coach_update updating TRAINING_PLAN.md and plan_json.`;
+    await sendPrompt(prompt, {
+      streamingDisplayText: `Swap session: ${titleLabel} (${session.date})`,
+      displayText: `Swap session: ${titleLabel} (${session.date})`,
+    });
+  }
+
   async function openActivityDetail(activity: ActivityRecord) {
     setDetailReturnTab("activities");
     setLoadingDetail(true);
@@ -2305,6 +2372,11 @@ export default function App() {
           <span>Today</span>
           <span className="nav-shortcut">Ctrl+1</span>
         </button>
+        <button className={`nav-btn ${tab === "calendar" ? "active" : ""}`} onClick={() => setTab("calendar")}>
+          <Calendar size={16} />
+          <span>Calendar</span>
+          <span className="nav-shortcut">Ctrl+2</span>
+        </button>
         <button
           className={`nav-btn ${tab === "activities" ? "active" : ""}`}
           onClick={() => {
@@ -2314,42 +2386,42 @@ export default function App() {
         >
           <Activity size={16} />
           <span>Activities</span>
-          <span className="nav-shortcut">Ctrl+2</span>
+          <span className="nav-shortcut">Ctrl+3</span>
         </button>
         <button className={`nav-btn ${tab === "trends" ? "active" : ""}`} onClick={() => setTab("trends")}>
           <TrendingUp size={16} />
           <span>Trends</span>
-          <span className="nav-shortcut">Ctrl+3</span>
+          <span className="nav-shortcut">Ctrl+4</span>
         </button>
         <button className={`nav-btn ${tab === "sleep" ? "active" : ""}`} onClick={() => setTab("sleep")}>
           <Moon size={16} />
           <span>Sleep</span>
-          <span className="nav-shortcut">Ctrl+4</span>
+          <span className="nav-shortcut">Ctrl+5</span>
         </button>
         <button className={`nav-btn ${tab === "hrv" ? "active" : ""}`} onClick={() => setTab("hrv")}>
           <HeartPulse size={16} />
           <span>HRV</span>
-          <span className="nav-shortcut">Ctrl+5</span>
+          <span className="nav-shortcut">Ctrl+6</span>
         </button>
         <button className={`nav-btn ${tab === "records" ? "active" : ""}`} onClick={() => setTab("records")}>
           <Trophy size={16} />
           <span>Records</span>
-          <span className="nav-shortcut">Ctrl+6</span>
+          <span className="nav-shortcut">Ctrl+7</span>
         </button>
         <button className={`nav-btn ${tab === "explorer" ? "active" : ""}`} onClick={() => setTab("explorer")}>
           <Compass size={16} />
           <span>Explorer</span>
-          <span className="nav-shortcut">Ctrl+7</span>
+          <span className="nav-shortcut">Ctrl+8</span>
         </button>
         <button className={`nav-btn ${tab === "coach" ? "active" : ""}`} onClick={() => setTab("coach")}>
           <MessageSquare size={16} />
           <span>Coach</span>
-          <span className="nav-shortcut">Ctrl+8</span>
+          <span className="nav-shortcut">Ctrl+9</span>
         </button>
         <button className={`nav-btn ${tab === "gear" ? "active" : ""}`} onClick={() => setTab("gear")}>
           <Footprints size={16} />
           <span>Gear</span>
-          <span className="nav-shortcut">Ctrl+9</span>
+          <span className="nav-shortcut">Ctrl+0</span>
         </button>
         <div
           className="sidebar-footer"
@@ -3379,6 +3451,23 @@ export default function App() {
               await reload();
             }}
           />
+        )}
+
+        {tab === "calendar" && (
+          <ErrorBoundary>
+            <CalendarView
+              data={calendarData}
+              loading={calendarLoading}
+              error={calendarError}
+              onRefresh={refreshCalendarData}
+              onOpenActivity={(id) => void openActivityById(id, "calendar")}
+              onAskCoachSwap={(session) => void handleAskCoachSwapSession(session)}
+              onPlanMutated={async () => {
+                await refreshCalendarData();
+                await reload();
+              }}
+            />
+          </ErrorBoundary>
         )}
 
         {tab === "trends" && (

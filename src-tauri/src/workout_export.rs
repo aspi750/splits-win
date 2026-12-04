@@ -1,0 +1,1559 @@
+use crate::models::{
+    AthleteConfig, CrossTrainingModality, GearInventoryFile, PlanFile, PlanSession, RunTypology,
+    RunnerConfig,
+};
+use crate::readiness;
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+use std::collections::HashMap;
+
+pub const FIT_EPOCH_OFFSET_SECS: i64 = 631_065_600;
+pub const FIT_USB_HELPER_NOTE: &str =
+    "Copy to GARMIN/NEWFILES/ over USB — Garmin Connect does not import workout .FIT files.";
+
+const FIT_CRC_TABLE: [u16; 16] = [
+    0x0000, 0xCC01, 0xD801, 0x1400, 0xF001, 0x3C00, 0x2800, 0xE401, 0xA001, 0x6C00, 0x7800, 0xB401,
+    0x5000, 0x9C01, 0x8801, 0x4400,
+];
+
+/// Official Garmin FIT SDK 4-bit nibble CRC-16 checksum.
+pub fn fit_crc16(bytes: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for &byte in bytes {
+        let tmp = FIT_CRC_TABLE[(crc & 0x0F) as usize];
+        crc = (crc >> 4) & 0x0FFF;
+        crc = crc ^ tmp ^ FIT_CRC_TABLE[(byte & 0x0F) as usize];
+
+        let tmp = FIT_CRC_TABLE[(crc & 0x0F) as usize];
+        crc = (crc >> 4) & 0x0FFF;
+        crc = crc ^ tmp ^ FIT_CRC_TABLE[((byte >> 4) & 0x0F) as usize];
+    }
+    crc
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FitWorkoutSport {
+    Generic = 0,
+    Running = 1,
+    Cycling = 2,
+    Swimming = 5,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FitWorkoutSubSport {
+    Generic = 0,
+    Trail = 3,
+    IndoorCycling = 6,
+    LapSwimming = 17,
+    StrengthTraining = 20,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FitWorkoutDurationType {
+    Time = 0,
+    Distance = 1,
+    Open = 5,
+    RepeatUntilStepsCmplt = 6,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FitWorkoutTargetType {
+    Speed = 0,
+    HeartRate = 1,
+    Open = 2,
+    Invalid = 0xFF,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FitWorkoutIntensity {
+    Active = 0,
+    Rest = 1,
+    Warmup = 2,
+    Cooldown = 3,
+    Recovery = 4,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkoutStepSpec {
+    pub name: String,
+    pub duration_type: FitWorkoutDurationType,
+    pub duration_value: u32,
+    pub target_type: FitWorkoutTargetType,
+    pub target_value: u32,
+    pub custom_target_low: u32,
+    pub custom_target_high: u32,
+    pub intensity: FitWorkoutIntensity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuredWorkout {
+    pub name: String,
+    pub sport: FitWorkoutSport,
+    pub sub_sport: FitWorkoutSubSport,
+    pub capabilities: u32,
+    pub steps: Vec<WorkoutStepSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedFitFileId {
+    pub file_type: u8,
+    pub manufacturer: u16,
+    pub product: u16,
+    pub serial_number: u32,
+    pub time_created_raw: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedFitWorkoutHeader {
+    pub sport: u8,
+    pub sub_sport: u8,
+    pub capabilities: u32,
+    pub num_valid_steps: u16,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedFitWorkoutStep {
+    pub message_index: u16,
+    pub name: String,
+    pub duration_type: u8,
+    pub duration_value: u32,
+    pub target_type: u8,
+    pub target_value: u32,
+    pub custom_target_low: u32,
+    pub custom_target_high: u32,
+    pub intensity: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedFitWorkout {
+    pub header_size: u8,
+    pub protocol_version: u8,
+    pub profile_version: u16,
+    pub data_size: u32,
+    pub header_crc: u16,
+    pub computed_header_crc: u16,
+    pub file_crc: u16,
+    pub computed_file_crc: u16,
+    pub file_id: DecodedFitFileId,
+    pub workout: DecodedFitWorkoutHeader,
+    pub steps: Vec<DecodedFitWorkoutStep>,
+}
+
+// MARK: - Filenames & Slugs
+
+pub fn slug_from_text(text: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if ch.is_alphanumeric() {
+            // Simple ASCII-safe folding for common Latin accents
+            let mapped = fold_accent_char(ch);
+            for mc in mapped.chars() {
+                if mc.is_ascii_alphanumeric() {
+                    out.push(mc.to_ascii_lowercase());
+                    last_dash = false;
+                }
+            }
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "workout".to_string()
+    } else {
+        trimmed.chars().take(48).collect::<String>().trim_matches('-').to_string()
+    }
+}
+
+fn fold_accent_char(ch: char) -> &'static str {
+    match ch {
+        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => "a",
+        'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => "e",
+        'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => "i",
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' => "o",
+        'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => "u",
+        'ñ' | 'Ñ' => "n",
+        'ç' | 'Ç' => "c",
+        _ => "",
+    }
+}
+
+pub fn ics_filename(session: &PlanSession) -> String {
+    format!("{}_{}.ics", session.date, slug_from_text(&session.resolved_title()))
+}
+
+pub fn fit_filename(session: &PlanSession) -> String {
+    format!("{}_{}.fit", session.date, slug_from_text(&session.resolved_title()))
+}
+
+pub fn plan_ics_filename(plan: &PlanFile, today_str: &str) -> String {
+    let date_part = if today_str.trim().is_empty() {
+        plan.covers.from.as_str()
+    } else {
+        today_str.trim()
+    };
+    format!("Splits-Coach_Plan_{date_part}.ics")
+}
+
+// MARK: - RFC 5545 .ICS Calendar Export
+
+pub fn export_session_ics(
+    session: &PlanSession,
+    config: Option<&AthleteConfig>,
+    gear_inventory: Option<&GearInventoryFile>,
+    generated_at: DateTime<Utc>,
+) -> String {
+    let title = format!("{} — Splits Coach", session.resolved_title());
+    export_ics_events(
+        std::slice::from_ref(session),
+        &title,
+        config,
+        gear_inventory,
+        generated_at,
+    )
+}
+
+pub fn export_plan_ics(
+    plan: &PlanFile,
+    config: Option<&AthleteConfig>,
+    gear_inventory: Option<&GearInventoryFile>,
+    generated_at: DateTime<Utc>,
+) -> String {
+    let mut sorted = plan.sessions.clone();
+    sorted.sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.id.cmp(&b.id)));
+    let name = format!(
+        "Splits Coach Training Plan ({} to {})",
+        plan.covers.from, plan.covers.to
+    );
+    export_ics_events(&sorted, &name, config, gear_inventory, generated_at)
+}
+
+fn export_ics_events(
+    sessions: &[PlanSession],
+    calendar_name: &str,
+    config: Option<&AthleteConfig>,
+    gear_inventory: Option<&GearInventoryFile>,
+    generated_at: DateTime<Utc>,
+) -> String {
+    let tz_id = resolved_timezone_id(config);
+    let dt_stamp = generated_at.format("%Y%m%dT%H%M%SZ").to_string();
+
+    let mut lines = vec![
+        "BEGIN:VCALENDAR".to_string(),
+        "VERSION:2.0".to_string(),
+        "PRODID:-//Splits Coach//Training Calendar//EN".to_string(),
+        "CALSCALE:GREGORIAN".to_string(),
+        "METHOD:PUBLISH".to_string(),
+        fold_ics_line(&format!("X-WR-CALNAME:{}", escape_ics_text(calendar_name))),
+    ];
+
+    for session in sessions {
+        let sport_label = display_sport_label(session);
+        let summary = format!("{} ({})", session.resolved_title(), sport_label);
+        let description = build_ics_description(session, config, gear_inventory);
+        let uid = deterministic_uid(session);
+        let dur_mins = resolved_planned_duration_minutes(session);
+        let (dt_start, dt_end) = format_start_end_props(&session.date, dur_mins, tz_id.as_deref());
+
+        lines.push("BEGIN:VEVENT".to_string());
+        lines.push(fold_ics_line(&format!("UID:{uid}")));
+        lines.push(format!("DTSTAMP:{dt_stamp}"));
+        lines.push(dt_start);
+        lines.push(dt_end);
+        lines.push(fold_ics_line(&format!("SUMMARY:{}", escape_ics_text(&summary))));
+        lines.push(fold_ics_line(&format!("DESCRIPTION:{}", escape_ics_text(&description))));
+        lines.push(fold_ics_line(&format!(
+            "CATEGORIES:{},Splits Coach",
+            escape_ics_text(&sport_label)
+        )));
+        lines.push("STATUS:CONFIRMED".to_string());
+        lines.push("END:VEVENT".to_string());
+    }
+
+    lines.push("END:VCALENDAR".to_string());
+    format!("{}\r\n", lines.join("\r\n"))
+}
+
+pub fn deterministic_uid(session: &PlanSession) -> String {
+    let trimmed = session.id.trim();
+    let base = if trimmed.is_empty() {
+        format!("{}-{}", session.date, session.session_type.as_str())
+    } else {
+        trimmed.to_string()
+    };
+    let safe: String = base
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("splits-coach-{safe}@splits.coach")
+}
+
+pub fn escape_ics_text(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace(';', "\\;")
+        .replace(',', "\\,")
+        .replace('\n', "\\n")
+}
+
+/// Folds an iCalendar line per RFC 5545 §3.1 so no physical line exceeds 75 UTF-8 octets.
+pub fn fold_ics_line(line: &str) -> String {
+    if line.len() <= 75 {
+        return line.to_string();
+    }
+    let mut result = String::new();
+    let mut current = String::new();
+    let mut current_octets = 0usize;
+    let mut max_octets = 75usize;
+
+    for ch in line.chars() {
+        let ch_octets = ch.len_utf8();
+        if current_octets + ch_octets > max_octets && !current.is_empty() {
+            if !result.is_empty() {
+                result.push_str("\r\n ");
+            }
+            result.push_str(&current);
+            current.clear();
+            current.push(ch);
+            current_octets = ch_octets;
+            max_octets = 74; // leading space takes 1 octet on continuation lines
+        } else {
+            current.push(ch);
+            current_octets += ch_octets;
+        }
+    }
+    if !current.is_empty() {
+        if !result.is_empty() {
+            result.push_str("\r\n ");
+        }
+        result.push_str(&current);
+    }
+    result
+}
+
+pub fn recommended_shoe_label(
+    session: &PlanSession,
+    gear_inventory: Option<&GearInventoryFile>,
+) -> Option<String> {
+    if !session.session_type.is_running_session() {
+        return None;
+    }
+    let mut eligible = Vec::new();
+    if let Some(inv) = gear_inventory {
+        for item in inv.items.values() {
+            if item.canonical_status() == "eligible" {
+                let name = item.display_name();
+                if !name.is_empty() {
+                    eligible.push(name);
+                }
+            }
+        }
+        eligible.sort();
+    }
+    let clean_constraints: Vec<String> = session
+        .shoe_constraints
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if !eligible.is_empty() {
+        return Some(readiness::resolve_shoe_platform(&clean_constraints, &eligible));
+    }
+    clean_constraints.into_iter().next()
+}
+
+fn build_ics_description(
+    session: &PlanSession,
+    config: Option<&AthleteConfig>,
+    gear_inventory: Option<&GearInventoryFile>,
+) -> String {
+    let mut parts = vec![format!("Session Type: {}", session.session_type.display_name())];
+    if let Some(dist) = format_range(&session.target.distance_km, "km", 1) {
+        parts.push(format!("Target Distance: {dist}"));
+    }
+    if let Some(dur) = format_range(&session.target.duration_min, "min", 0) {
+        parts.push(format!("Target Duration: {dur}"));
+    }
+    let effective_cap = resolved_hr_cap(session, config, None);
+    parts.push(format!("HR Ceiling: <= {effective_cap} bpm"));
+
+    if session.session_type.is_running_session() {
+        if let Some(cfg) = config {
+            if cfg.medical.enforce_pace_floor {
+                if let Some(min_pace) = cfg.medical.min_pace_sec_per_km.filter(|&p| p > 0) {
+                    parts.push(format!(
+                        "Pace Floor: <= {}:{:02} /km",
+                        min_pace / 60,
+                        min_pace % 60
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(rpe) = session.rpe_cap.filter(|&r| r > 0) {
+        parts.push(format!("RPE Cap: <= {rpe}/10"));
+    }
+    if let Some(shoe) = recommended_shoe_label(session, gear_inventory) {
+        parts.push(format!("Recommended Shoe: {shoe}"));
+    }
+    if let Some(notes) = session.resolved_notes() {
+        parts.push(format!("Notes: {notes}"));
+    }
+    if !session.alternatives.is_empty() {
+        parts.push(format!("Alternatives: {}", session.alternatives.join("; ")));
+    }
+    parts.join("\n")
+}
+
+// MARK: - Structured Workout Auto-Parser
+
+pub fn build_structured_workout(
+    session: &PlanSession,
+    config: Option<&AthleteConfig>,
+    runner_config: Option<&RunnerConfig>,
+) -> StructuredWorkout {
+    let (sport, sub_sport) = resolve_fit_sport(session);
+    let hr_cap = resolved_hr_cap(session, config, runner_config);
+    let easy_cap = resolved_easy_hr_cap(config, runner_config, hr_cap);
+    let (hr_low, hr_high) = make_hr_target(hr_cap);
+    let (easy_low, easy_high) = make_hr_target(easy_cap);
+
+    let combined_text = [
+        session.title.as_deref(),
+        session.purpose.as_deref(),
+        session.notes.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join(" ");
+
+    let pace_range = parse_pace_target_mm_per_sec(&combined_text);
+    let (main_target_type, main_low, main_high) = if let (Some((p_low, p_high)), FitWorkoutSport::Running) =
+        (pace_range, sport)
+    {
+        (FitWorkoutTargetType::Speed, p_low, p_high)
+    } else if matches!(
+        session.session_type,
+        RunTypology::MobilityRecovery | RunTypology::Strength
+    ) {
+        if session.hr_cap_bpm > 0 {
+            (FitWorkoutTargetType::HeartRate, hr_low, hr_high)
+        } else {
+            (FitWorkoutTargetType::Open, 0, 0)
+        }
+    } else {
+        (FitWorkoutTargetType::HeartRate, hr_low, hr_high)
+    };
+
+    if let Some(interval) = parse_interval_pattern(&combined_text) {
+        let total_min = resolved_planned_duration_minutes(session);
+        let warmup_ms: u32 = if total_min >= 40 { 600_000 } else { 300_000 };
+        let cooldown_ms: u32 = if total_min >= 40 { 600_000 } else { 300_000 };
+
+        let warmup_step = WorkoutStepSpec {
+            name: "Warmup".to_string(),
+            duration_type: FitWorkoutDurationType::Time,
+            duration_value: warmup_ms,
+            target_type: FitWorkoutTargetType::HeartRate,
+            target_value: 0,
+            custom_target_low: easy_low,
+            custom_target_high: easy_high,
+            intensity: FitWorkoutIntensity::Warmup,
+        };
+
+        let work_step = WorkoutStepSpec {
+            name: interval.step_label,
+            duration_type: if interval.is_distance {
+                FitWorkoutDurationType::Distance
+            } else {
+                FitWorkoutDurationType::Time
+            },
+            duration_value: interval.duration_value,
+            target_type: main_target_type,
+            target_value: 0,
+            custom_target_low: main_low,
+            custom_target_high: main_high,
+            intensity: FitWorkoutIntensity::Active,
+        };
+
+        let is_strength = sub_sport == FitWorkoutSubSport::StrengthTraining;
+        let recovery_step = WorkoutStepSpec {
+            name: "Recovery".to_string(),
+            duration_type: if interval.recovery_is_distance {
+                FitWorkoutDurationType::Distance
+            } else {
+                FitWorkoutDurationType::Time
+            },
+            duration_value: interval.recovery_value,
+            target_type: if is_strength {
+                FitWorkoutTargetType::Open
+            } else {
+                FitWorkoutTargetType::HeartRate
+            },
+            target_value: 0,
+            custom_target_low: if is_strength { 0 } else { easy_low },
+            custom_target_high: if is_strength { 0 } else { easy_high },
+            intensity: FitWorkoutIntensity::Recovery,
+        };
+
+        let repeat_step = WorkoutStepSpec {
+            name: format!("Repeat {}x", interval.reps),
+            duration_type: FitWorkoutDurationType::RepeatUntilStepsCmplt,
+            duration_value: 1, // step index of work_step (after warmup at 0)
+            target_type: FitWorkoutTargetType::Invalid,
+            target_value: interval.reps,
+            custom_target_low: 0,
+            custom_target_high: 0,
+            intensity: FitWorkoutIntensity::Active,
+        };
+
+        let cooldown_step = WorkoutStepSpec {
+            name: "Cooldown".to_string(),
+            duration_type: FitWorkoutDurationType::Time,
+            duration_value: cooldown_ms,
+            target_type: FitWorkoutTargetType::HeartRate,
+            target_value: 0,
+            custom_target_low: easy_low,
+            custom_target_high: easy_high,
+            intensity: FitWorkoutIntensity::Cooldown,
+        };
+
+        return StructuredWorkout {
+            name: session.resolved_title(),
+            sport,
+            sub_sport,
+            capabilities: 0x0000_0020,
+            steps: vec![warmup_step, work_step, recovery_step, repeat_step, cooldown_step],
+        };
+    }
+
+    let primary_duration_min = session.target.duration_min.first().copied().unwrap_or(0.0);
+    let primary_distance_km = session.target.distance_km.first().copied().unwrap_or(0.0);
+    let wants_three_part = matches!(
+        session.session_type,
+        RunTypology::TempoVt2
+            | RunTypology::HillWork
+            | RunTypology::LongRun
+            | RunTypology::TrailRun
+            | RunTypology::EasyAerobic
+            | RunTypology::RunWalkReentry
+            | RunTypology::CrossTrainAerobic
+    ) && (primary_duration_min >= 25.0 || primary_distance_km >= 4.0);
+
+    if wants_three_part {
+        let warmup_min: f64 = if primary_duration_min >= 45.0 || primary_distance_km >= 8.0 {
+            10.0
+        } else {
+            5.0
+        };
+        let cooldown_min: f64 = 5.0;
+
+        let warmup_step = WorkoutStepSpec {
+            name: "Warmup".to_string(),
+            duration_type: FitWorkoutDurationType::Time,
+            duration_value: (warmup_min * 60_000.0).round() as u32,
+            target_type: FitWorkoutTargetType::HeartRate,
+            target_value: 0,
+            custom_target_low: easy_low,
+            custom_target_high: easy_high,
+            intensity: FitWorkoutIntensity::Warmup,
+        };
+
+        let is_distance_sport = matches!(
+            sport,
+            FitWorkoutSport::Running | FitWorkoutSport::Cycling | FitWorkoutSport::Swimming
+        );
+        let (main_dur_type, main_dur_val) =
+            if primary_distance_km >= 4.0 && primary_duration_min <= 0.0 && is_distance_sport {
+                (
+                    FitWorkoutDurationType::Distance,
+                    (primary_distance_km * 100_000.0).round() as u32,
+                )
+            } else {
+                let effective_total = if primary_duration_min > 0.0 {
+                    primary_duration_min
+                } else {
+                    (primary_distance_km * 6.5).max(25.0)
+                };
+                let main_min = (effective_total - warmup_min - cooldown_min).max(10.0);
+                (
+                    FitWorkoutDurationType::Time,
+                    (main_min * 60_000.0).round() as u32,
+                )
+            };
+
+        let main_step = WorkoutStepSpec {
+            name: main_step_name(session).to_string(),
+            duration_type: main_dur_type,
+            duration_value: main_dur_val,
+            target_type: main_target_type,
+            target_value: 0,
+            custom_target_low: main_low,
+            custom_target_high: main_high,
+            intensity: FitWorkoutIntensity::Active,
+        };
+
+        let cooldown_step = WorkoutStepSpec {
+            name: "Cooldown".to_string(),
+            duration_type: FitWorkoutDurationType::Time,
+            duration_value: (cooldown_min * 60_000.0).round() as u32,
+            target_type: FitWorkoutTargetType::HeartRate,
+            target_value: 0,
+            custom_target_low: easy_low,
+            custom_target_high: easy_high,
+            intensity: FitWorkoutIntensity::Cooldown,
+        };
+
+        return StructuredWorkout {
+            name: session.resolved_title(),
+            sport,
+            sub_sport,
+            capabilities: 0x0000_0020,
+            steps: vec![warmup_step, main_step, cooldown_step],
+        };
+    }
+
+    // Safe single-step fallback
+    let is_distance_sport = matches!(
+        sport,
+        FitWorkoutSport::Running | FitWorkoutSport::Cycling | FitWorkoutSport::Swimming
+    );
+    let (fb_dur_type, fb_dur_val) = if primary_duration_min > 0.0 {
+        (
+            FitWorkoutDurationType::Time,
+            (primary_duration_min * 60_000.0).round() as u32,
+        )
+    } else if primary_distance_km > 0.0 && is_distance_sport {
+        (
+            FitWorkoutDurationType::Distance,
+            (primary_distance_km * 100_000.0).round() as u32,
+        )
+    } else {
+        (FitWorkoutDurationType::Open, 0)
+    };
+
+    let single_step = WorkoutStepSpec {
+        name: main_step_name(session).to_string(),
+        duration_type: fb_dur_type,
+        duration_value: fb_dur_val,
+        target_type: main_target_type,
+        target_value: 0,
+        custom_target_low: main_low,
+        custom_target_high: main_high,
+        intensity: FitWorkoutIntensity::Active,
+    };
+
+    StructuredWorkout {
+        name: session.resolved_title(),
+        sport,
+        sub_sport,
+        capabilities: 0x0000_0020,
+        steps: vec![single_step],
+    }
+}
+
+// MARK: - Binary Garmin .FIT Workout Encoder & Verification Decoder
+
+pub fn export_session_fit(
+    session: &PlanSession,
+    config: Option<&AthleteConfig>,
+    runner_config: Option<&RunnerConfig>,
+    created_at: DateTime<Utc>,
+) -> Vec<u8> {
+    let workout = build_structured_workout(session, config, runner_config);
+    encode_workout_fit(&workout, &session.id, created_at)
+}
+
+pub fn encode_workout_fit(
+    workout: &StructuredWorkout,
+    session_id: &str,
+    created_at: DateTime<Utc>,
+) -> Vec<u8> {
+    let mut payload: Vec<u8> = Vec::new();
+
+    // 1. Global 0: file_id (local 0, little-endian, 5 fields)
+    payload.extend_from_slice(&[0x40, 0x00, 0x00]);
+    payload.extend_from_slice(&0u16.to_le_bytes());
+    payload.push(5);
+    payload.extend_from_slice(&[0, 1, 0x00]); // type (enum)
+    payload.extend_from_slice(&[1, 2, 0x84]); // manufacturer (uint16)
+    payload.extend_from_slice(&[2, 2, 0x84]); // product (uint16)
+    payload.extend_from_slice(&[3, 4, 0x8C]); // serial_number (uint32z)
+    payload.extend_from_slice(&[4, 4, 0x86]); // time_created (uint32)
+
+    let fit_time_created = (created_at.timestamp() - FIT_EPOCH_OFFSET_SECS).max(0) as u32;
+    let serial = deterministic_serial_number(session_id);
+
+    payload.push(0x00); // data local 0
+    payload.push(5); // file_type = 5 (workout)
+    payload.extend_from_slice(&1u16.to_le_bytes()); // manufacturer = 1 (Garmin)
+    payload.extend_from_slice(&65534u16.to_le_bytes()); // product
+    payload.extend_from_slice(&serial.to_le_bytes());
+    payload.extend_from_slice(&fit_time_created.to_le_bytes());
+
+    // 2. Global 26: workout (local 1, little-endian, 5 fields)
+    let wkt_name_bytes = utf8_null_terminated(&workout.name, 64);
+    payload.extend_from_slice(&[0x41, 0x00, 0x00]);
+    payload.extend_from_slice(&26u16.to_le_bytes());
+    payload.push(5);
+    payload.extend_from_slice(&[4, 1, 0x00]); // sport
+    payload.extend_from_slice(&[5, 4, 0x8C]); // capabilities
+    payload.extend_from_slice(&[6, 2, 0x84]); // num_valid_steps
+    payload.extend_from_slice(&[8, wkt_name_bytes.len() as u8, 0x07]); // wkt_name
+    payload.extend_from_slice(&[11, 1, 0x00]); // sub_sport
+
+    payload.push(0x01); // data local 1
+    payload.push(workout.sport as u8);
+    payload.extend_from_slice(&workout.capabilities.to_le_bytes());
+    let num_steps = workout.steps.len().min(u16::MAX as usize) as u16;
+    payload.extend_from_slice(&num_steps.to_le_bytes());
+    payload.extend_from_slice(&wkt_name_bytes);
+    payload.push(workout.sub_sport as u8);
+
+    // 3. Global 27: workout_step (local 2, little-endian, 9 fields)
+    const STEP_NAME_LEN: usize = 32;
+    payload.extend_from_slice(&[0x42, 0x00, 0x00]);
+    payload.extend_from_slice(&27u16.to_le_bytes());
+    payload.push(9);
+    payload.extend_from_slice(&[254, 2, 0x84]); // message_index
+    payload.extend_from_slice(&[0, STEP_NAME_LEN as u8, 0x07]); // wkt_step_name
+    payload.extend_from_slice(&[1, 1, 0x00]); // duration_type
+    payload.extend_from_slice(&[2, 4, 0x86]); // duration_value
+    payload.extend_from_slice(&[3, 1, 0x00]); // target_type
+    payload.extend_from_slice(&[4, 4, 0x86]); // target_value
+    payload.extend_from_slice(&[5, 4, 0x86]); // custom_target_value_low
+    payload.extend_from_slice(&[6, 4, 0x86]); // custom_target_value_high
+    payload.extend_from_slice(&[7, 1, 0x00]); // intensity
+
+    for (idx, step) in workout.steps.iter().enumerate() {
+        payload.push(0x02); // data local 2
+        payload.extend_from_slice(&(idx as u16).to_le_bytes());
+        payload.extend_from_slice(&utf8_fixed_null_padded(&step.name, STEP_NAME_LEN));
+        payload.push(step.duration_type as u8);
+        payload.extend_from_slice(&step.duration_value.to_le_bytes());
+        payload.push(step.target_type as u8);
+        payload.extend_from_slice(&step.target_value.to_le_bytes());
+        payload.extend_from_slice(&step.custom_target_low.to_le_bytes());
+        payload.extend_from_slice(&step.custom_target_high.to_le_bytes());
+        payload.push(step.intensity as u8);
+    }
+
+    // 14-byte FIT header (protocol 2.0 = 0x20, profile 21.165 = 0x52AD)
+    let mut header = Vec::with_capacity(14);
+    header.extend_from_slice(&[14u8, 0x20, 0xAD, 0x52]);
+    header.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    header.extend_from_slice(b".FIT");
+    let header_crc = fit_crc16(&header);
+    header.extend_from_slice(&header_crc.to_le_bytes());
+
+    let file_crc = fit_crc16(&payload);
+    let mut full = Vec::with_capacity(header.len() + payload.len() + 2);
+    full.extend_from_slice(&header);
+    full.extend_from_slice(&payload);
+    full.extend_from_slice(&file_crc.to_le_bytes());
+    full
+}
+
+pub fn decode_workout_fit(data: &[u8]) -> Result<DecodedFitWorkout, String> {
+    if data.len() < 16 {
+        return Err("Workout FIT data is truncated.".to_string());
+    }
+    let header_size = data[0] as usize;
+    if header_size != 14 || data.len() < header_size + 2 {
+        return Err("Invalid FIT header size.".to_string());
+    }
+    if &data[8..12] != b".FIT" {
+        return Err("Missing .FIT header signature.".to_string());
+    }
+
+    let protocol_version = data[1];
+    let profile_version = u16::from_le_bytes([data[2], data[3]]);
+    let data_size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    let header_crc = u16::from_le_bytes([data[12], data[13]]);
+    let computed_header_crc = fit_crc16(&data[..12]);
+    if header_crc != computed_header_crc {
+        return Err(format!(
+            "Header CRC-16 mismatch (expected 0x{computed_header_crc:04X}, got 0x{header_crc:04X})."
+        ));
+    }
+
+    let payload_start = header_size;
+    let payload_end = payload_start + data_size as usize;
+    if payload_end + 2 > data.len() {
+        return Err("Workout FIT payload is truncated.".to_string());
+    }
+
+    let file_crc = u16::from_le_bytes([data[payload_end], data[payload_end + 1]]);
+    let computed_file_crc = fit_crc16(&data[payload_start..payload_end]);
+    if file_crc != computed_file_crc {
+        return Err(format!(
+            "Payload CRC-16 mismatch (expected 0x{computed_file_crc:04X}, got 0x{file_crc:04X})."
+        ));
+    }
+
+    struct FieldDef {
+        num: u8,
+        size: usize,
+        base_type: u8,
+    }
+    struct Def {
+        global: u16,
+        big_endian: bool,
+        fields: Vec<FieldDef>,
+    }
+
+    fn read_uint(slice: &[u8], big_endian: bool) -> u32 {
+        let mut val: u32 = 0;
+        for (i, &b) in slice.iter().take(4).enumerate() {
+            let shift = 8 * (if big_endian { slice.len().min(4) - 1 - i } else { i }) as u32;
+            val |= (b as u32) << shift;
+        }
+        val
+    }
+
+    fn read_string(slice: &[u8]) -> String {
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        String::from_utf8_lossy(&slice[..end]).to_string()
+    }
+
+    let mut defs: HashMap<u8, Def> = HashMap::new();
+    let mut file_id: Option<DecodedFitFileId> = None;
+    let mut workout_header: Option<DecodedFitWorkoutHeader> = None;
+    let mut steps: Vec<DecodedFitWorkoutStep> = Vec::new();
+
+    let mut p = payload_start;
+    while p < payload_end {
+        let rec_header = data[p];
+        p += 1;
+        if (rec_header & 0x40) != 0 {
+            let local = rec_header & 0x0F;
+            let has_dev = (rec_header & 0x20) != 0;
+            if p + 5 > payload_end {
+                return Err("Truncated FIT definition message.".to_string());
+            }
+            let big_endian = data[p + 1] == 1;
+            let global = if big_endian {
+                u16::from_be_bytes([data[p + 2], data[p + 3]])
+            } else {
+                u16::from_le_bytes([data[p + 2], data[p + 3]])
+            };
+            let count = data[p + 4] as usize;
+            p += 5;
+            if p + count * 3 > payload_end {
+                return Err("Truncated FIT field definitions.".to_string());
+            }
+            let mut fields = Vec::with_capacity(count);
+            for i in 0..count {
+                fields.push(FieldDef {
+                    num: data[p + i * 3],
+                    size: data[p + i * 3 + 1] as usize,
+                    base_type: data[p + i * 3 + 2],
+                });
+            }
+            p += count * 3;
+            if has_dev {
+                if p >= payload_end {
+                    return Err("Truncated FIT developer fields.".to_string());
+                }
+                let dev_count = data[p] as usize;
+                p += 1 + dev_count * 3;
+            }
+            defs.insert(
+                local,
+                Def {
+                    global,
+                    big_endian,
+                    fields,
+                },
+            );
+        } else {
+            let local = rec_header & 0x0F;
+            let def = defs
+                .get(&local)
+                .ok_or_else(|| format!("Missing local definition {local}."))?;
+            let mut ints: HashMap<u8, u32> = HashMap::new();
+            let mut strings: HashMap<u8, String> = HashMap::new();
+            for field in &def.fields {
+                if p + field.size > payload_end {
+                    return Err("Truncated FIT data record.".to_string());
+                }
+                let slice = &data[p..(p + field.size)];
+                if (field.base_type & 0x1F) == 0x07 {
+                    strings.insert(field.num, read_string(slice));
+                } else {
+                    ints.insert(field.num, read_uint(slice, def.big_endian));
+                }
+                p += field.size;
+            }
+
+            match def.global {
+                0 => {
+                    file_id = Some(DecodedFitFileId {
+                        file_type: ints.get(&0).copied().unwrap_or(0xFF) as u8,
+                        manufacturer: ints.get(&1).copied().unwrap_or(0) as u16,
+                        product: ints.get(&2).copied().unwrap_or(0) as u16,
+                        serial_number: ints.get(&3).copied().unwrap_or(0),
+                        time_created_raw: ints.get(&4).copied().unwrap_or(0),
+                    });
+                }
+                26 => {
+                    workout_header = Some(DecodedFitWorkoutHeader {
+                        sport: ints.get(&4).copied().unwrap_or(0) as u8,
+                        sub_sport: ints.get(&11).copied().unwrap_or(0) as u8,
+                        capabilities: ints.get(&5).copied().unwrap_or(0),
+                        num_valid_steps: ints.get(&6).copied().unwrap_or(0) as u16,
+                        name: strings.remove(&8).unwrap_or_default(),
+                    });
+                }
+                27 => {
+                    steps.push(DecodedFitWorkoutStep {
+                        message_index: ints.get(&254).copied().unwrap_or(0) as u16,
+                        name: strings.remove(&0).unwrap_or_default(),
+                        duration_type: ints.get(&1).copied().unwrap_or(0xFF) as u8,
+                        duration_value: ints.get(&2).copied().unwrap_or(0),
+                        target_type: ints.get(&3).copied().unwrap_or(0xFF) as u8,
+                        target_value: ints.get(&4).copied().unwrap_or(0),
+                        custom_target_low: ints.get(&5).copied().unwrap_or(0),
+                        custom_target_high: ints.get(&6).copied().unwrap_or(0),
+                        intensity: ints.get(&7).copied().unwrap_or(0) as u8,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    steps.sort_by_key(|s| s.message_index);
+
+    Ok(DecodedFitWorkout {
+        header_size: header_size as u8,
+        protocol_version,
+        profile_version,
+        data_size,
+        header_crc,
+        computed_header_crc,
+        file_crc,
+        computed_file_crc,
+        file_id: file_id.ok_or_else(|| "Missing required FIT message: file_id (0)".to_string())?,
+        workout: workout_header
+            .ok_or_else(|| "Missing required FIT message: workout (26)".to_string())?,
+        steps,
+    })
+}
+
+// MARK: - Private Text Parsing & Encoding Helpers
+
+struct ParsedInterval {
+    reps: u32,
+    is_distance: bool,
+    duration_value: u32,
+    recovery_is_distance: bool,
+    recovery_value: u32,
+    step_label: String,
+}
+
+fn parse_interval_pattern(text: &str) -> Option<ParsedInterval> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        // Check word boundary before reps
+        if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        let reps_start = i;
+        while i < len && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let Ok(reps) = text[reps_start..i].parse::<u32>() else {
+            continue;
+        };
+        if !(2..=50).contains(&reps) {
+            continue;
+        }
+
+        // Skip optional whitespace
+        let mut j = i;
+        while j < len && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        // Match 'x', 'X', or UTF-8 '×' (C3 97)
+        if j < len && (bytes[j] == b'x' || bytes[j] == b'X') {
+            j += 1;
+        } else if j + 1 < len && bytes[j] == 0xC3 && bytes[j + 1] == 0x97 {
+            j += 2;
+        } else {
+            continue;
+        }
+
+        while j < len && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let val_start = j;
+        let mut saw_dot = false;
+        while j < len && (bytes[j].is_ascii_digit() || (!saw_dot && bytes[j] == b'.')) {
+            if bytes[j] == b'.' {
+                saw_dot = true;
+            }
+            j += 1;
+        }
+        if val_start == j {
+            continue;
+        }
+        let Ok(raw_val) = text[val_start..j].parse::<f64>() else {
+            continue;
+        };
+        if raw_val <= 0.0 || !raw_val.is_finite() {
+            continue;
+        }
+
+        while j < len && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let unit_start = j;
+        while j < len && bytes[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        if unit_start == j {
+            continue;
+        }
+        // Ensure word boundary after unit (not followed by digit)
+        if j < len && bytes[j].is_ascii_alphanumeric() {
+            continue;
+        }
+
+        let unit = text[unit_start..j].to_ascii_lowercase();
+        let (is_distance, duration_value, work_sec_est, unit_short) = match unit.as_str() {
+            "km" => (
+                true,
+                (raw_val * 100_000.0).round() as u32,
+                raw_val * 300.0,
+                "km",
+            ),
+            "m" => (
+                true,
+                (raw_val * 100.0).round() as u32,
+                (raw_val / 1000.0) * 300.0,
+                "m",
+            ),
+            "min" | "mins" | "minute" | "minutes" => (
+                false,
+                (raw_val * 60_000.0).round() as u32,
+                raw_val * 60.0,
+                "min",
+            ),
+            "sec" | "secs" | "s" => (false, (raw_val * 1_000.0).round() as u32, raw_val, "s"),
+            _ => continue,
+        };
+
+        let trailing = &text[j..];
+        let (rec_is_dist, rec_val) =
+            parse_recovery_duration(trailing, work_sec_est, is_distance, duration_value);
+        let val_fmt = if (raw_val.fract()).abs() < 1e-6 {
+            format!("{}", raw_val.round() as i64)
+        } else {
+            format!("{raw_val:.1}")
+        };
+
+        return Some(ParsedInterval {
+            reps,
+            is_distance,
+            duration_value,
+            recovery_is_distance: rec_is_dist,
+            recovery_value: rec_val,
+            step_label: format!("{val_fmt}{unit_short} Work"),
+        });
+    }
+
+    None
+}
+
+fn parse_recovery_duration(
+    trailing: &str,
+    work_sec_est: f64,
+    is_distance_work: bool,
+    work_val: u32,
+) -> (bool, u32) {
+    let lower = trailing.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let v_start = i;
+        let mut saw_dot = false;
+        while i < len && (bytes[i].is_ascii_digit() || (!saw_dot && bytes[i] == b'.')) {
+            if bytes[i] == b'.' {
+                saw_dot = true;
+            }
+            i += 1;
+        }
+        let Ok(val) = lower[v_start..i].parse::<f64>() else {
+            continue;
+        };
+        if val <= 0.0 {
+            continue;
+        }
+        let mut j = i;
+        while j < len && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let u_start = j;
+        while j < len && bytes[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        let unit = &lower[u_start..j];
+        let valid_unit = matches!(
+            unit,
+            "min" | "mins" | "minute" | "minutes" | "sec" | "secs" | "s" | "m"
+        );
+        if !valid_unit {
+            continue;
+        }
+        let before = lower[..v_start].trim_end();
+        let preceded_by_sep =
+            before.ends_with('/') || before.ends_with("w/") || before.ends_with("with");
+        let after = lower[j..].trim_start();
+        let followed_by_keyword = after.starts_with("rec")
+            || after.starts_with("rest")
+            || after.starts_with("recovery")
+            || after.starts_with("jog")
+            || after.starts_with("easy");
+
+        if preceded_by_sep || followed_by_keyword {
+            return if unit == "m" {
+                (true, (val * 100.0).round() as u32)
+            } else if unit.starts_with("min") {
+                (false, (val * 60_000.0).round() as u32)
+            } else {
+                (false, (val * 1_000.0).round() as u32)
+            };
+        }
+    }
+
+    if is_distance_work && work_val >= 40_000 {
+        return (false, 90_000);
+    }
+    let default_sec = (work_sec_est / 2.0).round().clamp(60.0, 180.0);
+    (false, (default_sec * 1_000.0).round() as u32)
+}
+
+fn parse_pace_target_mm_per_sec(text: &str) -> Option<(u32, u32)> {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let len = bytes.len();
+
+    let parse_mmss_at = |pos: usize| -> Option<(f64, usize)> {
+        let mut idx = pos;
+        if idx >= len || !bytes[idx].is_ascii_digit() {
+            return None;
+        }
+        let m_start = idx;
+        while idx < len && bytes[idx].is_ascii_digit() && idx - m_start < 2 {
+            idx += 1;
+        }
+        if idx >= len || bytes[idx] != b':' {
+            return None;
+        }
+        let mins = lower[m_start..idx].parse::<u32>().ok()?;
+        idx += 1;
+        if idx + 2 > len || !bytes[idx].is_ascii_digit() || !bytes[idx + 1].is_ascii_digit() {
+            return None;
+        }
+        let secs = lower[idx..idx + 2].parse::<u32>().ok()?;
+        if secs >= 60 {
+            return None;
+        }
+        idx += 2;
+        if idx < len && bytes[idx].is_ascii_digit() {
+            return None;
+        }
+        Some(((mins * 60 + secs) as f64, idx))
+    };
+
+    let mut i = 0;
+    while i < len {
+        if let Some((sec_a, after_a)) = parse_mmss_at(i) {
+            let mut j = after_a;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            // Range separator '-' or UTF-8 '–' (E2 80 93)
+            let has_dash = if j < len && bytes[j] == b'-' {
+                j += 1;
+                true
+            } else if j + 2 < len && bytes[j] == 0xE2 && bytes[j + 1] == 0x80 && bytes[j + 2] == 0x93
+            {
+                j += 3;
+                true
+            } else {
+                false
+            };
+
+            if has_dash {
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if let Some((sec_b, after_b)) = parse_mmss_at(j) {
+                    let mut k = after_b;
+                    while k < len && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k < len && bytes[k] == b'/' {
+                        k += 1;
+                        while k < len && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if lower[k..].starts_with("km") {
+                            let fast_sec = sec_a.min(sec_b);
+                            let slow_sec = sec_a.max(sec_b);
+                            if (120.0..=900.0).contains(&fast_sec)
+                                && (120.0..=900.0).contains(&slow_sec)
+                            {
+                                let low_mm = ((1000.0 / slow_sec) * 1000.0).round() as u32;
+                                let high_mm = ((1000.0 / fast_sec) * 1000.0).round() as u32;
+                                return Some((low_mm.min(high_mm), high_mm.max(low_mm + 1)));
+                            }
+                        }
+                    }
+                }
+            } else if j < len && bytes[j] == b'/' {
+                let mut k = j + 1;
+                while k < len && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if lower[k..].starts_with("km") && (120.0..=900.0).contains(&sec_a) {
+                    let fast_sec = (sec_a - 10.0).max(120.0);
+                    let slow_sec = sec_a + 10.0;
+                    let low_mm = ((1000.0 / slow_sec) * 1000.0).round() as u32;
+                    let high_mm = ((1000.0 / fast_sec) * 1000.0).round() as u32;
+                    return Some((low_mm.min(high_mm), high_mm.max(low_mm + 1)));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    None
+}
+
+fn resolve_fit_sport(session: &PlanSession) -> (FitWorkoutSport, FitWorkoutSubSport) {
+    match session.session_type {
+        RunTypology::TrailRun => (FitWorkoutSport::Running, FitWorkoutSubSport::Trail),
+        RunTypology::RunWalkReentry
+        | RunTypology::EasyAerobic
+        | RunTypology::LongRun
+        | RunTypology::HillWork
+        | RunTypology::TempoVt2
+        | RunTypology::SpeedIntervals => (FitWorkoutSport::Running, FitWorkoutSubSport::Generic),
+        RunTypology::Strength => (
+            FitWorkoutSport::Generic,
+            FitWorkoutSubSport::StrengthTraining,
+        ),
+        RunTypology::MobilityRecovery => (FitWorkoutSport::Generic, FitWorkoutSubSport::Generic),
+        RunTypology::CrossTrainAerobic => {
+            let hints = [
+                session.modality.as_deref(),
+                session.title.as_deref(),
+                session.purpose.as_deref(),
+                session.notes.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|s| s.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+            if hints.contains("swim") || hints.contains("pool") {
+                let open_water = hints.contains("open_water") || hints.contains("open water");
+                return (
+                    FitWorkoutSport::Swimming,
+                    if open_water {
+                        FitWorkoutSubSport::Generic
+                    } else {
+                        FitWorkoutSubSport::LapSwimming
+                    },
+                );
+            }
+            if hints.contains("cycl")
+                || hints.contains("bike")
+                || hints.contains("ride")
+                || hints.contains("spin")
+            {
+                let indoor =
+                    hints.contains("indoor") || hints.contains("trainer") || hints.contains("spin");
+                return (
+                    FitWorkoutSport::Cycling,
+                    if indoor {
+                        FitWorkoutSubSport::IndoorCycling
+                    } else {
+                        FitWorkoutSubSport::Generic
+                    },
+                );
+            }
+            (FitWorkoutSport::Generic, FitWorkoutSubSport::Generic)
+        }
+    }
+}
+
+fn display_sport_label(session: &PlanSession) -> String {
+    let (sport, sub_sport) = resolve_fit_sport(session);
+    match sport {
+        FitWorkoutSport::Running => {
+            if sub_sport == FitWorkoutSubSport::Trail {
+                "Trail Run".to_string()
+            } else {
+                "Running".to_string()
+            }
+        }
+        FitWorkoutSport::Cycling => {
+            if sub_sport == FitWorkoutSubSport::IndoorCycling {
+                "Indoor Cycling".to_string()
+            } else {
+                "Cycling".to_string()
+            }
+        }
+        FitWorkoutSport::Swimming => "Swimming".to_string(),
+        FitWorkoutSport::Generic => {
+            if session.session_type == RunTypology::Strength {
+                return "Strength".to_string();
+            }
+            if session.session_type == RunTypology::MobilityRecovery {
+                return "Mobility & Recovery".to_string();
+            }
+            if let Some(m) = session
+                .modality
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let mut words = Vec::new();
+                for part in m.split('_').filter(|p| !p.is_empty()) {
+                    let mut chars = part.chars();
+                    if let Some(first) = chars.next() {
+                        words.push(format!("{}{}", first.to_ascii_uppercase(), chars.as_str()));
+                    }
+                }
+                if !words.is_empty() {
+                    return words.join(" ");
+                }
+            }
+            "Cross-Training".to_string()
+        }
+    }
+}
+
+fn resolved_hr_cap(
+    session: &PlanSession,
+    config: Option<&AthleteConfig>,
+    runner_config: Option<&RunnerConfig>,
+) -> i32 {
+    if session.hr_cap_bpm > 0 {
+        return session.hr_cap_bpm;
+    }
+    match session.session_type {
+        RunTypology::TempoVt2 | RunTypology::SpeedIntervals => runner_config
+            .and_then(|r| r.vt2_bpm.or(r.lthr_bpm))
+            .or_else(|| config.and_then(|c| c.specs.vt1_ceiling_bpm.map(|v| v + 14)))
+            .unwrap_or(162),
+        RunTypology::CrossTrainAerobic => {
+            let base = config
+                .and_then(|c| c.medical.easy_hr_ceiling_bpm.or(c.specs.vt1_ceiling_bpm))
+                .or_else(|| runner_config.and_then(|r| r.vt1_bpm))
+                .unwrap_or(142);
+            let (sport, _) = resolve_fit_sport(session);
+            if sport == FitWorkoutSport::Swimming {
+                if let Some(offset) = config.and_then(|c| {
+                    c.availability
+                        .cross_training_profile
+                        .iter()
+                        .find(|s| s.modality == CrossTrainingModality::Swimming)
+                        .and_then(|s| s.hr_offset_bpm)
+                }) {
+                    return (base + offset).max(100);
+                }
+            }
+            base
+        }
+        _ => config
+            .and_then(|c| c.medical.easy_hr_ceiling_bpm.or(c.specs.vt1_ceiling_bpm))
+            .or_else(|| runner_config.and_then(|r| r.vt1_bpm))
+            .unwrap_or(145),
+    }
+}
+
+fn resolved_easy_hr_cap(
+    config: Option<&AthleteConfig>,
+    runner_config: Option<&RunnerConfig>,
+    fallback: i32,
+) -> i32 {
+    let configured = config
+        .and_then(|c| c.medical.easy_hr_ceiling_bpm.or(c.specs.vt1_ceiling_bpm))
+        .or_else(|| runner_config.and_then(|r| r.vt1_bpm))
+        .unwrap_or(fallback);
+    configured.min(fallback)
+}
+
+fn make_hr_target(high_bpm: i32) -> (u32, u32) {
+    let clamped_high = high_bpm.clamp(95, 220);
+    let clamped_low = (clamped_high - 15).max(80);
+    ((clamped_low + 100) as u32, (clamped_high + 100) as u32)
+}
+
+fn main_step_name(session: &PlanSession) -> &'static str {
+    match session.session_type {
+        RunTypology::RunWalkReentry => "Run-Walk Main",
+        RunTypology::EasyAerobic => "Easy Aerobic",
+        RunTypology::LongRun => "Long Run",
+        RunTypology::HillWork => "Hill Set",
+        RunTypology::TempoVt2 => "Tempo VT2",
+        RunTypology::SpeedIntervals => "Intervals",
+        RunTypology::TrailRun => "Trail Aerobic",
+        RunTypology::CrossTrainAerobic => "Aerobic XT",
+        RunTypology::Strength => "Strength",
+        RunTypology::MobilityRecovery => "Mobility",
+    }
+}
+
+fn resolved_planned_duration_minutes(session: &PlanSession) -> i64 {
+    if let Some(&max_dur) = session.target.duration_min.last().filter(|&&v| v > 0.0) {
+        return (max_dur.round() as i64).max(10);
+    }
+    if let Some(&min_dur) = session.target.duration_min.first().filter(|&&v| v > 0.0) {
+        return (min_dur.round() as i64).max(10);
+    }
+    if let Some(&dist_km) = session.target.distance_km.first().filter(|&&v| v > 0.0) {
+        return ((dist_km * 6.5).round() as i64).max(15);
+    }
+    45
+}
+
+fn resolved_timezone_id(config: Option<&AthleteConfig>) -> Option<String> {
+    let id = config
+        .map(|c| c.specs.timezone_identifier.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Europe/Madrid");
+    Some(id.to_string())
+}
+
+fn format_start_end_props(
+    date_str: &str,
+    duration_minutes: i64,
+    tz_id: Option<&str>,
+) -> (String, String) {
+    if let Ok(day) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
+        if let Some(start_dt) = day.and_hms_opt(7, 0, 0) {
+            let end_dt = start_dt + Duration::minutes(duration_minutes.max(10));
+            let s_fmt = start_dt.format("%Y%m%dT%H%M%S").to_string();
+            let e_fmt = end_dt.format("%Y%m%dT%H%M%S").to_string();
+            if let Some(tz) = tz_id.filter(|s| !s.eq_ignore_ascii_case("UTC") && !s.eq_ignore_ascii_case("GMT")) {
+                return (
+                    fold_ics_line(&format!("DTSTART;TZID={tz}:{s_fmt}")),
+                    fold_ics_line(&format!("DTEND;TZID={tz}:{e_fmt}")),
+                );
+            }
+            return (format!("DTSTART:{s_fmt}Z"), format!("DTEND:{e_fmt}Z"));
+        }
+    }
+    let compact = date_str.replace('-', "");
+    (
+        format!("DTSTART;VALUE=DATE:{compact}"),
+        format!("DTEND;VALUE=DATE:{compact}"),
+    )
+}
+
+fn format_range(values: &[f64], unit: &str, decimals: usize) -> Option<String> {
+    let positive: Vec<f64> = values
+        .iter()
+        .copied()
+        .filter(|v| *v > 0.0 && v.is_finite())
+        .collect();
+    let first = *positive.first()?;
+    let fmt_val = |v: f64| -> String {
+        if decimals == 0 {
+            format!("{}", v.round() as i64)
+        } else if v.fract().abs() < 1e-6 {
+            format!("{}", v as i64)
+        } else {
+            format!("{v:.decimals$}")
+        }
+    };
+    if let Some(&last) = positive.last() {
+        if (last - first).abs() > 0.05 {
+            return Some(format!(
+                "{}–{} {unit}",
+                fmt_val(first.min(last)),
+                fmt_val(first.max(last))
+            ));
+        }
+    }
+    Some(format!("{} {unit}", fmt_val(first)))
+}
+
+fn deterministic_serial_number(session_id: &str) -> u32 {
+    let mut hash: u32 = 2_166_136_261;
+    for &b in session_id.as_bytes() {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
+fn utf8_null_terminated(text: &str, max_bytes: usize) -> Vec<u8> {
+    let limit = max_bytes.saturating_sub(1).max(1);
+    let mut bytes = Vec::with_capacity(text.len().min(limit) + 1);
+    for ch in text.chars() {
+        let mut buf = [0u8; 4];
+        let encoded = ch.encode_utf8(&mut buf).as_bytes();
+        if bytes.len() + encoded.len() > limit {
+            break;
+        }
+        bytes.extend_from_slice(encoded);
+    }
+    bytes.push(0);
+    bytes
+}
+
+fn utf8_fixed_null_padded(text: &str, exact_len: usize) -> Vec<u8> {
+    let mut bytes = utf8_null_terminated(text, exact_len);
+    if bytes.len() < exact_len {
+        bytes.resize(exact_len, 0);
+    }
+    bytes
+}

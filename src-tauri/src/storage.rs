@@ -19,6 +19,14 @@ pub enum StorageError {
     Sqlite(#[from] rusqlite::Error),
     #[error("Keyring error: {0}")]
     Keyring(String),
+    #[error("Revision mismatch on {file}: expected {expected}, found {actual}.")]
+    RevisionMismatch {
+        file: String,
+        expected: i32,
+        actual: i32,
+    },
+    #[error("Invalid input: {0}")]
+    InvalidInput(String),
 }
 
 fn default_true_bool() -> bool {
@@ -147,6 +155,143 @@ impl SharedStore {
             return Ok(Some(rolled));
         }
         Ok(Some(plan))
+    }
+
+    pub fn reschedule_plan_session(
+        &self,
+        session_id: &str,
+        new_date: &str,
+        expected_revision: Option<i32>,
+        updated_by: &str,
+    ) -> Result<PlanFile, StorageError> {
+        let trimmed_date = new_date.trim();
+        if trimmed_date.len() != 10
+            || NaiveDate::parse_from_str(trimmed_date, "%Y-%m-%d").is_err()
+        {
+            return Err(StorageError::InvalidInput(format!(
+                "Invalid target date '{new_date}' (expected YYYY-MM-DD)."
+            )));
+        }
+
+        let mut plan = self
+            .read_json::<PlanFile>("plan.json")?
+            .ok_or_else(|| StorageError::InvalidInput("No active plan.json found.".to_string()))?;
+
+        if let Some(expected) = expected_revision {
+            if plan.revision != expected {
+                return Err(StorageError::RevisionMismatch {
+                    file: "plan.json".to_string(),
+                    expected,
+                    actual: plan.revision,
+                });
+            }
+        }
+
+        let idx = plan
+            .sessions
+            .iter()
+            .position(|s| s.id == session_id)
+            .ok_or_else(|| {
+                StorageError::InvalidInput(format!(
+                    "Session '{session_id}' not found in plan.json."
+                ))
+            })?;
+
+        plan.sessions[idx].date = trimmed_date.to_string();
+        if trimmed_date < plan.covers.from.as_str() {
+            plan.covers.from = trimmed_date.to_string();
+        }
+        if trimmed_date > plan.covers.to.as_str() {
+            plan.covers.to = trimmed_date.to_string();
+        }
+        plan.sessions
+            .sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.id.cmp(&b.id)));
+        plan.revision += 1;
+        plan.updated_at = chrono::Utc::now().to_rfc3339();
+        plan.updated_by = updated_by.to_string();
+
+        let target = self.root_dir.join("plan.json");
+        self.copy_to_backups_if_exists(&target)?;
+        self.write_json_atomic("plan.json", &plan)?;
+        Ok(plan)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_plan_session(
+        &self,
+        session_id: &str,
+        title: Option<Option<String>>,
+        session_type: Option<RunTypology>,
+        distance_km: Option<Vec<f64>>,
+        duration_min: Option<Vec<f64>>,
+        hr_cap_bpm: Option<i32>,
+        notes: Option<Option<String>>,
+        expected_revision: Option<i32>,
+        updated_by: &str,
+    ) -> Result<PlanFile, StorageError> {
+        let mut plan = self
+            .read_json::<PlanFile>("plan.json")?
+            .ok_or_else(|| StorageError::InvalidInput("No active plan.json found.".to_string()))?;
+
+        if let Some(expected) = expected_revision {
+            if plan.revision != expected {
+                return Err(StorageError::RevisionMismatch {
+                    file: "plan.json".to_string(),
+                    expected,
+                    actual: plan.revision,
+                });
+            }
+        }
+
+        let session = plan
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == session_id)
+            .ok_or_else(|| {
+                StorageError::InvalidInput(format!(
+                    "Session '{session_id}' not found in plan.json."
+                ))
+            })?;
+
+        if let Some(opt_title) = title {
+            session.title = opt_title
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty());
+        }
+        if let Some(next_type) = session_type {
+            session.session_type = next_type;
+        }
+        if let Some(dist) = distance_km {
+            session.target.distance_km = dist
+                .into_iter()
+                .filter(|v| v.is_finite())
+                .map(|v| ((v.max(0.0)) * 10.0).round() / 10.0)
+                .collect();
+        }
+        if let Some(dur) = duration_min {
+            session.target.duration_min = dur
+                .into_iter()
+                .filter(|v| v.is_finite())
+                .map(|v| v.max(0.0).round())
+                .collect();
+        }
+        if let Some(hr) = hr_cap_bpm {
+            session.hr_cap_bpm = hr.clamp(80, 220);
+        }
+        if let Some(opt_notes) = notes {
+            session.notes = opt_notes
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty());
+        }
+
+        plan.revision += 1;
+        plan.updated_at = chrono::Utc::now().to_rfc3339();
+        plan.updated_by = updated_by.to_string();
+
+        let target = self.root_dir.join("plan.json");
+        self.copy_to_backups_if_exists(&target)?;
+        self.write_json_atomic("plan.json", &plan)?;
+        Ok(plan)
     }
 
     pub fn load_athlete_config(&self) -> Result<Option<AthleteConfig>, StorageError> {

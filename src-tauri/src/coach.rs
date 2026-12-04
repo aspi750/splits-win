@@ -2420,6 +2420,8 @@ pub fn starter_plan_file(config: &AthleteConfig, summary: &TrainingHistorySummar
             modality: None,
             purpose: None,
             rpe_cap: None,
+            title: None,
+            notes: None,
         });
         last_offset = Some(offset);
         if sessions.len() >= 3 {
@@ -3561,6 +3563,68 @@ pub fn build_volatile_turn_context_with_fit_cache(
         sections.push(format!(
             "=== LIVE READINESS & GATEKEEPER (readiness_state.json) ===\n{}",
             r_lines.join("\n")
+        ));
+    }
+
+    if let Some(plan) = store.read_json::<PlanFile>("plan.json").ok().flatten() {
+        let mut sorted = plan.sessions.clone();
+        sorted.sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.id.cmp(&b.id)));
+        let lines: Vec<String> = sorted
+            .iter()
+            .map(|s| {
+                let dist = s
+                    .target
+                    .distance_km
+                    .iter()
+                    .map(|v| format!("{v:.1}"))
+                    .collect::<Vec<_>>()
+                    .join("-");
+                let dur = s
+                    .target
+                    .duration_min
+                    .iter()
+                    .map(|v| format!("{}", v.round() as i64))
+                    .collect::<Vec<_>>()
+                    .join("-");
+                let dist_txt = if dist.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {dist} km")
+                };
+                let dur_txt = if dur.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {dur} min")
+                };
+                let note_txt = s
+                    .resolved_notes()
+                    .map(|n| format!(" · notes: {n}"))
+                    .unwrap_or_default();
+                format!(
+                    "- {} | {} [{}]{dist_txt}{dur_txt} · HR <= {} bpm{note_txt}",
+                    s.date,
+                    s.resolved_title(),
+                    s.session_type.as_str(),
+                    s.hr_cap_bpm
+                )
+            })
+            .collect();
+        let status_str = serde_json::to_value(&plan.status)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "valid".to_string());
+        let body = if lines.is_empty() {
+            "(no sessions scheduled)".to_string()
+        } else {
+            lines.join("\n")
+        };
+        sections.push(format!(
+            "=== ACTIVE PLAN SCHEDULE (plan.json) ===\nstatus={status_str} rev={} covers={}..{} phase={} max_weekly_km={:.1}\n{body}",
+            plan.revision,
+            plan.covers.from,
+            plan.covers.to,
+            plan.envelope.mesocycle_phase,
+            plan.envelope.max_weekly_km
         ));
     }
 

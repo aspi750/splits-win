@@ -1033,6 +1033,22 @@ impl RunTypology {
                 | RunTypology::TrailRun
         )
     }
+
+    pub fn from_str_lossy(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "run_walk_reentry" => Some(RunTypology::RunWalkReentry),
+            "easy_aerobic" => Some(RunTypology::EasyAerobic),
+            "long_run" => Some(RunTypology::LongRun),
+            "hill_work" => Some(RunTypology::HillWork),
+            "tempo_vt2" => Some(RunTypology::TempoVt2),
+            "speed_intervals" => Some(RunTypology::SpeedIntervals),
+            "trail_run" => Some(RunTypology::TrailRun),
+            "cross_train_aerobic" => Some(RunTypology::CrossTrainAerobic),
+            "strength" => Some(RunTypology::Strength),
+            "mobility_recovery" => Some(RunTypology::MobilityRecovery),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1075,6 +1091,36 @@ pub struct PlanSession {
     pub purpose: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rpe_cap: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+impl PlanSession {
+    pub fn resolved_title(&self) -> String {
+        if let Some(t) = self.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return t.to_string();
+        }
+        if let Some(p) = self.purpose.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return p.to_string();
+        }
+        self.session_type.display_name().to_string()
+    }
+
+    pub fn resolved_notes(&self) -> Option<String> {
+        if let Some(n) = self.notes.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(n.to_string());
+        }
+        if let Some(t) = self.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(p) = self.purpose.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !p.eq_ignore_ascii_case(t) {
+                    return Some(p.to_string());
+                }
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
