@@ -691,13 +691,20 @@ export function GearView({
                 </span>
               )}
               {card.includes_garmin_baseline && (
-                <span className="pill neutral">Garmin odometer</span>
+                <span className="pill neutral gear-odometer-pill">Garmin odometer</span>
               )}
             </div>
             <div className="muted gear-card-meta">
               <span>
-                {card.run_count} runs ({card.biomechanics.session_count} with 1Hz forensics)
+                {card.run_count} runs
+                <span className="gear-meta-forensics-full">
+                  {" "}
+                  ({card.biomechanics.session_count} with 1Hz forensics)
+                </span>
               </span>
+              {card.includes_garmin_baseline && (
+                <span className="gear-odometer-meta">· Garmin odometer</span>
+              )}
               {card.last_used_date && <span>· Last run {formatDateShort(card.last_used_date)}</span>}
               {card.most_recent_run_title && <span>· {card.most_recent_run_title}</span>}
             </div>
@@ -901,22 +908,24 @@ export function GearView({
     <div className="gear-view">
       <div className="gear-header">
         <div>
-          <h2>Gear &amp; Shoe Wear Forensics</h2>
-          <p className="muted" style={{ margin: "4px 0 0", fontSize: 13 }}>
+          <h2 className="gear-title-full">Gear &amp; Shoe Wear Forensics</h2>
+          <h2 className="gear-title-compact">Gear &amp; Shoe Wear</h2>
+          <p className="muted gear-subtitle" style={{ margin: "4px 0 0", fontSize: 13 }}>
             Rotation eligibility, post-baseline mileage tracking &amp; offline 1Hz cushioning
             degradation alerts.
           </p>
         </div>
         <button
           type="button"
-          className="primary"
+          className="primary gear-add-btn"
           onClick={() => {
             setActionError(null);
             setAddModalOpen(true);
           }}
         >
           <Plus size={15} />
-          <span>Add Shoe</span>
+          <span className="gear-add-label-full">Add Shoe</span>
+          <span className="gear-add-label-compact">Add</span>
         </button>
       </div>
 
@@ -948,19 +957,28 @@ export function GearView({
 
       <div className="gear-kpi-strip">
         <div className="card gear-kpi-card">
-          <span className="muted gear-kpi-label">Eligible / Gated</span>
+          <span className="muted gear-kpi-label">
+            <span className="gear-kpi-label-full">Eligible / Gated</span>
+            <span className="gear-kpi-label-compact">Eligible / Gated</span>
+          </span>
           <strong className="gear-kpi-value">
             {snapshot?.eligible_count ?? 0} / {snapshot?.gated_count ?? 0}
           </strong>
         </div>
         <div className="card gear-kpi-card">
-          <span className="muted gear-kpi-label">Total Logged km</span>
+          <span className="muted gear-kpi-label">
+            <span className="gear-kpi-label-full">Total Logged km</span>
+            <span className="gear-kpi-label-compact">Logged km</span>
+          </span>
           <strong className="gear-kpi-value">
             {(snapshot?.total_logged_km ?? 0).toFixed(1)} km
           </strong>
         </div>
         <div className="card gear-kpi-card">
-          <span className="muted gear-kpi-label">Active Alerts</span>
+          <span className="muted gear-kpi-label">
+            <span className="gear-kpi-label-full">Active Alerts</span>
+            <span className="gear-kpi-label-compact">Alerts</span>
+          </span>
           <strong
             className={`gear-kpi-value ${
               (snapshot?.active_alert_count ?? 0) > 0 ? "alert" : ""

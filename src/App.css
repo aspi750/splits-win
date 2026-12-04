@@ -1417,7 +1417,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bord
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 12px;
+  padding: 8px 16px 8px 12px;
   margin: -14px -12px 14px;
   background: var(--bg);
   border-bottom: 1px solid var(--border);
@@ -1947,7 +1947,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bord
   }
 
   .insights-subnav {
-    padding: 6px 12px;
+    padding: 6px 16px 6px 12px;
   }
 
   .insights-pill-btn {
@@ -2873,9 +2873,134 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bord
   gap: 12px;
 }
 
+.gear-title-compact,
+.gear-add-label-compact,
+.gear-kpi-label-compact,
+.gear-odometer-meta {
+  display: none;
+}
+
 @media (max-width: 599px) {
+  .gear-view {
+    gap: 12px;
+  }
+
+  .gear-header {
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .gear-title-full,
+  .gear-subtitle,
+  .gear-add-label-full,
+  .gear-kpi-label-full,
+  .gear-odometer-pill,
+  .gear-meta-forensics-full {
+    display: none;
+  }
+
+  .gear-title-compact {
+    display: block;
+    font-size: 20px;
+    margin: 0;
+  }
+
+  .gear-add-label-compact,
+  .gear-kpi-label-compact,
+  .gear-odometer-meta {
+    display: inline;
+  }
+
+  .gear-add-btn {
+    padding: 7px 12px;
+    font-size: 13px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
   .gear-kpi-strip {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .gear-kpi-card {
+    padding: 10px 8px;
+    gap: 2px;
+  }
+
+  .gear-kpi-label {
+    font-size: 11px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .gear-kpi-value {
+    font-size: 17px;
+    white-space: nowrap;
+  }
+
+  .gear-cards-list,
+  .gear-pending-list {
+    gap: 10px;
+  }
+
+  .gear-shoe-card {
+    padding: 12px;
+    gap: 8px;
+  }
+
+  .gear-card-top {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .gear-card-name-row {
+    gap: 6px;
+  }
+
+  .gear-shoe-name {
+    font-size: 15px;
+    line-height: 1.25;
+  }
+
+  .gear-card-meta {
+    font-size: 12px;
+    gap: 4px;
+    flex-wrap: nowrap;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .gear-card-actions {
+    width: 100%;
+    gap: 8px;
+  }
+
+  .gear-status-pills {
+    flex: 1;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .gear-status-pill {
+    padding: 6px 4px;
+    text-align: center;
+    font-size: 12px;
+  }
+
+  .gear-icon-btn {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
   }
 
   .gear-editor-grid,

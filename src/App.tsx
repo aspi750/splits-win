@@ -568,6 +568,7 @@ export default function App() {
     typeof navigator !== "undefined" && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
   const [layoutTier, setLayoutTier] = useState<LayoutTier>(computeLayoutTier);
   const [lastInsightsTab, setLastInsightsTab] = useState<NavTab>("trends");
+  const activeInsightsPillRef = useRef<HTMLButtonElement | null>(null);
   const navHistoryRef = useRef<NavTab[]>([]);
   const prevTabRef = useRef<NavTab>("today");
   const skipHistoryPushRef = useRef(false);
@@ -800,8 +801,17 @@ export default function App() {
   useEffect(() => {
     if (INSIGHTS_TAB_SET.has(tab)) {
       setLastInsightsTab(tab);
+      if (layoutTier === "compact") {
+        requestAnimationFrame(() => {
+          activeInsightsPillRef.current?.scrollIntoView({
+            behavior: "smooth",
+            inline: "center",
+            block: "nearest",
+          });
+        });
+      }
     }
-  }, [tab]);
+  }, [tab, layoutTier]);
 
   useEffect(() => {
     const prev = prevTabRef.current;
@@ -2410,6 +2420,7 @@ export default function App() {
             {INSIGHTS_TABS.map((item) => (
               <button
                 key={item.id}
+                ref={tab === item.id ? activeInsightsPillRef : undefined}
                 type="button"
                 role="tab"
                 aria-selected={tab === item.id}
