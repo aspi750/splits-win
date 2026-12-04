@@ -9,6 +9,7 @@ import {
   Clock,
   Download,
   Edit3,
+  Footprints,
   Heart,
   MessageSquare,
   RefreshCw,
@@ -27,8 +28,22 @@ import {
   type WorkoutExportPayload,
 } from "../types";
 
-export type CalendarViewMode = "month" | "two_weeks";
+export type CalendarViewMode = "day" | "week" | "month";
 export type PlannedSessionStatus = "Completed" | "Upcoming" | "Adapted" | "Missed";
+
+let activeCalendarCloseFn: (() => void) | null = null;
+
+/**
+ * Closes any currently open Calendar overlay/popout/modal.
+ * Returns true if an overlay was open and closed, false otherwise.
+ */
+export function closeActiveCalendarOverlay(): boolean {
+  if (activeCalendarCloseFn) {
+    activeCalendarCloseFn();
+    return true;
+  }
+  return false;
+}
 
 const RUN_TYPOLOGY_OPTIONS: { value: string; label: string }[] = [
   { value: "run_walk_reentry", label: "Run-Walk Re-entry" },
@@ -52,7 +67,9 @@ interface CalendarViewProps {
   error: string | null;
   onRefresh: () => Promise<void>;
   onOpenActivity: (garminId: number) => void;
+  onAnalyzeActivity: (activity: ActivityRecord) => void;
   onAskCoachSwap: (session: PlanSession) => void;
+  onOpenGear: () => void;
   onPlanMutated: () => Promise<void>;
 }
 
@@ -101,15 +118,8 @@ function toIsoDateLocal(d: Date): string {
   return `${y}-${m}-${day}`;
 }
 
-function parseIsoDateLocal(s: string): Date {
-  const [y, m, d] = s.split("-").map(Number);
-  if (!y || !m || !d) return new Date();
-  return new Date(y, m - 1, d);
-}
-
 function addDaysLocal(d: Date, days: number): Date {
-  const copy = new Date(d.getFullYear(), d.getMonth(), d.getDate() + days);
-  return copy;
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + days);
 }
 
 function startOfIsoWeek(d: Date): Date {
@@ -119,9 +129,9 @@ function startOfIsoWeek(d: Date): Date {
 }
 
 function buildDisplayWeeks(anchorDate: Date, mode: CalendarViewMode): Date[][] {
-  if (mode === "two_weeks") {
+  if (mode === "day" || mode === "week") {
     const mon = startOfIsoWeek(anchorDate);
-    return [0, 1].map((w) => Array.from({ length: 7 }, (_, i) => addDaysLocal(mon, w * 7 + i)));
+    return [Array.from({ length: 7 }, (_, i) => addDaysLocal(mon, i))];
   }
 
   const firstOfMonth = new Date(anchorDate.getFullYear(), anchorDate.getMonth(), 1);
@@ -206,6 +216,21 @@ function sportPillColor(typeKey: string): string {
   }
 }
 
+function sportLabel(typeKey: string): string {
+  switch (classifySportFamily(typeKey)) {
+    case "running":
+      return "Running";
+    case "swimming":
+      return "Swimming";
+    case "cycling":
+      return "Cycling";
+    case "strength_hiit":
+      return "Strength / HIIT";
+    default:
+      return "Cardio / XT";
+  }
+}
+
 function formatRange(vals: number[], unit: string, decimals: number): string {
   const pos = vals.filter((v) => v > 0 && Number.isFinite(v));
   if (pos.length === 0) return "Open";
@@ -222,6 +247,24 @@ function formatDurationCompact(sec: number): string {
     return `${Math.floor(mins / 60)}h ${mins % 60}m`;
   }
   return `${mins} min`;
+}
+
+function formatActivityPaceOrSpeed(act: ActivityRecord): string {
+  const sec = act.moving_duration_sec > 0 ? act.moving_duration_sec : act.duration_sec;
+  if (!(act.distance_m > 50 && sec > 0)) return "—";
+  const fam = classifySportFamily(act.type_key);
+  if (fam === "swimming") {
+    const secPer100 = sec / (act.distance_m / 100);
+    const total = Math.round(secPer100);
+    return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}/100m`;
+  }
+  if (fam === "cycling") {
+    const kmh = (act.distance_m / 1000) / (sec / 3600);
+    return `${kmh.toFixed(1)} km/h`;
+  }
+  const secPerKm = sec / (act.distance_m / 1000);
+  const total = Math.round(secPerKm);
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}/km`;
 }
 
 function resolveEligibleShoeForSession(
@@ -306,20 +349,26 @@ export function CalendarView({
   error,
   onRefresh,
   onOpenActivity,
+  onAnalyzeActivity,
   onAskCoachSwap,
+  onOpenGear,
   onPlanMutated,
 }: CalendarViewProps) {
   const [isFoldedPhone, setIsFoldedPhone] = useState<boolean>(() =>
     typeof window !== "undefined" ? window.innerWidth <= 520 : false
   );
   const [viewMode, setViewMode] = useState<CalendarViewMode>(() =>
-    typeof window !== "undefined" && window.innerWidth <= 520 ? "two_weeks" : "two_weeks"
+    typeof window !== "undefined" && window.innerWidth <= 520 ? "week" : "month"
   );
   const [anchorDate, setAnchorDate] = useState<Date>(() => new Date());
   const todayKey = useMemo(() => toIsoDateLocal(new Date()), []);
-  const [selectedDayKey, setSelectedDayKey] = useState<string>(todayKey);
+  const anchorKey = useMemo(() => toIsoDateLocal(anchorDate), [anchorDate]);
   const [banner, setBanner] = useState<{ text: string; isError: boolean } | null>(null);
   const [busyAction, setBusyAction] = useState(false);
+
+  // Event Pop-Out states
+  const [popoutSession, setPopoutSession] = useState<PlanSession | null>(null);
+  const [popoutActivity, setPopoutActivity] = useState<ActivityRecord | null>(null);
 
   // Reschedule modal state
   const [rescheduleTarget, setRescheduleTarget] = useState<PlanSession | null>(null);
@@ -338,13 +387,45 @@ export function CalendarView({
 
   useEffect(() => {
     const onResize = () => {
-      const folded = window.innerWidth <= 520;
-      setIsFoldedPhone(folded);
-      if (folded) setViewMode("two_weeks");
+      setIsFoldedPhone(window.innerWidth <= 520);
     };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
+
+  const hasOpenOverlay = Boolean(
+    rescheduleTarget || editTarget || popoutSession || popoutActivity
+  );
+
+  useEffect(() => {
+    if (!hasOpenOverlay) {
+      activeCalendarCloseFn = null;
+      return;
+    }
+    const closeTop = () => {
+      if (rescheduleTarget) {
+        setRescheduleTarget(null);
+      } else if (editTarget) {
+        setEditTarget(null);
+      } else if (popoutSession) {
+        setPopoutSession(null);
+      } else if (popoutActivity) {
+        setPopoutActivity(null);
+      }
+    };
+    activeCalendarCloseFn = closeTop;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeTop();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      if (activeCalendarCloseFn === closeTop) {
+        activeCalendarCloseFn = null;
+      }
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [hasOpenOverlay, rescheduleTarget, editTarget, popoutSession, popoutActivity]);
 
   const plan = data?.plan ?? null;
   const outcomes = data?.outcomes ?? [];
@@ -383,36 +464,53 @@ export function CalendarView({
   }, [data?.daily_load]);
 
   const displayWeeks = useMemo(
-    () => buildDisplayWeeks(anchorDate, isFoldedPhone ? "two_weeks" : viewMode),
-    [anchorDate, isFoldedPhone, viewMode]
+    () => buildDisplayWeeks(anchorDate, viewMode),
+    [anchorDate, viewMode]
   );
 
   const periodTitle = useMemo(() => {
-    if (!isFoldedPhone && viewMode === "month") {
+    if (viewMode === "day") {
+      return anchorDate.toLocaleDateString(undefined, {
+        weekday: isFoldedPhone ? "short" : "long",
+        month: "short",
+        day: "numeric",
+        year: isFoldedPhone ? undefined : "numeric",
+      });
+    }
+    if (viewMode === "month") {
       return anchorDate.toLocaleDateString(undefined, { month: "long", year: "numeric" });
     }
-    const first = displayWeeks[0]?.[0];
-    const lastWeek = displayWeeks[displayWeeks.length - 1];
-    const last = lastWeek?.[lastWeek.length - 1];
-    if (!first || !last) return "2 Weeks";
+    const week = displayWeeks[0];
+    const first = week?.[0];
+    const last = week?.[week.length - 1];
+    if (!first || !last) return "Week";
     const fmt = (d: Date) => d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
     return `${fmt(first)} – ${fmt(last)}`;
   }, [anchorDate, displayWeeks, isFoldedPhone, viewMode]);
 
   function shiftPeriod(direction: number) {
-    if (!isFoldedPhone && viewMode === "month") {
-      setAnchorDate(new Date(anchorDate.getFullYear(), anchorDate.getMonth() + direction, 1));
+    if (viewMode === "day") {
+      setAnchorDate(addDaysLocal(anchorDate, direction));
+    } else if (viewMode === "week") {
+      setAnchorDate(addDaysLocal(anchorDate, direction * 7));
     } else {
-      setAnchorDate(addDaysLocal(anchorDate, direction * 14));
+      setAnchorDate(new Date(anchorDate.getFullYear(), anchorDate.getMonth() + direction, 1));
     }
   }
 
+  function focusDayInDayView(date: Date) {
+    setAnchorDate(date);
+    setViewMode("day");
+  }
+
   function openReschedule(session: PlanSession) {
+    setPopoutSession(null);
     setRescheduleTarget(session);
     setRescheduleDate(session.date);
   }
 
   function openEdit(session: PlanSession) {
+    setPopoutSession(null);
     setEditTarget(session);
     setEditTitle(session.title ?? resolvedSessionTitle(session));
     setEditType(session.type);
@@ -438,7 +536,6 @@ export function CalendarView({
         newDate: rescheduleDate,
         expectedRevision: plan?.revision ?? null,
       });
-      setSelectedDayKey(rescheduleDate);
       setRescheduleTarget(null);
       setBanner({
         text: `Moved "${resolvedSessionTitle(rescheduleTarget)}" to ${rescheduleDate} (rev ${res.plan.revision}).`,
@@ -557,16 +654,7 @@ export function CalendarView({
     }
   }
 
-  const selectedPlanned = sessionsByDay.get(selectedDayKey) ?? [];
-  const selectedCompleted = activitiesByDay.get(selectedDayKey) ?? [];
-  const selectedDayDate = parseIsoDateLocal(selectedDayKey);
-  const selectedDayTitle = selectedDayDate.toLocaleDateString(undefined, {
-    weekday: "long",
-    month: "short",
-    day: "numeric",
-  });
-
-  function renderWeekSummaryCard(weekDates: Date[]) {
+  function computeWeekStats(weekDates: Date[]) {
     const keys = weekDates.map(toIsoDateLocal);
     const weekActs = keys.flatMap((k) => activitiesByDay.get(k) ?? []);
     const weekPlans = keys.flatMap((k) => sessionsByDay.get(k) ?? []);
@@ -576,33 +664,37 @@ export function CalendarView({
     const allKm = weekActs.reduce((acc, a) => acc + a.distance_m / 1000, 0);
     const doneKm = runKm > 0 ? runKm : allKm;
     const planKm = weekPlans.reduce((acc, s) => acc + (s.target.distance_km[0] ?? 0), 0);
-    const weekEndLoad = [...keys].reverse().map((k) => loadByDay.get(k)).find(Boolean);
+    const weekEndLoad = [...keys].reverse().map((k) => loadByDay.get(k)).find(Boolean) ?? null;
+    return { doneKm, planKm, doneCount: weekActs.length, planCount: weekPlans.length, weekEndLoad };
+  }
 
+  function renderWeekSummaryCard(weekDates: Date[]) {
+    const stats = computeWeekStats(weekDates);
     return (
       <div className="cal-week-summary">
-        <div className="cal-week-km-done">{doneKm.toFixed(1)} km done</div>
-        <div className="cal-week-km-plan">{planKm.toFixed(1)} km plan</div>
+        <div className="cal-week-km-done">{stats.doneKm.toFixed(1)} km done</div>
+        <div className="cal-week-km-plan">{stats.planKm.toFixed(1)} km plan</div>
         <div className="cal-week-counts">
-          {weekActs.length} done · {weekPlans.length} plan
+          {stats.doneCount} done · {stats.planCount} plan
         </div>
-        {weekEndLoad ? (
+        {stats.weekEndLoad ? (
           <div className="cal-week-load">
             <span>
-              CTL {Math.round(weekEndLoad.ctl)} · ATL {Math.round(weekEndLoad.atl)}
+              CTL {Math.round(stats.weekEndLoad.ctl)} · ATL {Math.round(stats.weekEndLoad.atl)}
             </span>
             <span
               style={{
                 color:
-                  weekEndLoad.tsb < -25
+                  stats.weekEndLoad.tsb < -25
                     ? "var(--red)"
-                    : weekEndLoad.tsb < -10
+                    : stats.weekEndLoad.tsb < -10
                     ? "var(--amber)"
                     : "var(--accent-primary)",
                 fontWeight: 600,
               }}
             >
-              TSB {weekEndLoad.tsb >= 0 ? "+" : ""}
-              {Math.round(weekEndLoad.tsb)}
+              TSB {stats.weekEndLoad.tsb >= 0 ? "+" : ""}
+              {Math.round(stats.weekEndLoad.tsb)}
             </span>
           </div>
         ) : (
@@ -612,28 +704,105 @@ export function CalendarView({
     );
   }
 
+  function renderCompletedPill(act: ActivityRecord, compactLabel = false) {
+    return (
+      <button
+        key={act.garmin_id}
+        type="button"
+        className="cal-completed-pill"
+        style={{ background: sportPillColor(act.type_key) }}
+        onClick={(e) => {
+          e.stopPropagation();
+          setPopoutActivity(act);
+        }}
+        title={act.name || act.type_key}
+      >
+        <ActivityIcon size={11} style={{ flexShrink: 0 }} />
+        <span className="cal-pill-text">
+          {compactLabel
+            ? act.distance_m > 50
+              ? `${(act.distance_m / 1000).toFixed(1)} km`
+              : formatDurationCompact(act.duration_sec)
+            : `${act.name || act.type_key} · ${
+                act.distance_m > 50
+                  ? `${(act.distance_m / 1000).toFixed(1)} km`
+                  : formatDurationCompact(act.duration_sec)
+              }`}
+        </span>
+      </button>
+    );
+  }
+
+  function renderPlannedPill(s: PlanSession, dayActs: ActivityRecord[], showTextBadge: boolean) {
+    const status = resolveSessionStatus(s, dayActs, outcomes, todayTarget, todayKey);
+    const clr = statusColors(status);
+    const metricText = s.target.distance_km[0]
+      ? `${s.target.distance_km[0].toFixed(1)} km`
+      : s.target.duration_min[0]
+      ? `${Math.round(s.target.duration_min[0])} min`
+      : `HR <= ${s.hr_cap_bpm}`;
+
+    return (
+      <button
+        key={s.id}
+        type="button"
+        className="cal-planned-pill"
+        style={{
+          borderColor: clr.border,
+          background: clr.bg,
+        }}
+        onClick={(e) => {
+          e.stopPropagation();
+          setPopoutSession(s);
+        }}
+        title={`${resolvedSessionTitle(s)} (${status})`}
+      >
+        <div className="cal-planned-top">
+          <span className="cal-planned-title">{resolvedSessionTitle(s)}</span>
+          {!showTextBadge && (
+            <span
+              className="cal-status-dot"
+              style={{ background: clr.color }}
+              title={status}
+              aria-label={status}
+            />
+          )}
+        </div>
+        <div className="cal-planned-sub">
+          <span className="cal-planned-metric">{metricText}</span>
+          {showTextBadge && (
+            <span className="cal-planned-status" style={{ color: clr.color }}>
+              {status}
+            </span>
+          )}
+        </div>
+      </button>
+    );
+  }
+
+  const dayModePlanned = sessionsByDay.get(anchorKey) ?? [];
+  const dayModeCompleted = activitiesByDay.get(anchorKey) ?? [];
+  const currentWeekDates = displayWeeks[0] ?? buildDisplayWeeks(anchorDate, "week")[0];
+
   return (
-    <div className="cal-shell">
-      {/* Header Bar */}
-      <div className="card cal-header-card">
+    <div className="calendar-view cal-shell">
+      {/* Toolbar Header */}
+      <div className="card cal-header-card cal-toolbar">
         <div className="cal-header-left">
           <div className="cal-nav-group">
             <button
               type="button"
               className="secondary cal-icon-btn"
               onClick={() => shiftPeriod(-1)}
-              title="Previous period"
+              title="Previous"
+              aria-label="Previous"
             >
               <ChevronLeft size={16} />
             </button>
             <button
               type="button"
               className="secondary cal-today-btn"
-              onClick={() => {
-                const now = new Date();
-                setAnchorDate(now);
-                setSelectedDayKey(toIsoDateLocal(now));
-              }}
+              onClick={() => setAnchorDate(new Date())}
             >
               Today
             </button>
@@ -641,7 +810,8 @@ export function CalendarView({
               type="button"
               className="secondary cal-icon-btn"
               onClick={() => shiftPeriod(1)}
-              title="Next period"
+              title="Next"
+              aria-label="Next"
             >
               <ChevronRight size={16} />
             </button>
@@ -651,7 +821,7 @@ export function CalendarView({
 
           {isProvisional ? (
             <span className="pill amber cal-prov-badge">
-              <Sparkles size={12} /> Provisional · Auto-Rolled
+              <Sparkles size={12} /> Provisional
             </span>
           ) : plan ? (
             <span className="pill cal-rev-badge">
@@ -661,33 +831,30 @@ export function CalendarView({
         </div>
 
         <div className="cal-header-right">
-          {!isFoldedPhone && (
-            <div className="cal-mode-toggle" role="tablist" aria-label="Calendar view mode">
+          <div className="cal-mode-toggle" role="tablist" aria-label="Calendar view mode">
+            {(["day", "week", "month"] as CalendarViewMode[]).map((m) => (
               <button
+                key={m}
                 type="button"
-                className={`cal-mode-btn ${viewMode === "month" ? "active" : ""}`}
-                onClick={() => setViewMode("month")}
+                role="tab"
+                aria-selected={viewMode === m}
+                className={`cal-mode-btn ${viewMode === m ? "active" : ""}`}
+                onClick={() => setViewMode(m)}
               >
-                Month
+                {m === "day" ? "Day" : m === "week" ? "Week" : "Month"}
               </button>
-              <button
-                type="button"
-                className={`cal-mode-btn ${viewMode === "two_weeks" ? "active" : ""}`}
-                onClick={() => setViewMode("two_weeks")}
-              >
-                2 Weeks
-              </button>
-            </div>
-          )}
+            ))}
+          </div>
 
           <button
             type="button"
             className="secondary cal-export-plan-btn"
             disabled={!plan || plan.sessions.length === 0}
             onClick={() => void handleExportPlanICS()}
+            title="Export active plan.json as .ics"
           >
             <CalendarIcon size={14} />
-            <span>Export Plan .ICS</span>
+            <span>{isFoldedPhone ? ".ICS" : "Export Plan .ICS"}</span>
           </button>
 
           <button
@@ -696,6 +863,7 @@ export function CalendarView({
             disabled={loading}
             onClick={() => void onRefresh()}
             title="Refresh Calendar"
+            aria-label="Refresh Calendar"
           >
             <RefreshCw size={14} className={loading ? "spin" : undefined} />
           </button>
@@ -718,364 +886,539 @@ export function CalendarView({
         </div>
       )}
 
-      {/* Main Split: Calendar Grid/Strip + Inline Day Inspector */}
-      <div className="cal-workspace">
-        <div className="cal-grid-pane">
-          {isFoldedPhone ? (
-            /* Folded Android Phone (<= 520px): Compact 2-Week Scrollable Strip + Weekly Summary */
-            <div className="cal-compact-list">
-              {displayWeeks.map((weekDates, wIdx) => (
-                <div key={wIdx} className="cal-compact-week">
-                  <div className="card cal-compact-week-summary">{renderWeekSummaryCard(weekDates)}</div>
-                  {weekDates.map((date) => {
-                    const key = toIsoDateLocal(date);
-                    const dayPlans = sessionsByDay.get(key) ?? [];
-                    const dayActs = activitiesByDay.get(key) ?? [];
-                    const isToday = key === todayKey;
-                    const isSelected = key === selectedDayKey;
-                    return (
-                      <div
-                        key={key}
-                        className={`card cal-compact-day ${isSelected ? "selected" : ""} ${
-                          isToday ? "today" : ""
-                        }`}
-                        onClick={() => setSelectedDayKey(key)}
-                      >
-                        <div className="cal-compact-day-hdr">
-                          <span className="cal-day-num">
-                            {date.toLocaleDateString(undefined, {
-                              weekday: "short",
-                              month: "short",
-                              day: "numeric",
-                            })}
-                          </span>
-                          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                            {isToday && <span className="pill green">Today</span>}
-                            {isProvisional && dayPlans.length > 0 && (
-                              <span className="pill amber">Provisional</span>
-                            )}
-                          </div>
-                        </div>
+      {/* Main Calendar Canvas (Single view — no duplicate bottom inspector) */}
+      <div className="cal-grid-pane">
+        {viewMode === "day" && (
+          <div className="cal-day-view">
+            {/* Weekly summary strip */}
+            <div className="card cal-week-strip">{renderWeekSummaryCard(currentWeekDates)}</div>
 
-                        {dayActs.map((act) => (
-                          <button
-                            key={act.garmin_id}
-                            type="button"
-                            className="cal-completed-pill"
-                            style={{ background: sportPillColor(act.type_key) }}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setSelectedDayKey(key);
-                              onOpenActivity(act.garmin_id);
-                            }}
-                          >
-                            <ActivityIcon size={12} />
-                            <span>
-                              {act.name || act.type_key} ·{" "}
-                              {act.distance_m > 50
-                                ? `${(act.distance_m / 1000).toFixed(1)} km`
-                                : formatDurationCompact(act.duration_sec)}
-                            </span>
-                          </button>
-                        ))}
-
-                        {dayPlans.map((s) => {
-                          const status = resolveSessionStatus(s, dayActs, outcomes, todayTarget, todayKey);
-                          const clr = statusColors(status);
-                          return (
-                            <div
-                              key={s.id}
-                              className="cal-planned-pill"
-                              style={{
-                                borderColor: clr.border,
-                                background: clr.bg,
-                              }}
-                            >
-                              <div className="cal-planned-top">
-                                <span className="cal-planned-title">{resolvedSessionTitle(s)}</span>
-                                <span className="cal-planned-status" style={{ color: clr.color }}>
-                                  {status}
-                                </span>
-                              </div>
-                              <div className="cal-planned-sub">
-                                {s.target.distance_km[0]
-                                  ? `${s.target.distance_km[0].toFixed(1)} km`
-                                  : s.target.duration_min[0]
-                                  ? `${Math.round(s.target.duration_min[0])} min`
-                                  : `HR <= ${s.hr_cap_bpm} bpm`}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    );
-                  })}
-                </div>
-              ))}
-            </div>
-          ) : (
-            /* Desktop & Unfolded Foldable: 8-Column Grid (Mon-Sun + Week Summary) */
-            <div className="cal-desktop-grid">
-              <div className="cal-weekdays-row">
-                {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((label) => (
-                  <div key={label} className="cal-weekday-hdr">
-                    {label}
-                  </div>
-                ))}
-                <div className="cal-weekday-hdr">Week Summary</div>
+            <div className="cal-day-section">
+              <div className="cal-day-section-hdr">
+                <span>Planned Sessions ({dayModePlanned.length})</span>
+                {anchorKey === todayKey && <span className="pill green">Today</span>}
               </div>
-
-              {displayWeeks.map((weekDates, wIdx) => (
-                <div key={wIdx} className="cal-week-row">
-                  {weekDates.map((date) => {
-                    const key = toIsoDateLocal(date);
-                    const isCurrentMonth =
-                      viewMode === "two_weeks" || date.getMonth() === anchorDate.getMonth();
-                    const isToday = key === todayKey;
-                    const isSelected = key === selectedDayKey;
-                    const dayActs = activitiesByDay.get(key) ?? [];
-                    const dayPlans = sessionsByDay.get(key) ?? [];
+              {dayModePlanned.length === 0 ? (
+                <div className="card cal-empty-box">No planned session on {anchorKey}.</div>
+              ) : (
+                <div className="cal-day-cards-list">
+                  {dayModePlanned.map((session) => {
+                    const status = resolveSessionStatus(
+                      session,
+                      dayModeCompleted,
+                      outcomes,
+                      todayTarget,
+                      todayKey
+                    );
+                    const clr = statusColors(status);
+                    const title = resolvedSessionTitle(session);
+                    const typology = typologyDisplayName(session.type);
+                    const showTypology = typology.toLowerCase() !== title.toLowerCase();
+                    const shoe = resolveEligibleShoeForSession(session, eligibleShoes);
+                    const notes = resolvedSessionNotes(session);
 
                     return (
-                      <div
-                        key={key}
-                        className={`cal-day-cell ${isSelected ? "selected" : ""} ${
-                          isToday ? "today" : ""
-                        } ${isCurrentMonth ? "" : "outside-month"}`}
-                        onClick={() => setSelectedDayKey(key)}
+                      <button
+                        key={session.id}
+                        type="button"
+                        className="card cal-day-event-card"
+                        style={{ borderColor: clr.border }}
+                        onClick={() => setPopoutSession(session)}
                       >
-                        <div className="cal-day-cell-hdr">
-                          <span className={`cal-day-badge ${isToday ? "today" : ""}`}>
-                            {date.getDate()}
+                        <div className="cal-session-top">
+                          <div style={{ textAlign: "left" }}>
+                            <div className="cal-session-title">{title}</div>
+                            {showTypology && <div className="cal-session-typology">{typology}</div>}
+                          </div>
+                          <span
+                            className="cal-status-badge"
+                            style={{ color: clr.color, background: clr.bg, borderColor: clr.border }}
+                          >
+                            {status}
                           </span>
-                          {isProvisional && dayPlans.length > 0 && (
-                            <span className="cal-prov-chip">Prov</span>
+                        </div>
+                        <div className="cal-day-card-meta">
+                          {session.target.distance_km.length > 0 && (
+                            <span>
+                              <Ruler size={12} /> {formatRange(session.target.distance_km, "km", 1)}
+                            </span>
+                          )}
+                          {session.target.duration_min.length > 0 && (
+                            <span>
+                              <Clock size={12} /> {formatRange(session.target.duration_min, "min", 0)}
+                            </span>
+                          )}
+                          <span>
+                            <Heart size={12} /> HR &lt;= {session.hr_cap_bpm} bpm
+                          </span>
+                          {shoe && (
+                            <span style={{ color: "var(--accent-primary)", fontWeight: 500 }}>
+                              <Footprints size={12} /> {shoe}
+                            </span>
                           )}
                         </div>
-
-                        <div className="cal-day-items">
-                          {dayActs.slice(0, viewMode === "month" ? 2 : 4).map((act) => (
-                            <button
-                              key={act.garmin_id}
-                              type="button"
-                              className="cal-completed-pill"
-                              style={{ background: sportPillColor(act.type_key) }}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSelectedDayKey(key);
-                                onOpenActivity(act.garmin_id);
-                              }}
-                              title={act.name || act.type_key}
-                            >
-                              <ActivityIcon size={11} />
-                              <span>
-                                {act.distance_m > 50
-                                  ? `${(act.distance_m / 1000).toFixed(1)} km`
-                                  : formatDurationCompact(act.duration_sec)}
-                              </span>
-                            </button>
-                          ))}
-
-                          {dayPlans.slice(0, viewMode === "month" ? 2 : 4).map((s) => {
-                            const status = resolveSessionStatus(s, dayActs, outcomes, todayTarget, todayKey);
-                            const clr = statusColors(status);
-                            return (
-                              <div
-                                key={s.id}
-                                className="cal-planned-pill"
-                                style={{
-                                  borderColor: clr.border,
-                                  background: clr.bg,
-                                }}
-                              >
-                                <div className="cal-planned-top">
-                                  <span className="cal-planned-title">{resolvedSessionTitle(s)}</span>
-                                </div>
-                                <div className="cal-planned-sub">
-                                  <span>
-                                    {s.target.distance_km[0]
-                                      ? `${s.target.distance_km[0].toFixed(1)} km`
-                                      : s.target.duration_min[0]
-                                      ? `${Math.round(s.target.duration_min[0])} min`
-                                      : `HR <${s.hr_cap_bpm}`}
-                                  </span>
-                                  <span className="cal-planned-status" style={{ color: clr.color }}>
-                                    {status}
-                                  </span>
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
+                        {notes && <p className="cal-session-notes">{notes}</p>}
+                      </button>
                     );
                   })}
+                </div>
+              )}
+            </div>
 
-                  <div className="card cal-week-summary-cell">{renderWeekSummaryCard(weekDates)}</div>
+            <div className="cal-day-section">
+              <div className="cal-day-section-hdr">
+                <span>Completed Activities ({dayModeCompleted.length})</span>
+              </div>
+              {dayModeCompleted.length === 0 ? (
+                <div className="card cal-empty-box">No synced Garmin activities on {anchorKey}.</div>
+              ) : (
+                <div className="cal-day-cards-list">
+                  {dayModeCompleted.map((act) => (
+                    <button
+                      key={act.garmin_id}
+                      type="button"
+                      className="card cal-activity-link"
+                      onClick={() => setPopoutActivity(act)}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                        <span
+                          className="cal-sport-dot"
+                          style={{ background: sportPillColor(act.type_key) }}
+                        />
+                        <div style={{ textAlign: "left", minWidth: 0 }}>
+                          <div className="cal-act-title">{act.name || act.type_key}</div>
+                          <div className="cal-act-meta">
+                            {act.distance_m > 50 ? `${(act.distance_m / 1000).toFixed(2)} km · ` : ""}
+                            {formatDurationCompact(act.duration_sec)}
+                            {act.average_hr ? ` · ${Math.round(act.average_hr)} bpm` : ""}
+                          </div>
+                        </div>
+                      </div>
+                      <ChevronRight size={15} />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {viewMode === "week" && isFoldedPhone && (
+          <div className="cal-compact-list">
+            <div className="card cal-compact-week-summary">
+              {renderWeekSummaryCard(currentWeekDates)}
+            </div>
+            {currentWeekDates.map((date) => {
+              const key = toIsoDateLocal(date);
+              const dayPlans = sessionsByDay.get(key) ?? [];
+              const dayActs = activitiesByDay.get(key) ?? [];
+              const isToday = key === todayKey;
+              return (
+                <div key={key} className={`card cal-compact-day ${isToday ? "today" : ""}`}>
+                  <div
+                    className="cal-compact-day-hdr"
+                    onClick={() => focusDayInDayView(date)}
+                    role="button"
+                    tabIndex={0}
+                  >
+                    <span className="cal-day-num">
+                      {date.toLocaleDateString(undefined, {
+                        weekday: "short",
+                        month: "short",
+                        day: "numeric",
+                      })}
+                    </span>
+                    <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                      {isToday && <span className="pill green">Today</span>}
+                      {isProvisional && dayPlans.length > 0 && (
+                        <span className="pill amber">Provisional</span>
+                      )}
+                    </div>
+                  </div>
+                  {dayActs.map((act) => renderCompletedPill(act, false))}
+                  {dayPlans.map((s) => renderPlannedPill(s, dayActs, true))}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {viewMode === "month" && isFoldedPhone && (
+          <div className="cal-compact-month-wrap">
+            <div className="cal-compact-month-weekdays">
+              {["M", "T", "W", "T", "F", "S", "S"].map((lbl, idx) => (
+                <div key={idx} className="cal-compact-month-wd">
+                  {lbl}
                 </div>
               ))}
             </div>
-          )}
-        </div>
-
-        {/* Inline Day Inspector */}
-        <aside className="card cal-inspector">
-          <div className="cal-inspector-hdr">
-            <div>
-              <h3 style={{ margin: 0 }}>{selectedDayTitle}</h3>
-              <div className="cal-inspector-date">{selectedDayKey}</div>
-            </div>
-            {isProvisional && selectedPlanned.length > 0 && (
-              <span className="pill amber">Provisional</span>
-            )}
-          </div>
-
-          <div className="cal-inspector-section">
-            <div className="cal-inspector-label">Planned Sessions ({selectedPlanned.length})</div>
-            {selectedPlanned.length === 0 ? (
-              <div className="cal-empty-box">
-                No planned session on this date. Select any scheduled day to reschedule, edit targets,
-                ask Coach to swap, or export `.ics` / `.fit`.
+            {displayWeeks.map((weekDates, wIdx) => (
+              <div key={wIdx} className="cal-compact-month-row">
+                {weekDates.map((date) => {
+                  const key = toIsoDateLocal(date);
+                  const inMonth = date.getMonth() === anchorDate.getMonth();
+                  const isToday = key === todayKey;
+                  const isAnchor = key === anchorKey;
+                  const dayActs = activitiesByDay.get(key) ?? [];
+                  const dayPlans = sessionsByDay.get(key) ?? [];
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      className={`cal-compact-month-cell ${inMonth ? "" : "outside"} ${
+                        isToday ? "today" : ""
+                      } ${isAnchor ? "selected" : ""}`}
+                      onClick={() => focusDayInDayView(date)}
+                    >
+                      <span className="cal-compact-month-num">{date.getDate()}</span>
+                      <span className="cal-compact-month-dots">
+                        {dayActs.slice(0, 2).map((act) => (
+                          <span
+                            key={act.garmin_id}
+                            className="cal-dot-solid"
+                            style={{ background: sportPillColor(act.type_key) }}
+                          />
+                        ))}
+                        {dayPlans.slice(0, 2).map((s) => {
+                          const st = resolveSessionStatus(s, dayActs, outcomes, todayTarget, todayKey);
+                          const clr = statusColors(st);
+                          return (
+                            <span
+                              key={s.id}
+                              className="cal-dot-ring"
+                              style={{ borderColor: clr.color }}
+                            />
+                          );
+                        })}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
-            ) : (
-              selectedPlanned.map((session) => {
-                const status = resolveSessionStatus(
-                  session,
-                  selectedCompleted,
-                  outcomes,
-                  todayTarget,
-                  todayKey
-                );
-                const clr = statusColors(status);
-                const shoe = resolveEligibleShoeForSession(session, eligibleShoes);
-                const notes = resolvedSessionNotes(session);
-
-                return (
-                  <div key={session.id} className="cal-session-card">
-                    <div className="cal-session-top">
-                      <div>
-                        <div className="cal-session-title">{resolvedSessionTitle(session)}</div>
-                        <div className="cal-session-typology">
-                          {typologyDisplayName(session.type)}
-                        </div>
-                      </div>
-                      <span
-                        className="cal-status-badge"
-                        style={{
-                          color: clr.color,
-                          background: clr.bg,
-                          borderColor: clr.border,
-                        }}
-                      >
-                        {status}
-                      </span>
-                    </div>
-
-                    <div className="cal-session-metrics">
-                      {session.target.distance_km.length > 0 && (
-                        <span>
-                          <Ruler size={12} /> Distance: {formatRange(session.target.distance_km, "km", 1)}
-                        </span>
-                      )}
-                      {session.target.duration_min.length > 0 && (
-                        <span>
-                          <Clock size={12} /> Duration: {formatRange(session.target.duration_min, "min", 0)}
-                        </span>
-                      )}
-                      <span>
-                        <Heart size={12} /> HR Ceiling: &lt;= {session.hr_cap_bpm} bpm
-                      </span>
-                      {shoe && (
-                        <span style={{ color: "var(--accent-primary)", fontWeight: 500 }}>
-                          Shoe: {shoe}
-                        </span>
-                      )}
-                      {notes && <p className="cal-session-notes">{notes}</p>}
-                    </div>
-
-                    <div className="cal-session-actions">
-                      <div className="cal-action-row">
-                        <button
-                          type="button"
-                          className="secondary"
-                          onClick={() => openReschedule(session)}
-                        >
-                          <CalendarIcon size={13} /> Reschedule
-                        </button>
-                        <button
-                          type="button"
-                          className="secondary"
-                          onClick={() => openEdit(session)}
-                        >
-                          <Edit3 size={13} /> Edit Target
-                        </button>
-                      </div>
-
-                      <button
-                        type="button"
-                        className="primary cal-swap-btn"
-                        onClick={() => onAskCoachSwap(session)}
-                      >
-                        <MessageSquare size={13} /> Ask Coach to Swap
-                      </button>
-
-                      <div className="cal-action-row">
-                        <button
-                          type="button"
-                          className="secondary"
-                          onClick={() => void handleExportSessionICS(session)}
-                        >
-                          <CalendarIcon size={13} /> Export .ICS
-                        </button>
-                        <button
-                          type="button"
-                          className="secondary"
-                          onClick={() => void handleExportSessionFIT(session)}
-                        >
-                          <Download size={13} /> Export .FIT (USB)
-                        </button>
-                      </div>
-                      <div className="cal-fit-note">{FIT_USB_HELPER_NOTE}</div>
-                    </div>
-                  </div>
-                );
-              })
-            )}
+            ))}
           </div>
+        )}
 
-          <div className="cal-inspector-section">
-            <div className="cal-inspector-label">Completed Activities ({selectedCompleted.length})</div>
-            {selectedCompleted.length === 0 ? (
-              <div className="cal-empty-box">No synced Garmin activities on {selectedDayKey}.</div>
-            ) : (
-              selectedCompleted.map((act) => (
-                <button
-                  key={act.garmin_id}
-                  type="button"
-                  className="cal-activity-link"
-                  onClick={() => onOpenActivity(act.garmin_id)}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                    <span
-                      className="cal-sport-dot"
-                      style={{ background: sportPillColor(act.type_key) }}
-                    />
-                    <div style={{ textAlign: "left", minWidth: 0 }}>
-                      <div className="cal-act-title">{act.name || act.type_key}</div>
-                      <div className="cal-act-meta">
-                        {act.distance_m > 50 ? `${(act.distance_m / 1000).toFixed(2)} km · ` : ""}
-                        {formatDurationCompact(act.duration_sec)}
-                        {act.average_hr ? ` · ${Math.round(act.average_hr)} bpm` : ""}
+        {!isFoldedPhone && (viewMode === "week" || viewMode === "month") && (
+          <div className={`cal-desktop-grid ${viewMode === "week" ? "cal-week-mode" : ""}`}>
+            <div className="cal-weekdays-row">
+              {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((label) => (
+                <div key={label} className="cal-weekday-hdr">
+                  {label}
+                </div>
+              ))}
+              <div className="cal-weekday-hdr">Week Summary</div>
+            </div>
+
+            {displayWeeks.map((weekDates, wIdx) => (
+              <div key={wIdx} className="cal-week-row">
+                {weekDates.map((date) => {
+                  const key = toIsoDateLocal(date);
+                  const isCurrentMonth =
+                    viewMode === "week" || date.getMonth() === anchorDate.getMonth();
+                  const isToday = key === todayKey;
+                  const dayActs = activitiesByDay.get(key) ?? [];
+                  const dayPlans = sessionsByDay.get(key) ?? [];
+                  const maxActs = viewMode === "week" ? 6 : 2;
+                  const maxPlans = viewMode === "week" ? 6 : 2;
+                  const hiddenCount =
+                    Math.max(0, dayActs.length - maxActs) + Math.max(0, dayPlans.length - maxPlans);
+
+                  return (
+                    <div
+                      key={key}
+                      className={`cal-day-cell ${isToday ? "today" : ""} ${
+                        isCurrentMonth ? "" : "outside-month"
+                      }`}
+                    >
+                      <div className="cal-day-cell-hdr">
+                        <button
+                          type="button"
+                          className={`cal-day-badge ${isToday ? "today" : ""}`}
+                          onClick={() => focusDayInDayView(date)}
+                          title={`Focus on ${key}`}
+                        >
+                          {date.getDate()}
+                        </button>
+                        {isProvisional && dayPlans.length > 0 && (
+                          <span className="cal-prov-chip">Prov</span>
+                        )}
+                      </div>
+
+                      <div className="cal-day-items">
+                        {dayActs.slice(0, maxActs).map((act) => renderCompletedPill(act, true))}
+                        {dayPlans
+                          .slice(0, maxPlans)
+                          .map((s) => renderPlannedPill(s, dayActs, viewMode === "week"))}
+                        {hiddenCount > 0 && (
+                          <button
+                            type="button"
+                            className="cal-more-btn"
+                            onClick={() => focusDayInDayView(date)}
+                          >
+                            +{hiddenCount} more
+                          </button>
+                        )}
                       </div>
                     </div>
-                  </div>
-                  <ChevronRight size={14} />
-                </button>
-              ))
-            )}
+                  );
+                })}
+
+                <div className="card cal-week-summary-cell">{renderWeekSummaryCard(weekDates)}</div>
+              </div>
+            ))}
           </div>
-        </aside>
+        )}
       </div>
+
+      {/* Planned Session Pop-Out Modal / Bottom Sheet */}
+      {popoutSession && (() => {
+        const dayActs = activitiesByDay.get(popoutSession.date) ?? [];
+        const status = resolveSessionStatus(
+          popoutSession,
+          dayActs,
+          outcomes,
+          todayTarget,
+          todayKey
+        );
+        const clr = statusColors(status);
+        const title = resolvedSessionTitle(popoutSession);
+        const typology = typologyDisplayName(popoutSession.type);
+        const showTypology = typology.toLowerCase() !== title.toLowerCase();
+        const shoe = resolveEligibleShoeForSession(popoutSession, eligibleShoes);
+        const notes = resolvedSessionNotes(popoutSession);
+
+        return (
+          <div className="cal-popout-backdrop" onClick={() => setPopoutSession(null)}>
+            <div
+              className="card cal-popout-sheet"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Planned Session Details"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="cal-popout-handle" aria-hidden="true" />
+              <div className="cal-popout-hdr">
+                <div style={{ minWidth: 0 }}>
+                  <h3 className="cal-popout-title">{title}</h3>
+                  {showTypology && <div className="cal-session-typology">{typology}</div>}
+                  <div className="cal-inspector-date">{popoutSession.date}</div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                  <span
+                    className="cal-status-badge"
+                    style={{ color: clr.color, background: clr.bg, borderColor: clr.border }}
+                  >
+                    {status}
+                  </span>
+                  <button
+                    type="button"
+                    className="secondary cal-popout-close"
+                    aria-label="Close"
+                    onClick={() => setPopoutSession(null)}
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="cal-session-metrics">
+                {popoutSession.target.distance_km.length > 0 && (
+                  <span>
+                    <Ruler size={13} /> Distance:{" "}
+                    {formatRange(popoutSession.target.distance_km, "km", 1)}
+                  </span>
+                )}
+                {popoutSession.target.duration_min.length > 0 && (
+                  <span>
+                    <Clock size={13} /> Duration:{" "}
+                    {formatRange(popoutSession.target.duration_min, "min", 0)}
+                  </span>
+                )}
+                <span>
+                  <Heart size={13} /> HR Ceiling: &lt;= {popoutSession.hr_cap_bpm} bpm
+                </span>
+                {shoe && (
+                  <span>
+                    <Footprints size={13} /> Shoe:{" "}
+                    <button
+                      type="button"
+                      className="cal-shoe-link"
+                      onClick={() => {
+                        setPopoutSession(null);
+                        onOpenGear();
+                      }}
+                    >
+                      {shoe}
+                    </button>
+                  </span>
+                )}
+                {notes && <p className="cal-session-notes">{notes}</p>}
+              </div>
+
+              <div className="cal-session-actions">
+                <div className="cal-action-row">
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => openReschedule(popoutSession)}
+                  >
+                    <CalendarIcon size={13} /> Reschedule
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => openEdit(popoutSession)}
+                  >
+                    <Edit3 size={13} /> Edit Target
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  className="primary cal-swap-btn"
+                  onClick={() => {
+                    const target = popoutSession;
+                    setPopoutSession(null);
+                    onAskCoachSwap(target);
+                  }}
+                >
+                  <MessageSquare size={13} /> Ask Coach to Swap
+                </button>
+
+                <div className="cal-action-row">
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => void handleExportSessionICS(popoutSession)}
+                  >
+                    <CalendarIcon size={13} /> Export .ICS
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => void handleExportSessionFIT(popoutSession)}
+                  >
+                    <Download size={13} /> Export .FIT (USB)
+                  </button>
+                </div>
+                <div className="cal-fit-note">{FIT_USB_HELPER_NOTE}</div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Completed Activity Pop-Out Modal / Bottom Sheet */}
+      {popoutActivity && (
+        <div className="cal-popout-backdrop" onClick={() => setPopoutActivity(null)}>
+          <div
+            className="card cal-popout-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Completed Activity Summary"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="cal-popout-handle" aria-hidden="true" />
+            <div className="cal-popout-hdr">
+              <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                <span
+                  className="cal-sport-badge-icon"
+                  style={{ background: sportPillColor(popoutActivity.type_key) }}
+                >
+                  <ActivityIcon size={16} />
+                </span>
+                <div style={{ minWidth: 0 }}>
+                  <h3 className="cal-popout-title">
+                    {popoutActivity.name || sportLabel(popoutActivity.type_key)}
+                  </h3>
+                  <div className="cal-inspector-date">
+                    {sportLabel(popoutActivity.type_key)} · {popoutActivity.start_iso.slice(0, 10)}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="secondary cal-popout-close"
+                aria-label="Close"
+                onClick={() => setPopoutActivity(null)}
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="cal-popout-metrics">
+              <div className="cal-popout-tile">
+                <span className="cal-popout-tile-label">Distance</span>
+                <strong>
+                  {popoutActivity.distance_m > 50
+                    ? `${(popoutActivity.distance_m / 1000).toFixed(2)} km`
+                    : "—"}
+                </strong>
+              </div>
+              <div className="cal-popout-tile">
+                <span className="cal-popout-tile-label">Duration</span>
+                <strong>
+                  {formatDurationCompact(
+                    popoutActivity.moving_duration_sec > 0
+                      ? popoutActivity.moving_duration_sec
+                      : popoutActivity.duration_sec
+                  )}
+                </strong>
+              </div>
+              <div className="cal-popout-tile">
+                <span className="cal-popout-tile-label">
+                  {classifySportFamily(popoutActivity.type_key) === "cycling" ? "Speed" : "Pace"}
+                </span>
+                <strong>{formatActivityPaceOrSpeed(popoutActivity)}</strong>
+              </div>
+              <div className="cal-popout-tile">
+                <span className="cal-popout-tile-label">Avg HR</span>
+                <strong>
+                  {popoutActivity.average_hr ? `${Math.round(popoutActivity.average_hr)} bpm` : "—"}
+                </strong>
+              </div>
+              <div className="cal-popout-tile">
+                <span className="cal-popout-tile-label">Training Load</span>
+                <strong>
+                  {popoutActivity.training_load != null
+                    ? Math.round(popoutActivity.training_load)
+                    : "—"}
+                </strong>
+              </div>
+              <div className="cal-popout-tile">
+                <span className="cal-popout-tile-label">Sport</span>
+                <strong>{sportLabel(popoutActivity.type_key)}</strong>
+              </div>
+            </div>
+
+            <div className="cal-action-row">
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => {
+                  const id = popoutActivity.garmin_id;
+                  setPopoutActivity(null);
+                  onOpenActivity(id);
+                }}
+              >
+                <ActivityIcon size={13} /> Open Full Activity
+              </button>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => {
+                  const act = popoutActivity;
+                  setPopoutActivity(null);
+                  onAnalyzeActivity(act);
+                }}
+              >
+                <Sparkles size={13} /> Analyze in Coach
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Reschedule Modal */}
       {rescheduleTarget && (

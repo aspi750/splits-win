@@ -40,7 +40,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { CalendarView } from "./components/CalendarView";
+import { CalendarView, closeActiveCalendarOverlay } from "./components/CalendarView";
 import { CoachMarkdown } from "./components/CoachMarkdown";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ExpandableChart, closeActiveExpandedChart } from "./components/ExpandableChart";
@@ -1352,6 +1352,7 @@ export default function App() {
       return "consumed";
     }
     if (closeActiveExpandedChart()) return "consumed";
+    if (closeActiveCalendarOverlay()) return "consumed";
     if (showToolsMenu) {
       setShowToolsMenu(false);
       return "consumed";
@@ -3388,7 +3389,9 @@ export default function App() {
               error={calendarError}
               onRefresh={refreshCalendarData}
               onOpenActivity={(id) => void openActivityById(id, "calendar")}
+              onAnalyzeActivity={(act) => void analyzeInCoach(act)}
               onAskCoachSwap={(session) => void handleAskCoachSwapSession(session)}
+              onOpenGear={() => setTab("gear")}
               onPlanMutated={async () => {
                 await refreshCalendarData();
                 await reload();
