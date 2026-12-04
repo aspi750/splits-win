@@ -1,8 +1,9 @@
 use crate::models::*;
 use crate::readiness::{ReadinessEngine, ReadinessInput};
 use crate::storage::{CredentialStore, Database, SharedStore};
+use crate::trends;
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, Utc};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -1546,6 +1547,83 @@ pub fn build_readiness_and_plan_tool_payload(
     payload
 }
 
+pub fn build_training_summary_tool_payload(
+    store: &SharedStore,
+    db: Option<&Database>,
+    activities: &[ActivityRecord],
+    days: &[DayRecord],
+    now: DateTime<Utc>,
+) -> Value {
+    let config = store.load_athlete_config().ok().flatten().unwrap_or_default();
+    let user_profile = db.and_then(|d| d.get_user_profile().ok());
+    let fit_cache = db
+        .and_then(|d| d.load_fit_efficiency_cache().ok())
+        .unwrap_or_default();
+    let is_female = trends::infer_is_female(&config, user_profile.as_ref());
+    let today = now.date_naive();
+    let trends_snapshot = trends::compute_fitness_and_efficiency_trends(
+        activities,
+        days,
+        &config,
+        &fit_cache,
+        is_female,
+        90,
+        today,
+    );
+
+    let window_stats = |window_days: i64| -> Value {
+        let cutoff = now - Duration::days(window_days);
+        let mut count = 0usize;
+        let mut total_km = 0.0_f64;
+        let mut total_min = 0.0_f64;
+        let mut total_load = 0.0_f64;
+        for a in activities {
+            if let Some(dt) = parse_iso(&a.start_iso) {
+                if dt >= cutoff && dt <= now {
+                    count += 1;
+                    total_km += a.distance_km();
+                    total_min += act_active_seconds(a) / 60.0;
+                    total_load += a.training_load.unwrap_or(0.0);
+                }
+            }
+        }
+        json!({
+            "activity_count": count,
+            "total_distance_km": (total_km * 100.0).round() / 100.0,
+            "total_duration_min": (total_min * 10.0).round() / 10.0,
+            "total_training_load": (total_load * 10.0).round() / 10.0,
+        })
+    };
+
+    let w7 = window_stats(7);
+    let w14 = window_stats(14);
+    let w28 = window_stats(28);
+    let acute_load = w7["total_training_load"].as_f64().unwrap_or(0.0);
+    let chronic_load = w28["total_training_load"].as_f64().unwrap_or(0.0) / 4.0;
+    let mut acwr = json!({
+        "acute_7d_load": acute_load,
+        "chronic_weekly_avg_28d_load": (chronic_load * 10.0).round() / 10.0,
+    });
+    if chronic_load > 0.0 {
+        acwr["load_acwr"] = json!(((acute_load / chronic_load) * 100.0).round() / 100.0);
+    }
+
+    json!({
+        "windows": {
+            "7d": w7,
+            "14d": w14,
+            "28d": w28,
+        },
+        "acwr": acwr,
+        "fitness_and_efficiency": {
+            "current": trends_snapshot.current,
+            "load_sources": trends_snapshot.load_sources,
+            "efficiency_by_sport": trends_snapshot.efficiency_by_sport,
+            "summary": trends::format_compact_coach_summary(&trends_snapshot),
+        }
+    })
+}
+
 fn execute_tool(
     name: &str,
     args: &Value,
@@ -1631,6 +1709,9 @@ fn execute_tool(
         "get_readiness_and_plan" => {
             let weights = db.and_then(|d| d.list_weight_entries(60).ok()).unwrap_or_default();
             build_readiness_and_plan_tool_payload(store, activities, days, &weights, Utc::now())
+        }
+        "get_training_load_and_records" | "get_training_summary" => {
+            build_training_summary_tool_payload(store, db, activities, days, Utc::now())
         }
         "get_lifetime_and_yearly_history" => {
             let config = store.load_athlete_config().ok().flatten().unwrap_or_default();
@@ -3255,6 +3336,36 @@ pub fn build_volatile_turn_context(
     planning_mode: bool,
     now: DateTime<Utc>,
 ) -> String {
+    let empty_fit_cache = HashMap::new();
+    build_volatile_turn_context_with_fit_cache(
+        store,
+        config,
+        activities,
+        days,
+        weights,
+        readiness,
+        first_use_state,
+        &empty_fit_cache,
+        false,
+        planning_mode,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_volatile_turn_context_with_fit_cache(
+    store: &SharedStore,
+    config: &AthleteConfig,
+    activities: &[ActivityRecord],
+    days: &[DayRecord],
+    weights: &[WeightEntry],
+    readiness: Option<&ReadinessState>,
+    first_use_state: Option<&FirstUseFlowState>,
+    fit_cache: &HashMap<i64, trends::CachedFitEfficiencyMeta>,
+    is_female: bool,
+    planning_mode: bool,
+    now: DateTime<Utc>,
+) -> String {
     let mut sections = Vec::new();
     let today_str = now.format("%Y-%m-%d").to_string();
     let now_epoch = now.timestamp();
@@ -3443,6 +3554,19 @@ pub fn build_volatile_turn_context(
         sections.push(format!(
             "=== RECENT SYNCED ACTIVITIES (LAST 5) ===\n{}",
             lines.join("\n")
+        ));
+        let trends_snapshot = trends::compute_fitness_and_efficiency_trends(
+            activities,
+            days,
+            config,
+            fit_cache,
+            is_female,
+            90,
+            now.date_naive(),
+        );
+        sections.push(format!(
+            "=== FITNESS & EFFICIENCY ===\n{}",
+            trends::format_compact_coach_summary(&trends_snapshot)
         ));
     }
 
@@ -5652,4 +5776,102 @@ pub async fn generate_activity_take(
             .map_or(false, |s| s > 0),
         generated_at: Utc::now().to_rfc3339(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_activity(id: i64, start_iso: &str, load: f64) -> ActivityRecord {
+        ActivityRecord {
+            garmin_id: id,
+            name: format!("Run {id}"),
+            type_key: "running".to_string(),
+            start_iso: start_iso.to_string(),
+            distance_m: 10_000.0,
+            duration_sec: 3600.0,
+            moving_duration_sec: 3600.0,
+            elevation_gain_m: 25.0,
+            average_hr: Some(140.0),
+            max_hr: Some(165.0),
+            cadence_spm: Some(176.0),
+            training_load: Some(load),
+            average_power_w: Some(290.0),
+            shoe_name: None,
+            is_hyrox: None,
+            post_run_context: None,
+            fit_temp_source: None,
+            garmin_notes: None,
+            is_pr: None,
+            start_latitude: None,
+            start_longitude: None,
+        }
+    }
+
+    #[test]
+    fn static_instruction_is_byte_stable_while_volatile_and_tool_include_fitness() {
+        let dir = std::env::temp_dir().join(format!("splits_coach_trends_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SharedStore::new(Some(dir.clone())).unwrap();
+        let mut config = AthleteConfig::default();
+        config.specs.display_name = "Test Athlete".to_string();
+        config.specs.max_hr = Some(182);
+        config.specs.resting_hr_baseline = Some(54);
+        store.save_athlete_config(&config).unwrap();
+
+        let day1 = DateTime::parse_from_rfc3339("2026-06-09T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let day2 = DateTime::parse_from_rfc3339("2026-06-10T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let a1 = sample_activity(1, "2026-06-09T07:30:00", 80.0);
+        let a2 = sample_activity(2, "2026-06-10T07:30:00", 120.0);
+
+        let static_before = build_static_system_instruction(&store, &config, None);
+        let volatile_before = build_volatile_turn_context(
+            &store,
+            &config,
+            &[a1.clone()],
+            &[],
+            &[],
+            None,
+            None,
+            false,
+            day1,
+        );
+        let static_after = build_static_system_instruction(&store, &config, None);
+        let volatile_after = build_volatile_turn_context(
+            &store,
+            &config,
+            &[a1.clone(), a2.clone()],
+            &[],
+            &[],
+            None,
+            None,
+            true,
+            day2,
+        );
+
+        assert_eq!(static_before, static_after);
+        assert!(!static_before.contains("=== FITNESS & EFFICIENCY ==="));
+        assert!(volatile_before.contains("=== FITNESS & EFFICIENCY ==="));
+        assert!(volatile_after.contains("=== FITNESS & EFFICIENCY ==="));
+        assert!(volatile_after.contains("Fitness CTL"));
+        assert!(volatile_after.contains("Running Pace EF"));
+        assert_ne!(volatile_before, volatile_after);
+
+        let payload = build_training_summary_tool_payload(&store, None, &[a1, a2], &[], day2);
+        assert!(payload["fitness_and_efficiency"]["current"]["ctl"].as_f64().is_some());
+        assert!(payload["fitness_and_efficiency"]["current"]["form_band"].as_str().is_some());
+        assert_eq!(
+            payload["fitness_and_efficiency"]["efficiency_by_sport"]["running"]["points"]
+                .as_array()
+                .map(|v| v.len()),
+            Some(2)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

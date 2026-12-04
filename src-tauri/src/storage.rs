@@ -1,7 +1,7 @@
 use crate::models::*;
 use chrono::{Datelike, Duration, Local, NaiveDate};
 use rusqlite::{params, params_from_iter, types::Value, Connection};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
@@ -958,6 +958,7 @@ fn map_activity_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ActivityRecord> {
         is_pr: is_pr_opt.map(|v| v != 0),
         start_latitude: r.get(18)?,
         start_longitude: r.get(19)?,
+        average_power_w: r.get(20)?,
     })
 }
 
@@ -1002,7 +1003,8 @@ impl Database {
                 training_load REAL,
                 shoe_name TEXT,
                 start_latitude REAL,
-                start_longitude REAL
+                start_longitude REAL,
+                average_power_w REAL
             );
             CREATE TABLE IF NOT EXISTS days (
                 date TEXT PRIMARY KEY,
@@ -1099,6 +1101,7 @@ impl Database {
         let _ = conn.execute("ALTER TABLE activities ADD COLUMN is_pr INTEGER", []);
         let _ = conn.execute("ALTER TABLE activities ADD COLUMN start_latitude REAL", []);
         let _ = conn.execute("ALTER TABLE activities ADD COLUMN start_longitude REAL", []);
+        let _ = conn.execute("ALTER TABLE activities ADD COLUMN average_power_w REAL", []);
 
         for col_sql in [
             "ALTER TABLE days ADD COLUMN sleep_duration_sec INTEGER",
@@ -1490,8 +1493,8 @@ impl Database {
             let mut stmt = tx.prepare(
                 "INSERT INTO activities (
                     garmin_id, name, type_key, start_iso, distance_m, duration_sec, moving_duration_sec,
-                    elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                    elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude, average_power_w
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
                 ON CONFLICT(garmin_id) DO UPDATE SET
                     name=excluded.name, type_key=excluded.type_key, start_iso=excluded.start_iso,
                     distance_m=excluded.distance_m, duration_sec=excluded.duration_sec,
@@ -1504,7 +1507,8 @@ impl Database {
                     garmin_notes=COALESCE(excluded.garmin_notes, activities.garmin_notes),
                     is_pr=COALESCE(excluded.is_pr, activities.is_pr),
                     start_latitude=COALESCE(excluded.start_latitude, activities.start_latitude),
-                    start_longitude=COALESCE(excluded.start_longitude, activities.start_longitude)",
+                    start_longitude=COALESCE(excluded.start_longitude, activities.start_longitude),
+                    average_power_w=COALESCE(excluded.average_power_w, activities.average_power_w)",
             )?;
             for act in acts {
                 let hyrox_int = act.is_hyrox.map(|b| if b { 1i64 } else { 0i64 });
@@ -1534,7 +1538,8 @@ impl Database {
                     cleaned_notes,
                     is_pr_int,
                     act.start_latitude,
-                    act.start_longitude
+                    act.start_longitude,
+                    act.average_power_w
                 ])?;
             }
         }
@@ -1553,8 +1558,8 @@ impl Database {
         self.conn.lock().unwrap().execute(
             "INSERT INTO activities (
                 garmin_id, name, type_key, start_iso, distance_m, duration_sec, moving_duration_sec,
-                elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude, average_power_w
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
             ON CONFLICT(garmin_id) DO UPDATE SET
                 name=excluded.name, type_key=excluded.type_key, start_iso=excluded.start_iso,
                 distance_m=excluded.distance_m, duration_sec=excluded.duration_sec,
@@ -1567,13 +1572,14 @@ impl Database {
                 garmin_notes=COALESCE(excluded.garmin_notes, activities.garmin_notes),
                 is_pr=COALESCE(excluded.is_pr, activities.is_pr),
                 start_latitude=COALESCE(excluded.start_latitude, activities.start_latitude),
-                start_longitude=COALESCE(excluded.start_longitude, activities.start_longitude)",
+                start_longitude=COALESCE(excluded.start_longitude, activities.start_longitude),
+                average_power_w=COALESCE(excluded.average_power_w, activities.average_power_w)",
             params![
                 act.garmin_id, act.name, act.type_key, act.start_iso, act.distance_m,
                 act.duration_sec, act.moving_duration_sec, act.elevation_gain_m,
                 act.average_hr, act.max_hr, act.cadence_spm, act.training_load, act.shoe_name,
                 hyrox_int, post_run_json, act.fit_temp_source, cleaned_notes, is_pr_int,
-                act.start_latitude, act.start_longitude
+                act.start_latitude, act.start_longitude, act.average_power_w
             ],
         )?;
         Ok(())
@@ -1583,7 +1589,7 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT garmin_id, name, type_key, start_iso, distance_m, duration_sec, moving_duration_sec,
-                    elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude
+                    elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude, average_power_w
              FROM activities ORDER BY start_iso DESC, garmin_id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], map_activity_row)?;
@@ -1656,7 +1662,7 @@ impl Database {
 
         let page_sql = format!(
             "SELECT garmin_id, name, type_key, start_iso, distance_m, duration_sec, moving_duration_sec,
-                    elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude
+                    elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude, average_power_w
              FROM activities {where_sql} ORDER BY start_iso DESC, garmin_id DESC LIMIT ? OFFSET ?"
         );
         let mut stmt = conn.prepare(&page_sql)?;
@@ -1926,36 +1932,10 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT garmin_id, name, type_key, start_iso, distance_m, duration_sec, moving_duration_sec,
-                    elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude
+                    elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude, average_power_w
              FROM activities WHERE garmin_id = ?1 LIMIT 1",
         )?;
-        let mut rows = stmt.query_map(params![garmin_id], |r| {
-            let hyrox_opt: Option<i64> = r.get(13)?;
-            let post_run_str: Option<String> = r.get(14)?;
-            let is_pr_opt: Option<i64> = r.get(17)?;
-            Ok(ActivityRecord {
-                garmin_id: r.get(0)?,
-                name: r.get(1)?,
-                type_key: r.get(2)?,
-                start_iso: r.get(3)?,
-                distance_m: r.get(4)?,
-                duration_sec: r.get(5)?,
-                moving_duration_sec: r.get(6)?,
-                elevation_gain_m: r.get(7)?,
-                average_hr: r.get(8)?,
-                max_hr: r.get(9)?,
-                cadence_spm: r.get(10)?,
-                training_load: r.get(11)?,
-                shoe_name: r.get(12)?,
-                is_hyrox: hyrox_opt.map(|v| v != 0),
-                post_run_context: post_run_str.and_then(|s| serde_json::from_str(&s).ok()),
-                fit_temp_source: r.get(15)?,
-                garmin_notes: r.get(16)?,
-                is_pr: is_pr_opt.map(|v| v != 0),
-                start_latitude: r.get(18)?,
-                start_longitude: r.get(19)?,
-            })
-        })?;
+        let mut rows = stmt.query_map(params![garmin_id], map_activity_row)?;
         match rows.next() {
             Some(row) => Ok(Some(row?)),
             None => Ok(None),
@@ -2016,6 +1996,126 @@ impl Database {
         let mut stmt = conn.prepare("SELECT garmin_id FROM fit_tracks")?;
         let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
         Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn load_fit_efficiency_cache(
+        &self,
+    ) -> Result<HashMap<i64, crate::trends::CachedFitEfficiencyMeta>, StorageError> {
+        #[derive(Deserialize)]
+        struct MinimalPointPower {
+            #[serde(default)]
+            power_w: Option<f64>,
+        }
+        #[derive(Deserialize)]
+        struct MinimalLapPower {
+            #[serde(default)]
+            avg_power_w: Option<f64>,
+            #[serde(default)]
+            moving_sec: f64,
+            #[serde(default)]
+            elapsed_sec: f64,
+        }
+        #[derive(Deserialize)]
+        struct MinimalFitForEfficiency {
+            #[serde(default)]
+            swim_summary: Option<SwimSummary>,
+            #[serde(default)]
+            swim_lengths: Vec<SwimLength>,
+            #[serde(default)]
+            laps: Vec<MinimalLapPower>,
+            #[serde(default)]
+            full_points: Vec<MinimalPointPower>,
+        }
+
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT garmin_id, track_json FROM fit_tracks")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+
+        let mut out = HashMap::new();
+        for row in rows {
+            let Ok((garmin_id, raw_json)) = row else {
+                continue;
+            };
+            let Ok(parsed) = serde_json::from_str::<MinimalFitForEfficiency>(&raw_json) else {
+                continue;
+            };
+
+            let non_outlier_paces: Vec<f64> = parsed
+                .swim_lengths
+                .iter()
+                .filter(|l| l.is_active && !l.is_outlier)
+                .filter_map(|l| l.pace_sec_per_100m)
+                .filter(|p| *p > 0.0 && p.is_finite())
+                .collect();
+            let non_outlier_swolfs: Vec<f64> = parsed
+                .swim_lengths
+                .iter()
+                .filter(|l| l.is_active && !l.is_outlier)
+                .filter_map(|l| l.swolf)
+                .filter(|s| *s > 0.0 && s.is_finite())
+                .collect();
+
+            let median_active_pace_sec_per_100m = crate::trends::median_f64(&non_outlier_paces)
+                .or_else(|| {
+                    parsed
+                        .swim_summary
+                        .as_ref()
+                        .and_then(|s| s.median_pace_sec_per_100m)
+                });
+            let median_swolf = crate::trends::median_f64(&non_outlier_swolfs).or_else(|| {
+                parsed
+                    .swim_summary
+                    .as_ref()
+                    .and_then(|s| s.median_swolf.or(s.avg_swolf))
+            });
+
+            // Fallback average power from laps (duration-weighted) or 1Hz points
+            let mut lap_pwr_sum = 0.0;
+            let mut lap_sec_sum = 0.0;
+            for lap in &parsed.laps {
+                if let Some(pw) = lap.avg_power_w.filter(|p| *p > 0.0 && p.is_finite()) {
+                    let dur = if lap.moving_sec > 0.0 {
+                        lap.moving_sec
+                    } else if lap.elapsed_sec > 0.0 {
+                        lap.elapsed_sec
+                    } else {
+                        1.0
+                    };
+                    lap_pwr_sum += pw * dur;
+                    lap_sec_sum += dur;
+                }
+            }
+            let avg_power_w = if lap_sec_sum > 0.0 {
+                Some(lap_pwr_sum / lap_sec_sum)
+            } else {
+                let pts: Vec<f64> = parsed
+                    .full_points
+                    .iter()
+                    .filter_map(|p| p.power_w)
+                    .filter(|p| *p > 0.0 && p.is_finite())
+                    .collect();
+                if pts.is_empty() {
+                    None
+                } else {
+                    Some(pts.iter().sum::<f64>() / pts.len() as f64)
+                }
+            };
+
+            if median_active_pace_sec_per_100m.is_some()
+                || median_swolf.is_some()
+                || avg_power_w.is_some()
+            {
+                out.insert(
+                    garmin_id,
+                    crate::trends::CachedFitEfficiencyMeta {
+                        median_active_pace_sec_per_100m,
+                        median_swolf,
+                        avg_power_w,
+                    },
+                );
+            }
+        }
+        Ok(out)
     }
 
     pub fn compute_personal_records(&self) -> Result<RecordsPayload, StorageError> {

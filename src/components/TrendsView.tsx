@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { ActivityRecord, DayRecord } from "../types";
+import { invoke } from "@tauri-apps/api/core";
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import type { ActivityRecord, DayRecord, FitnessAndEfficiencyTrends } from "../types";
 import { ExpandableChart } from "./ExpandableChart";
 
 type TrendsRange = "30d" | "90d" | "1y" | "all";
@@ -82,7 +83,51 @@ export function TrendsView({ activities, days, loading, onOpenActivity }: Trends
   const [volumeMetric, setVolumeMetric] = useState<VolumeMetric>("km");
   const [calendarRunsOnly, setCalendarRunsOnly] = useState(true);
   const [hoveredWeek, setHoveredWeek] = useState<number | null>(null);
+  const [fitnessRange, setFitnessRange] = useState<30 | 90 | 180>(90);
+  const [fitnessTrends, setFitnessTrends] = useState<FitnessAndEfficiencyTrends | null>(null);
+  const [fitnessLoading, setFitnessLoading] = useState(false);
+  const [hoveredLoadIdx, setHoveredLoadIdx] = useState<number | null>(null);
+  const [efSport, setEfSport] = useState<"running" | "swimming" | "cycling">("running");
+  const [runEfMode, setRunEfMode] = useState<"pace" | "power">("pace");
+  const [hoveredEfIdx, setHoveredEfIdx] = useState<number | null>(null);
   const heatmapScrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setFitnessLoading(true);
+    invoke<FitnessAndEfficiencyTrends>("get_fitness_and_efficiency_trends", {
+      days: fitnessRange,
+    })
+      .then((res) => {
+        if (!cancelled) {
+          setFitnessTrends(res);
+          setHoveredLoadIdx(null);
+          setHoveredEfIdx(null);
+        }
+      })
+      .catch(() => {
+        // Fallback silently if command unavailable in preview
+      })
+      .finally(() => {
+        if (!cancelled) setFitnessLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fitnessRange, activities.length]);
+
+  const availableEfSports = useMemo(() => {
+    if (!fitnessTrends) return [] as Array<"running" | "swimming" | "cycling">;
+    const order: Array<"running" | "swimming" | "cycling"> = ["running", "swimming", "cycling"];
+    return order.filter((s) => fitnessTrends.efficiency_by_sport[s].points.length > 0);
+  }, [fitnessTrends]);
+
+  useEffect(() => {
+    if (availableEfSports.length > 0 && !availableEfSports.includes(efSport)) {
+      setEfSport(availableEfSports[0]);
+      setHoveredEfIdx(null);
+    }
+  }, [availableEfSports, efSport]);
 
   useEffect(() => {
     const el = heatmapScrollRef.current;
@@ -484,6 +529,539 @@ export function TrendsView({ activities, days, loading, onOpenActivity }: Trends
           ))}
         </div>
       </div>
+
+      {/* Fitness, Fatigue & Form (CTL / ATL / TSB) */}
+      {(() => {
+        const daily = fitnessTrends?.daily_load ?? [];
+        const cur = fitnessTrends?.current;
+        const formBandClass =
+          cur?.form_band === "Transition"
+            ? "blue"
+            : cur?.form_band === "Fresh"
+            ? "teal"
+            : cur?.form_band === "Optimal"
+            ? "green"
+            : cur?.form_band === "Productive"
+            ? "amber"
+            : "red";
+
+        const vals = daily.flatMap((d) => [d.ctl, d.atl, d.tsb, 0]);
+        const minV = daily.length ? Math.floor(Math.min(...vals) - 4) : -10;
+        const maxV = daily.length ? Math.ceil(Math.max(...vals) + 6) : 50;
+        const spanV = Math.max(10, maxV - minV);
+        const plotTop = 28;
+        const plotBot = 178;
+        const plotH = plotBot - plotTop;
+        const yFor = (v: number) => plotBot - ((v - minV) / spanV) * plotH;
+        const zeroY = yFor(0);
+
+        const handleLoadPointer = (e: ReactPointerEvent<HTMLDivElement>, svgL: number, svgR: number, svgW: number) => {
+          if (daily.length === 0) return;
+          const rect = e.currentTarget.getBoundingClientRect();
+          if (rect.width <= 0) return;
+          const viewX = ((e.clientX - rect.left) / rect.width) * svgW;
+          const norm = Math.max(0, Math.min(1, (viewX - svgL) / Math.max(1, svgR - svgL)));
+          const idx = Math.min(daily.length - 1, Math.max(0, Math.round(norm * (daily.length - 1))));
+          setHoveredLoadIdx(idx);
+        };
+
+        return (
+          <div className="card">
+            <div className="card-header">
+              <div>
+                <strong>Fitness, Fatigue & Form</strong>
+                <div className="muted" style={{ fontSize: 12 }}>
+                  Banister CTL (42d) · ATL (7d) · TSB (Form)
+                  {fitnessLoading ? " · Updating…" : ""}
+                </div>
+              </div>
+              <div className="segmented-control" role="tablist" aria-label="Fitness window">
+                {([30, 90, 180] as const).map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    className={`seg-btn ${fitnessRange === d ? "active" : ""}`}
+                    onClick={() => setFitnessRange(d)}
+                  >
+                    {d}d
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {cur && (
+              <div className="fitness-kpi-strip">
+                <div className="fitness-kpi-item">
+                  <span className="fitness-kpi-label">Fitness (CTL)</span>
+                  <span className="fitness-kpi-val" style={{ color: "var(--accent-primary)" }}>
+                    {cur.ctl.toFixed(1)}
+                  </span>
+                  <span className="fitness-kpi-delta">
+                    {cur.ctl_delta_28d >= 0 ? "+" : ""}
+                    {cur.ctl_delta_28d.toFixed(1)} (28d)
+                  </span>
+                </div>
+                <div className="fitness-kpi-item">
+                  <span className="fitness-kpi-label">Fatigue (ATL)</span>
+                  <span className="fitness-kpi-val" style={{ color: "var(--amber)" }}>
+                    {cur.atl.toFixed(1)}
+                  </span>
+                  <span className="fitness-kpi-delta">
+                    {cur.atl_delta_7d >= 0 ? "+" : ""}
+                    {cur.atl_delta_7d.toFixed(1)} (7d)
+                  </span>
+                </div>
+                <div className="fitness-kpi-item">
+                  <span className="fitness-kpi-label">Form (TSB)</span>
+                  <span className="fitness-kpi-val" style={{ color: "var(--chart-blue)" }}>
+                    {cur.tsb >= 0 ? "+" : ""}
+                    {cur.tsb.toFixed(1)}
+                  </span>
+                  <span className="fitness-kpi-delta">CTL − ATL</span>
+                </div>
+                <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 8 }}>
+                  <span className={`pill ${formBandClass}`}>{cur.form_band}</span>
+                </div>
+              </div>
+            )}
+
+            {daily.length === 0 ? (
+              <div className="muted">Sync workouts to compute Fitness, Fatigue & Form.</div>
+            ) : (
+              <div
+                className="svg-chart-wrap"
+                style={{ touchAction: "pan-y" }}
+                onPointerDown={(e) => handleLoadPointer(e, 46, 846, 880)}
+                onPointerMove={(e) => handleLoadPointer(e, 46, 846, 880)}
+                onPointerLeave={() => setHoveredLoadIdx(null)}
+              >
+                <ExpandableChart
+                  title="Fitness, Fatigue & Form (CTL / ATL / TSB)"
+                  subtitle={`Trailing ${fitnessRange} days`}
+                  plotLeftFrac={46 / 880}
+                  plotRightFrac={846 / 880}
+                  leftAxis={[0, 0.25, 0.5, 0.75, 1].map((frac) => {
+                    const v = minV + frac * spanV;
+                    return {
+                      label: `${Math.round(v)}`,
+                      yFrac: yFor(v) / 210,
+                    };
+                  })}
+                  resolveScrub={(xNorm) => {
+                    const idx = Math.min(
+                      daily.length - 1,
+                      Math.max(0, Math.round(xNorm * (daily.length - 1)))
+                    );
+                    const pt = daily[idx];
+                    if (!pt) return null;
+                    const x = 46 + (idx / Math.max(1, daily.length - 1)) * (846 - 46);
+                    return {
+                      xFrac: x / 880,
+                      primary: `${pt.date} · CTL ${pt.ctl.toFixed(1)} · ATL ${pt.atl.toFixed(1)} · TSB ${pt.tsb >= 0 ? "+" : ""}${pt.tsb.toFixed(1)}`,
+                      secondary: `Daily load ${Math.round(pt.daily_load)}`,
+                    };
+                  }}
+                  legend={
+                    <div className="chart-legend" style={{ marginTop: 0 }}>
+                      <span className="legend-item">
+                        <span className="legend-line" style={{ background: "var(--accent-primary)" }} />
+                        CTL (Fitness)
+                      </span>
+                      <span className="legend-item">
+                        <span className="legend-line" style={{ background: "var(--amber)" }} />
+                        ATL (Fatigue)
+                      </span>
+                      <span className="legend-item">
+                        <span className="legend-line" style={{ background: "var(--chart-blue)" }} />
+                        TSB (Form)
+                      </span>
+                    </div>
+                  }
+                >
+                  {({ expanded, compact }) => {
+                    const useCompact = compact && !expanded;
+                    const svgW = useCompact ? 440 : 880;
+                    const svgL = useCompact ? 42 : 46;
+                    const svgR = useCompact ? 422 : 846;
+                    const axisFont = useCompact ? 13 : expanded && compact ? 12.5 : 9.5;
+                    const xFor = (idx: number) =>
+                      svgL + (idx / Math.max(1, daily.length - 1)) * (svgR - svgL);
+
+                    const ctlPts = daily.map((d, i) => `${xFor(i).toFixed(1)},${yFor(d.ctl).toFixed(1)}`).join(" ");
+                    const atlPts = daily.map((d, i) => `${xFor(i).toFixed(1)},${yFor(d.atl).toFixed(1)}`).join(" ");
+                    const tsbLinePts = daily.map((d, i) => `${xFor(i).toFixed(1)},${yFor(d.tsb).toFixed(1)}`).join(" ");
+                    const tsbAreaPath =
+                      daily.length > 0
+                        ? `M ${xFor(0).toFixed(1)},${zeroY.toFixed(1)} ` +
+                          daily.map((d, i) => `L ${xFor(i).toFixed(1)},${yFor(d.tsb).toFixed(1)}`).join(" ") +
+                          ` L ${xFor(daily.length - 1).toFixed(1)},${zeroY.toFixed(1)} Z`
+                        : "";
+
+                    const hoverPt = hoveredLoadIdx != null ? daily[hoveredLoadIdx] : null;
+                    const hoverX = hoveredLoadIdx != null ? xFor(hoveredLoadIdx) : null;
+
+                    return (
+                      <svg viewBox={`0 0 ${svgW} 210`} style={{ width: "100%", height: "auto", display: "block" }}>
+                        {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
+                          const v = minV + frac * spanV;
+                          const y = yFor(v);
+                          return (
+                            <g key={frac}>
+                              <line x1={svgL} y1={y} x2={svgR} y2={y} stroke="var(--border)" strokeDasharray="3 3" />
+                              <text x={svgL - 6} y={y + 4} textAnchor="end" fontSize={axisFont} fill="var(--muted)">
+                                {Math.round(v)}
+                              </text>
+                            </g>
+                          );
+                        })}
+                        <line
+                          x1={svgL}
+                          y1={zeroY}
+                          x2={svgR}
+                          y2={zeroY}
+                          stroke="var(--muted)"
+                          strokeOpacity={0.5}
+                          strokeDasharray="4 4"
+                        />
+                        {tsbAreaPath && (
+                          <path d={tsbAreaPath} fill="var(--chart-blue)" fillOpacity={0.14} />
+                        )}
+                        <polyline fill="none" stroke="var(--chart-blue)" strokeWidth={1.6} strokeOpacity={0.85} points={tsbLinePts} />
+                        <polyline fill="none" stroke="var(--amber)" strokeWidth={2} points={atlPts} />
+                        <polyline fill="none" stroke="var(--accent-primary)" strokeWidth={2.5} points={ctlPts} />
+                        {hoverX != null && hoverPt && (
+                          <line
+                            x1={hoverX}
+                            y1={plotTop}
+                            x2={hoverX}
+                            y2={plotBot}
+                            stroke="var(--text)"
+                            strokeOpacity={0.35}
+                            strokeWidth={1}
+                          />
+                        )}
+                        {daily.length > 0 && (
+                          <>
+                            <text x={svgL} y={198} fontSize={axisFont} fill="var(--muted)">
+                              {daily[0].date}
+                            </text>
+                            {!useCompact && daily.length > 4 && (
+                              <text x={(svgL + svgR) / 2} y={198} textAnchor="middle" fontSize={axisFont} fill="var(--muted)">
+                                {daily[Math.floor(daily.length / 2)].date}
+                              </text>
+                            )}
+                            <text x={svgR} y={198} textAnchor="end" fontSize={axisFont} fill="var(--muted)">
+                              {daily[daily.length - 1].date}
+                            </text>
+                          </>
+                        )}
+                      </svg>
+                    );
+                  }}
+                </ExpandableChart>
+                {hoveredLoadIdx != null && daily[hoveredLoadIdx] && (
+                  <div className="chart-tooltip" style={{ top: 8, right: 42 }}>
+                    <strong>{daily[hoveredLoadIdx].date}</strong>
+                    <div>
+                      CTL {daily[hoveredLoadIdx].ctl.toFixed(1)} · ATL {daily[hoveredLoadIdx].atl.toFixed(1)} · TSB{" "}
+                      {daily[hoveredLoadIdx].tsb >= 0 ? "+" : ""}
+                      {daily[hoveredLoadIdx].tsb.toFixed(1)}
+                    </div>
+                    <div style={{ opacity: 0.85 }}>Load {Math.round(daily[hoveredLoadIdx].daily_load)}</div>
+                  </div>
+                )}
+                <div className="chart-legend">
+                  <span className="legend-item">
+                    <span className="legend-line" style={{ background: "var(--accent-primary)" }} />
+                    CTL (Fitness)
+                  </span>
+                  <span className="legend-item">
+                    <span className="legend-line" style={{ background: "var(--amber)" }} />
+                    ATL (Fatigue)
+                  </span>
+                  <span className="legend-item">
+                    <span className="legend-line" style={{ background: "var(--chart-blue)" }} />
+                    TSB (Form)
+                  </span>
+                  {fitnessTrends && fitnessTrends.load_sources.trimp_fallback_sessions > 0 && (
+                    <span className="muted" style={{ marginLeft: "auto", fontSize: 11.5 }}>
+                      {fitnessTrends.load_sources.garmin_load_sessions} Garmin load ·{" "}
+                      {fitnessTrends.load_sources.trimp_fallback_sessions} HR-TRIMP fallback
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* Sport-Specific Aerobic Efficiency (EF) */}
+      {(() => {
+        const series = fitnessTrends?.efficiency_by_sport[efSport] ?? null;
+        const hasPowerPoints = (fitnessTrends?.efficiency_by_sport.running.points ?? []).some(
+          (p) => p.power_ef != null
+        );
+        const usePower = efSport === "running" && runEfMode === "power" && hasPowerPoints;
+        const unitLabel = usePower
+          ? "W/bpm"
+          : series?.metric_kind === "watts_per_hr"
+          ? "W/bpm"
+          : series?.metric_kind === "kmh_per_hr"
+          ? "km/h/bpm"
+          : "m/min/bpm";
+        const pts = (series?.points ?? [])
+          .map((p) => {
+            const val = usePower ? p.power_ef : p.ef;
+            const trend = usePower ? p.power_rolling_trend ?? p.power_ef : p.rolling_trend;
+            if (val == null || trend == null) return null;
+            return {
+              ...p,
+              val,
+              trend,
+              ms: parseIsoDay(p.date).getTime(),
+            };
+          })
+          .filter((p): p is NonNullable<typeof p> => p !== null);
+
+        const activeDelta = usePower ? series?.power_delta_28d_pct : series?.delta_28d_pct;
+        const activeLatest = usePower ? series?.latest_power_value : series?.latest_value;
+
+        const minMs = pts.length > 0 ? pts[0].ms : 0;
+        const maxMs = pts.length > 0 ? pts[pts.length - 1].ms : 1;
+        const spanMs = Math.max(86_400_000, maxMs - minMs);
+        const allEfVals = pts.flatMap((p) => [p.val, p.trend]);
+        const minEf = allEfVals.length ? Math.min(...allEfVals) : 0;
+        const maxEf = allEfVals.length ? Math.max(...allEfVals) : 1;
+        const padEf = Math.max(0.02, (maxEf - minEf) * 0.14);
+        const loEf = Math.max(0, minEf - padEf);
+        const hiEf = maxEf + padEf;
+        const spanEf = Math.max(0.02, hiEf - loEf);
+        const yForEf = (v: number) => 176 - ((v - loEf) / spanEf) * 148;
+
+        const handleEfPointer = (e: ReactPointerEvent<HTMLDivElement>, svgL: number, svgR: number, svgW: number) => {
+          if (pts.length === 0) return;
+          const rect = e.currentTarget.getBoundingClientRect();
+          if (rect.width <= 0) return;
+          const viewX = ((e.clientX - rect.left) / rect.width) * svgW;
+          const norm = Math.max(0, Math.min(1, (viewX - svgL) / Math.max(1, svgR - svgL)));
+          const targetMs = minMs + norm * spanMs;
+          let bestIdx = 0;
+          let bestDiff = Math.abs(pts[0].ms - targetMs);
+          for (let i = 1; i < pts.length; i++) {
+            const d = Math.abs(pts[i].ms - targetMs);
+            if (d < bestDiff) {
+              bestDiff = d;
+              bestIdx = i;
+            }
+          }
+          setHoveredEfIdx(bestIdx);
+        };
+
+        const sportLabel = (s: "running" | "swimming" | "cycling") =>
+          s === "running" ? "Running" : s === "swimming" ? "Swimming" : "Cycling";
+
+        return (
+          <div className="card">
+            <div className="card-header" style={{ flexWrap: "wrap", gap: 10 }}>
+              <div>
+                <strong>Aerobic Efficiency (EF)</strong>
+                <div className="muted" style={{ fontSize: 12 }}>
+                  {pts.length === 0
+                    ? "Qualifying steady aerobic sessions appear here automatically"
+                    : `Latest ${activeLatest != null ? activeLatest.toFixed(3) : "–"} ${unitLabel}${
+                        efSport === "swimming" && series?.latest_swolf != null
+                          ? ` · SWOLF ${series.latest_swolf.toFixed(1)}`
+                          : ""
+                      } · ${pts.length} sessions`}
+                </div>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                {availableEfSports.length > 0 && (
+                  <div className="segmented-control" role="tablist" aria-label="Efficiency sport">
+                    {availableEfSports.map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        className={`seg-btn ${efSport === s ? "active" : ""}`}
+                        onClick={() => {
+                          setEfSport(s);
+                          setHoveredEfIdx(null);
+                        }}
+                      >
+                        {sportLabel(s)}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {efSport === "running" && hasPowerPoints && (
+                  <div className="segmented-control" role="tablist" aria-label="Running EF metric">
+                    <button
+                      type="button"
+                      className={`seg-btn ${runEfMode === "pace" ? "active" : ""}`}
+                      onClick={() => setRunEfMode("pace")}
+                    >
+                      Pace EF
+                    </button>
+                    <button
+                      type="button"
+                      className={`seg-btn ${runEfMode === "power" ? "active" : ""}`}
+                      onClick={() => setRunEfMode("power")}
+                    >
+                      Power EF
+                    </button>
+                  </div>
+                )}
+                {activeDelta != null ? (
+                  <span className={`pill ${activeDelta >= 0 ? "green" : "amber"}`}>
+                    {activeDelta >= 0 ? "+" : ""}
+                    {activeDelta.toFixed(1)}% (28d)
+                  </span>
+                ) : (
+                  <span className="pill neutral">Building baseline</span>
+                )}
+              </div>
+            </div>
+
+            {pts.length === 0 ? (
+              <div className="muted">
+                Needs steady aerobic sessions (≥15 min flat/road run or ride, or ≥10 min swim) with heart rate.
+              </div>
+            ) : (
+              <div
+                className="svg-chart-wrap"
+                style={{ touchAction: "pan-y" }}
+                onPointerDown={(e) => handleEfPointer(e, 56, 846, 880)}
+                onPointerMove={(e) => handleEfPointer(e, 56, 846, 880)}
+                onPointerLeave={() => setHoveredEfIdx(null)}
+              >
+                <ExpandableChart
+                  title={`Aerobic Efficiency — ${sportLabel(efSport)}`}
+                  subtitle={`${unitLabel} · trailing 28d trend`}
+                  plotLeftFrac={56 / 880}
+                  plotRightFrac={846 / 880}
+                  leftAxis={[0, 0.25, 0.5, 0.75, 1].map((f) => {
+                    const v = loEf + f * spanEf;
+                    return {
+                      label: v.toFixed(2),
+                      yFrac: yForEf(v) / 205,
+                    };
+                  })}
+                  resolveScrub={(xNorm) => {
+                    const targetMs = minMs + xNorm * spanMs;
+                    let best = pts[0];
+                    let bestDiff = Math.abs(best.ms - targetMs);
+                    for (const pt of pts) {
+                      const d = Math.abs(pt.ms - targetMs);
+                      if (d < bestDiff) {
+                        bestDiff = d;
+                        best = pt;
+                      }
+                    }
+                    const x = 56 + ((best.ms - minMs) / spanMs) * (846 - 56);
+                    return {
+                      xFrac: x / 880,
+                      primary: `${best.date} · ${best.name} · ${best.val.toFixed(3)} ${unitLabel}`,
+                      secondary:
+                        efSport === "swimming" && best.swolf != null
+                          ? `Trend ${best.trend.toFixed(3)} · SWOLF ${best.swolf.toFixed(1)} · HR ${Math.round(best.avg_hr)} bpm`
+                          : `Trend ${best.trend.toFixed(3)} · Avg HR ${Math.round(best.avg_hr)} bpm`,
+                    };
+                  }}
+                >
+                  {({ expanded, compact }) => {
+                    const useCompact = compact && !expanded;
+                    const svgW = useCompact ? 440 : 880;
+                    const svgL = useCompact ? 50 : 56;
+                    const svgR = useCompact ? 426 : 846;
+                    const axisFont = useCompact ? 13 : expanded && compact ? 12.5 : 9.5;
+                    const xFor = (ms: number) => svgL + ((ms - minMs) / spanMs) * (svgR - svgL);
+                    const hoverPt = hoveredEfIdx != null ? pts[hoveredEfIdx] : null;
+                    return (
+                      <svg viewBox={`0 0 ${svgW} 205`} style={{ width: "100%", height: "auto", display: "block" }}>
+                        {[0, 0.25, 0.5, 0.75, 1].map((f) => {
+                          const v = loEf + f * spanEf;
+                          const y = yForEf(v);
+                          return (
+                            <g key={f}>
+                              <line x1={svgL} y1={y} x2={svgR} y2={y} stroke="var(--border)" strokeDasharray="3 3" />
+                              <text x={svgL - 6} y={y + 4} textAnchor="end" fontSize={axisFont} fill="var(--muted)">
+                                {v.toFixed(2)}
+                              </text>
+                            </g>
+                          );
+                        })}
+                        {pts.map((p, idx) => (
+                          <circle
+                            key={p.garmin_id}
+                            cx={xFor(p.ms)}
+                            cy={yForEf(p.val)}
+                            r={hoveredEfIdx === idx ? 5.5 : useCompact ? 3.5 : 4}
+                            fill="var(--accent-primary)"
+                            fillOpacity={hoveredEfIdx === idx ? 0.9 : 0.42}
+                            style={{ cursor: "pointer" }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenActivity(p.garmin_id);
+                            }}
+                          >
+                            <title>{`${p.date} · ${p.name}: ${p.val.toFixed(3)} ${unitLabel}`}</title>
+                          </circle>
+                        ))}
+                        {pts.length >= 2 && (
+                          <polyline
+                            fill="none"
+                            stroke="var(--accent-primary)"
+                            strokeWidth={2.5}
+                            points={pts.map((p) => `${xFor(p.ms).toFixed(1)},${yForEf(p.trend).toFixed(1)}`).join(" ")}
+                          />
+                        )}
+                        {hoverPt && (
+                          <line
+                            x1={xFor(hoverPt.ms)}
+                            y1={24}
+                            x2={xFor(hoverPt.ms)}
+                            y2={176}
+                            stroke="var(--text)"
+                            strokeOpacity={0.3}
+                            strokeWidth={1}
+                          />
+                        )}
+                        <text x={svgL} y={197} fontSize={axisFont} fill="var(--muted)">
+                          {pts[0].date}
+                        </text>
+                        {!useCompact && pts.length > 4 && (
+                          <text x={(svgL + svgR) / 2} y={197} textAnchor="middle" fontSize={axisFont} fill="var(--muted)">
+                            {pts[Math.floor(pts.length / 2)].date}
+                          </text>
+                        )}
+                        <text x={svgR} y={197} textAnchor="end" fontSize={axisFont} fill="var(--muted)">
+                          {pts[pts.length - 1].date}
+                        </text>
+                      </svg>
+                    );
+                  }}
+                </ExpandableChart>
+                {hoveredEfIdx != null && pts[hoveredEfIdx] && (
+                  <div className="chart-tooltip" style={{ top: 8, right: 42 }}>
+                    <strong>
+                      {pts[hoveredEfIdx].date} · {pts[hoveredEfIdx].name}
+                    </strong>
+                    <div>
+                      EF {pts[hoveredEfIdx].val.toFixed(3)} {unitLabel} (trend {pts[hoveredEfIdx].trend.toFixed(3)})
+                    </div>
+                    <div style={{ opacity: 0.85 }}>
+                      {efSport === "swimming" && pts[hoveredEfIdx].swolf != null
+                        ? `SWOLF ${pts[hoveredEfIdx].swolf!.toFixed(1)} · Avg HR ${Math.round(pts[hoveredEfIdx].avg_hr)} bpm`
+                        : `Avg HR ${Math.round(pts[hoveredEfIdx].avg_hr)} bpm`}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Summary KPIs */}
       <div className="kpi-grid">

@@ -324,6 +324,7 @@ impl GarminClient {
                 max_hr: dto.max_hr,
                 cadence_spm: dto.average_running_cadence_in_steps_per_minute,
                 training_load: dto.activity_training_load,
+                average_power_w: dto.avg_power,
                 shoe_name: None,
                 is_hyrox: None,
                 post_run_context: None,
@@ -420,6 +421,7 @@ impl GarminClient {
                     max_hr: dto.max_hr,
                     cadence_spm: dto.average_running_cadence_in_steps_per_minute,
                     training_load: dto.activity_training_load,
+                    average_power_w: dto.avg_power,
                     shoe_name: None,
                     is_hyrox: None,
                     post_run_context: None,
@@ -1362,6 +1364,8 @@ struct ActivityDTO {
     max_hr: Option<f64>,
     average_running_cadence_in_steps_per_minute: Option<f64>,
     activity_training_load: Option<f64>,
+    #[serde(default)]
+    avg_power: Option<f64>,
     #[serde(default, rename = "isPR")]
     is_pr: Option<bool>,
     #[serde(default)]

@@ -1747,6 +1747,8 @@ pub struct ActivityRecord {
     pub max_hr: Option<f64>,
     pub cadence_spm: Option<f64>,
     pub training_load: Option<f64>,
+    #[serde(default)]
+    pub average_power_w: Option<f64>,
     pub shoe_name: Option<String>,
     #[serde(default)]
     pub is_hyrox: Option<bool>,

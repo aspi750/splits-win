@@ -427,6 +427,7 @@ export interface ActivityRecord {
   max_hr: number | null;
   cadence_spm: number | null;
   training_load: number | null;
+  average_power_w?: number | null;
   shoe_name: string | null;
   is_hyrox?: boolean | null;
   post_run_context?: PostRunContext | null;
@@ -1124,6 +1125,64 @@ export interface ActivitiesPagePayload {
   activities: ActivityRecord[];
   total_count: number;
   has_more: boolean;
+}
+
+export interface DailyLoadPoint {
+  date: string;
+  daily_load: number;
+  ctl: number;
+  atl: number;
+  tsb: number;
+}
+
+export interface CurrentLoadSnapshot {
+  ctl: number;
+  atl: number;
+  tsb: number;
+  ctl_delta_7d: number;
+  ctl_delta_28d: number;
+  atl_delta_7d: number;
+  form_band: "Transition" | "Fresh" | "Optimal" | "Productive" | "Overreaching" | string;
+}
+
+export interface LoadSourceBreakdown {
+  garmin_load_sessions: number;
+  trimp_fallback_sessions: number;
+}
+
+export interface EfficiencyPoint {
+  garmin_id: number;
+  date: string;
+  name: string;
+  ef: number;
+  rolling_trend: number;
+  power_ef: number | null;
+  power_rolling_trend: number | null;
+  swolf: number | null;
+  avg_hr: number;
+}
+
+export interface SportEfficiencySeries {
+  points: EfficiencyPoint[];
+  latest_value: number | null;
+  delta_28d_pct: number | null;
+  metric_kind: "m_per_min_per_hr" | "watts_per_hr" | "kmh_per_hr" | string;
+  latest_power_value: number | null;
+  power_delta_28d_pct: number | null;
+  latest_swolf: number | null;
+}
+
+export interface SportEfficiencyCollection {
+  running: SportEfficiencySeries;
+  swimming: SportEfficiencySeries;
+  cycling: SportEfficiencySeries;
+}
+
+export interface FitnessAndEfficiencyTrends {
+  daily_load: DailyLoadPoint[];
+  current: CurrentLoadSnapshot;
+  load_sources: LoadSourceBreakdown;
+  efficiency_by_sport: SportEfficiencyCollection;
 }
 
 export function isHyroxDisciplineEnabled(

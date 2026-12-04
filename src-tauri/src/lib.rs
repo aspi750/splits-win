@@ -7,6 +7,7 @@ pub mod models;
 pub mod readiness;
 pub mod scheduler;
 pub mod storage;
+pub mod trends;
 
 use chrono::{Local, Utc};
 use models::*;
@@ -1149,7 +1150,9 @@ async fn send_coach_message(
             &config,
             user_profile.as_ref(),
         );
-        let volatile_ctx = coach::build_volatile_turn_context(
+        let fit_cache = db.load_fit_efficiency_cache().unwrap_or_default();
+        let is_female = trends::infer_is_female(&config, user_profile.as_ref());
+        let volatile_ctx = coach::build_volatile_turn_context_with_fit_cache(
             &store,
             &config,
             &activities,
@@ -1157,6 +1160,8 @@ async fn send_coach_message(
             &weights,
             readiness.as_ref(),
             Some(&first_use_state),
+            &fit_cache,
+            is_female,
             planning_mode.unwrap_or(false),
             Utc::now(),
         );
@@ -1513,6 +1518,31 @@ fn get_analytics_dataset(state: State<'_, AppState>) -> Result<AnalyticsDatasetP
     let activities = db.list_activities(10_000).map_err(|e| e.to_string())?;
     let days = db.list_days(1_500).map_err(|e| e.to_string())?;
     Ok(AnalyticsDatasetPayload { activities, days })
+}
+
+#[tauri::command]
+fn get_fitness_and_efficiency_trends(
+    state: State<'_, AppState>,
+    days: Option<i64>,
+) -> Result<trends::FitnessAndEfficiencyTrends, String> {
+    let store = state.load_store()?;
+    let db = state.open_db()?;
+    let config = store.load_athlete_config().map_err(|e| e.to_string())?.unwrap_or_default();
+    let user_profile = db.get_user_profile().ok();
+    let activities = db.list_activities(20_000).map_err(|e| e.to_string())?;
+    let day_records = db.list_days(1_500).map_err(|e| e.to_string())?;
+    let fit_cache = db.load_fit_efficiency_cache().unwrap_or_default();
+    let is_female = trends::infer_is_female(&config, user_profile.as_ref());
+    let today = Local::now().date_naive();
+    Ok(trends::compute_fitness_and_efficiency_trends(
+        &activities,
+        &day_records,
+        &config,
+        &fit_cache,
+        is_female,
+        days.unwrap_or(90),
+        today,
+    ))
 }
 
 async fn run_records_computation(
@@ -2165,6 +2195,7 @@ pub fn run() {
             export_training_ledger,
             get_or_generate_daily_briefing,
             get_analytics_dataset,
+            get_fitness_and_efficiency_trends,
             get_records_summary,
             recompute_records_with_fit_prefetch,
             get_explorer_summary,
