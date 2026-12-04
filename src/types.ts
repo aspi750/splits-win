@@ -429,6 +429,7 @@ export interface ActivityRecord {
   training_load: number | null;
   average_power_w?: number | null;
   shoe_name: string | null;
+  gear_uuid?: string | null;
   is_hyrox?: boolean | null;
   post_run_context?: PostRunContext | null;
   fit_temp_source?: string | null;
@@ -1183,6 +1184,73 @@ export interface FitnessAndEfficiencyTrends {
   current: CurrentLoadSnapshot;
   load_sources: LoadSourceBreakdown;
   efficiency_by_sport: SportEfficiencyCollection;
+}
+
+export type MileageBand = "fresh" | "mid" | "retire_soon" | "overdue";
+export type ForensicsStatus = "building_baseline" | "ready";
+export type WearAlert = "nominal" | "watch" | "degrading";
+export type GearShoeStatus = "eligible" | "gated" | "retired";
+
+export interface BiomechanicsWindowSummary {
+  session_count: number;
+  gct_ms?: number | null;
+  left_stance_balance_pct?: number | null;
+  left_stance_over_52_8_pct?: number | null;
+  vertical_oscillation_mm?: number | null;
+}
+
+export interface ShoeWearPoint {
+  activity_id: number;
+  date: string;
+  date_string: string;
+  cumulative_km: number;
+  gct_ms?: number | null;
+  left_stance_balance_pct?: number | null;
+  left_stance_over_52_8_pct?: number | null;
+  vertical_oscillation_mm?: number | null;
+}
+
+export interface ShoeBiomechanicsForensics {
+  forensics_status: ForensicsStatus;
+  wear_alert: WearAlert;
+  alert_reasons: string[];
+  session_count: number;
+  early_baseline?: BiomechanicsWindowSummary | null;
+  recent_window?: BiomechanicsWindowSummary | null;
+  series: ShoeWearPoint[];
+}
+
+export interface GearShoeForensicsCard {
+  id: string;
+  uuid: string;
+  name: string;
+  status: GearShoeStatus | string;
+  is_pending_naming: boolean;
+  initial_km: number;
+  logged_km: number;
+  total_km: number;
+  retirement_threshold_km: number;
+  wear_pct: number;
+  mileage_band: MileageBand;
+  last_used_date?: string | null;
+  most_recent_run_title?: string | null;
+  run_count: number;
+  matched_run_count: number;
+  includes_garmin_baseline: boolean;
+  gate_reason?: string | null;
+  biomechanics: ShoeBiomechanicsForensics;
+}
+
+export interface GearForensicsSnapshot {
+  generated_at: string;
+  shoes: GearShoeForensicsCard[];
+  eligible_count: number;
+  gated_count: number;
+  retired_count: number;
+  total_logged_km: number;
+  active_alert_count: number;
+  indexed_fit_count: number;
+  gear_sync_unavailable_reason?: string | null;
 }
 
 export function isHyroxDisciplineEnabled(

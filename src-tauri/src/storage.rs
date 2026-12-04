@@ -959,6 +959,7 @@ fn map_activity_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ActivityRecord> {
         start_latitude: r.get(18)?,
         start_longitude: r.get(19)?,
         average_power_w: r.get(20)?,
+        gear_uuid: r.get(21)?,
     })
 }
 
@@ -1002,6 +1003,7 @@ impl Database {
                 cadence_spm REAL,
                 training_load REAL,
                 shoe_name TEXT,
+                gear_uuid TEXT,
                 start_latitude REAL,
                 start_longitude REAL,
                 average_power_w REAL
@@ -1102,6 +1104,7 @@ impl Database {
         let _ = conn.execute("ALTER TABLE activities ADD COLUMN start_latitude REAL", []);
         let _ = conn.execute("ALTER TABLE activities ADD COLUMN start_longitude REAL", []);
         let _ = conn.execute("ALTER TABLE activities ADD COLUMN average_power_w REAL", []);
+        let _ = conn.execute("ALTER TABLE activities ADD COLUMN gear_uuid TEXT", []);
 
         for col_sql in [
             "ALTER TABLE days ADD COLUMN sleep_duration_sec INTEGER",
@@ -1493,14 +1496,15 @@ impl Database {
             let mut stmt = tx.prepare(
                 "INSERT INTO activities (
                     garmin_id, name, type_key, start_iso, distance_m, duration_sec, moving_duration_sec,
-                    elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude, average_power_w
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+                    elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude, average_power_w, gear_uuid
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
                 ON CONFLICT(garmin_id) DO UPDATE SET
                     name=excluded.name, type_key=excluded.type_key, start_iso=excluded.start_iso,
                     distance_m=excluded.distance_m, duration_sec=excluded.duration_sec,
                     moving_duration_sec=excluded.moving_duration_sec, elevation_gain_m=excluded.elevation_gain_m,
                     average_hr=excluded.average_hr, max_hr=excluded.max_hr, cadence_spm=excluded.cadence_spm,
-                    training_load=excluded.training_load, shoe_name=excluded.shoe_name,
+                    training_load=excluded.training_load,
+                    shoe_name=COALESCE(excluded.shoe_name, activities.shoe_name),
                     is_hyrox=COALESCE(excluded.is_hyrox, activities.is_hyrox),
                     post_run_context_json=COALESCE(excluded.post_run_context_json, activities.post_run_context_json),
                     fit_temp_source=COALESCE(excluded.fit_temp_source, activities.fit_temp_source),
@@ -1508,7 +1512,8 @@ impl Database {
                     is_pr=COALESCE(excluded.is_pr, activities.is_pr),
                     start_latitude=COALESCE(excluded.start_latitude, activities.start_latitude),
                     start_longitude=COALESCE(excluded.start_longitude, activities.start_longitude),
-                    average_power_w=COALESCE(excluded.average_power_w, activities.average_power_w)",
+                    average_power_w=COALESCE(excluded.average_power_w, activities.average_power_w),
+                    gear_uuid=COALESCE(excluded.gear_uuid, activities.gear_uuid)",
             )?;
             for act in acts {
                 let hyrox_int = act.is_hyrox.map(|b| if b { 1i64 } else { 0i64 });
@@ -1539,7 +1544,8 @@ impl Database {
                     is_pr_int,
                     act.start_latitude,
                     act.start_longitude,
-                    act.average_power_w
+                    act.average_power_w,
+                    act.gear_uuid
                 ])?;
             }
         }
@@ -1558,14 +1564,15 @@ impl Database {
         self.conn.lock().unwrap().execute(
             "INSERT INTO activities (
                 garmin_id, name, type_key, start_iso, distance_m, duration_sec, moving_duration_sec,
-                elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude, average_power_w
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+                elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude, average_power_w, gear_uuid
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
             ON CONFLICT(garmin_id) DO UPDATE SET
                 name=excluded.name, type_key=excluded.type_key, start_iso=excluded.start_iso,
                 distance_m=excluded.distance_m, duration_sec=excluded.duration_sec,
                 moving_duration_sec=excluded.moving_duration_sec, elevation_gain_m=excluded.elevation_gain_m,
                 average_hr=excluded.average_hr, max_hr=excluded.max_hr, cadence_spm=excluded.cadence_spm,
-                training_load=excluded.training_load, shoe_name=excluded.shoe_name,
+                training_load=excluded.training_load,
+                shoe_name=COALESCE(excluded.shoe_name, activities.shoe_name),
                 is_hyrox=COALESCE(excluded.is_hyrox, activities.is_hyrox),
                 post_run_context_json=COALESCE(excluded.post_run_context_json, activities.post_run_context_json),
                 fit_temp_source=COALESCE(excluded.fit_temp_source, activities.fit_temp_source),
@@ -1573,23 +1580,46 @@ impl Database {
                 is_pr=COALESCE(excluded.is_pr, activities.is_pr),
                 start_latitude=COALESCE(excluded.start_latitude, activities.start_latitude),
                 start_longitude=COALESCE(excluded.start_longitude, activities.start_longitude),
-                average_power_w=COALESCE(excluded.average_power_w, activities.average_power_w)",
+                average_power_w=COALESCE(excluded.average_power_w, activities.average_power_w),
+                gear_uuid=COALESCE(excluded.gear_uuid, activities.gear_uuid)",
             params![
                 act.garmin_id, act.name, act.type_key, act.start_iso, act.distance_m,
                 act.duration_sec, act.moving_duration_sec, act.elevation_gain_m,
                 act.average_hr, act.max_hr, act.cadence_spm, act.training_load, act.shoe_name,
                 hyrox_int, post_run_json, act.fit_temp_source, cleaned_notes, is_pr_int,
-                act.start_latitude, act.start_longitude, act.average_power_w
+                act.start_latitude, act.start_longitude, act.average_power_w, act.gear_uuid
             ],
         )?;
         Ok(())
+    }
+
+    pub fn set_activity_gear(
+        &self,
+        garmin_id: i64,
+        gear_uuid: Option<&str>,
+        shoe_name: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let cleaned_uuid = gear_uuid.map(str::trim).filter(|s| !s.is_empty());
+        let cleaned_shoe = shoe_name.map(str::trim).filter(|s| !s.is_empty());
+        if cleaned_uuid.is_none() && cleaned_shoe.is_none() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE activities
+             SET gear_uuid = COALESCE(?1, gear_uuid),
+                 shoe_name = COALESCE(?2, shoe_name)
+             WHERE garmin_id = ?3",
+            params![cleaned_uuid, cleaned_shoe, garmin_id],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn list_activities(&self, limit: usize) -> Result<Vec<ActivityRecord>, StorageError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT garmin_id, name, type_key, start_iso, distance_m, duration_sec, moving_duration_sec,
-                    elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude, average_power_w
+                    elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude, average_power_w, gear_uuid
              FROM activities ORDER BY start_iso DESC, garmin_id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], map_activity_row)?;
@@ -1662,7 +1692,7 @@ impl Database {
 
         let page_sql = format!(
             "SELECT garmin_id, name, type_key, start_iso, distance_m, duration_sec, moving_duration_sec,
-                    elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude, average_power_w
+                    elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude, average_power_w, gear_uuid
              FROM activities {where_sql} ORDER BY start_iso DESC, garmin_id DESC LIMIT ? OFFSET ?"
         );
         let mut stmt = conn.prepare(&page_sql)?;
@@ -1932,7 +1962,7 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT garmin_id, name, type_key, start_iso, distance_m, duration_sec, moving_duration_sec,
-                    elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude, average_power_w
+                    elevation_gain_m, average_hr, max_hr, cadence_spm, training_load, shoe_name, is_hyrox, post_run_context_json, fit_temp_source, garmin_notes, is_pr, start_latitude, start_longitude, average_power_w, gear_uuid
              FROM activities WHERE garmin_id = ?1 LIMIT 1",
         )?;
         let mut rows = stmt.query_map(params![garmin_id], map_activity_row)?;
@@ -1996,6 +2026,21 @@ impl Database {
         let mut stmt = conn.prepare("SELECT garmin_id FROM fit_tracks")?;
         let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
         Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn list_all_fit_tracks(&self) -> Result<Vec<(i64, FitTrackAnalysis)>, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT garmin_id, track_json FROM fit_tracks")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok((id, raw)) = row {
+                if let Ok(parsed) = serde_json::from_str::<FitTrackAnalysis>(&raw) {
+                    out.push((id, parsed));
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn load_fit_efficiency_cache(

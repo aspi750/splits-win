@@ -222,12 +222,13 @@ impl CoachPacketBuilder {
             let active: Vec<&GearItem> = inv
                 .items
                 .values()
-                .filter(|item| item.footwear_status() != "blocked")
+                .filter(|item| item.footwear_status() != "retired" && !item.is_pending_naming())
                 .collect();
             if !active.is_empty() {
                 let mut lines = vec!["## Active Shoe Rotation".to_string()];
                 for item in active {
-                    let km = item.garmin.as_ref().and_then(|g| g.distance_used_m).unwrap_or(0.0) / 1000.0;
+                    let km = item.resolved_initial_km()
+                        + item.garmin.as_ref().and_then(|g| g.distance_used_m).unwrap_or(0.0) / 1000.0;
                     lines.push(format!("- {}: {km:.1} km ({})", item.display_name(), item.footwear_status()));
                 }
                 sections.push(lines.join("\n"));
@@ -590,6 +591,19 @@ pub fn gemini_tool_declarations() -> Value {
             }
         },
         {
+            "name": "get_gear_forensics",
+            "description": "Return running shoe rotation mileage, retirement thresholds, mileage bands (fresh/mid/retire_soon/overdue), and offline 1Hz biomechanical cushioning degradation forensics (GCT, Left Stance > 52.8%, Vertical Oscillation drift).",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "include_retired": {
+                        "type": "BOOLEAN",
+                        "description": "Include retired shoes (default false)."
+                    }
+                }
+            }
+        },
+        {
             "name": "fetch_1hz_window",
             "description": "Fetch raw 1 Hz second-by-second FIT telemetry rows (HR, pace, power, cadence, GCT, vertical oscillation, stride length, left stance balance %, temperature) between start_second and end_second.",
             "parameters": {
@@ -692,6 +706,7 @@ fn tool_status_label(name: &str) -> &'static str {
         "get_readiness_and_plan" => "Checking readiness gatekeeper & plan…",
         "get_lifetime_and_yearly_history" => "Auditing lifetime & 365-day training history…",
         "get_crosstraining_block_impact" => "Analyzing cross-training block impact…",
+        "get_gear_forensics" => "Inspecting shoe rotation & wear forensics…",
         "propose_coach_update" => "Drafting profile/plan update…",
         "query_run_slice" => "Inspecting run kilometer slice…",
         "fetch_1hz_window" => "Fetching 1Hz second-by-second window…",
@@ -1732,6 +1747,29 @@ fn execute_tool(
                 lookback_days,
             );
             serde_json::to_value(impact).unwrap_or_else(|_| json!({}))
+        }
+        "get_gear_forensics" => {
+            let include_retired = args["include_retired"].as_bool().unwrap_or(false);
+            let inv = store
+                .read_json::<GearInventoryFile>("gear_inventory.json")
+                .ok()
+                .flatten();
+            let fit_index = if let Some(d) = db {
+                crate::gear::backfill_index_from_db_fit_tracks(store.root(), d)
+            } else {
+                crate::gear::load_gear_fit_index(store.root())
+            };
+            let gear_unavail = db
+                .and_then(|d| d.get_setting("gear_sync_unavailable_reason").ok().flatten())
+                .filter(|s| !s.trim().is_empty());
+            let snapshot = crate::gear::compute_gear_forensics(
+                inv.as_ref(),
+                activities,
+                &fit_index,
+                gear_unavail,
+                Utc::now(),
+            );
+            crate::gear::tool_payload_json(&snapshot, include_retired)
         }
         "fetch_1hz_window" => {
             let raw_id = args["activity_id"]
@@ -3568,6 +3606,22 @@ pub fn build_volatile_turn_context_with_fit_cache(
             "=== FITNESS & EFFICIENCY ===\n{}",
             trends::format_compact_coach_summary(&trends_snapshot)
         ));
+    }
+
+    let gear_inv = store
+        .read_json::<GearInventoryFile>("gear_inventory.json")
+        .ok()
+        .flatten();
+    let gear_index = crate::gear::load_gear_fit_index(store.root());
+    let gear_snapshot = crate::gear::compute_gear_forensics(
+        gear_inv.as_ref(),
+        activities,
+        &gear_index,
+        None,
+        now,
+    );
+    if let Some(gear_summary) = crate::gear::compact_coach_summary(&gear_snapshot) {
+        sections.push(format!("=== GEAR & SHOE WEAR ===\n{gear_summary}"));
     }
 
     if !days.is_empty() {
@@ -5798,6 +5852,7 @@ mod tests {
             training_load: Some(load),
             average_power_w: Some(290.0),
             shoe_name: None,
+            gear_uuid: None,
             is_hyrox: None,
             post_run_context: None,
             fit_temp_source: None,
@@ -5871,6 +5926,138 @@ mod tests {
                 .map(|v| v.len()),
             Some(2)
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn static_instruction_is_byte_stable_while_volatile_and_tool_surface_gear() {
+        let dir = std::env::temp_dir().join(format!("splits_coach_gear_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SharedStore::new(Some(dir.clone())).unwrap();
+        let mut config = AthleteConfig::default();
+        config.specs.display_name = "Test Athlete".to_string();
+        store.save_athlete_config(&config).unwrap();
+
+        let now = DateTime::parse_from_rfc3339("2026-12-04T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let static_before = build_static_system_instruction(&store, &config, None);
+
+        let active_uuid = "11111111-2222-3333-4444-555555555555";
+        let pending_uuid = "99999999-aaaa-bbbb-cccc-111111111111";
+        let retired_uuid = "00000000-0000-0000-0000-000000000001";
+        let mut items = HashMap::new();
+        items.insert(
+            active_uuid.to_string(),
+            GearItem {
+                garmin: Some(GearGarminMeta {
+                    name: Some("Superblast 3".to_string()),
+                    brand: Some("ASICS".to_string()),
+                    model: Some("Superblast 3".to_string()),
+                    gear_type: Some("Shoes".to_string()),
+                    status: Some("ACTIVE".to_string()),
+                    distance_used_m: Some(550_000.0),
+                    activities_linked: Some(40),
+                    max_usage_distance_m: Some(600_000.0),
+                    first_use: None,
+                    retrieved_at: Some("2026-12-01T00:00:00Z".to_string()),
+                }),
+                alias: Some("Superblast 3".to_string()),
+                notes: None,
+                eligibility: Some(GearEligibility::Simple("eligible".to_string())),
+                pending_naming: None,
+                retirement_threshold_km: Some(600.0),
+                initial_km: Some(0.0),
+                gate_reason: None,
+            },
+        );
+        items.insert(
+            pending_uuid.to_string(),
+            GearItem {
+                garmin: None,
+                alias: Some("Unlabeled Garmin Shoe (99999999)".to_string()),
+                notes: None,
+                eligibility: Some(GearEligibility::Simple("gated".to_string())),
+                pending_naming: Some(true),
+                retirement_threshold_km: Some(600.0),
+                initial_km: Some(0.0),
+                gate_reason: None,
+            },
+        );
+        items.insert(
+            retired_uuid.to_string(),
+            GearItem {
+                garmin: None,
+                alias: Some("Retired Pair".to_string()),
+                notes: None,
+                eligibility: Some(GearEligibility::Simple("retired".to_string())),
+                pending_naming: None,
+                retirement_threshold_km: Some(600.0),
+                initial_km: Some(0.0),
+                gate_reason: None,
+            },
+        );
+        let inv = GearInventoryFile {
+            version: 1,
+            revision: 1,
+            updated_at: now.to_rfc3339(),
+            updated_by: "test".to_string(),
+            items,
+            pending: vec![GearPendingItem {
+                uuid: pending_uuid.to_string(),
+                first_seen_activity_id: 99,
+                first_seen_date: "2026-12-03".to_string(),
+                asked: false,
+            }],
+        };
+        store.write_json_atomic("gear_inventory.json", &inv).unwrap();
+
+        let static_after = build_static_system_instruction(&store, &config, None);
+        assert_eq!(static_before, static_after);
+        assert!(!static_before.contains("=== GEAR & SHOE WEAR ==="));
+
+        let volatile = build_volatile_turn_context(
+            &store,
+            &config,
+            &[sample_activity(1, "2026-12-03T07:30:00Z", 80.0)],
+            &[],
+            &[],
+            None,
+            None,
+            false,
+            now,
+        );
+        assert!(volatile.contains("=== GEAR & SHOE WEAR ==="));
+        assert!(volatile.contains("Superblast 3"));
+        assert!(volatile.contains("RETIRE_SOON"));
+        assert!(volatile.contains("Pending unnamed gear: 1"));
+        assert!(volatile.contains("99999999"));
+        assert!(!volatile.contains("Retired Pair"));
+
+        let mut proposals = Vec::new();
+        let tool_active = execute_tool(
+            "get_gear_forensics",
+            &json!({ "include_retired": false }),
+            &store,
+            None,
+            &[],
+            &[],
+            &mut proposals,
+        );
+        assert_eq!(tool_active["shoes"].as_array().map(|a| a.len()), Some(1));
+        assert_eq!(tool_active["shoes"][0]["name"], "Superblast 3");
+
+        let tool_all = execute_tool(
+            "get_gear_forensics",
+            &json!({ "include_retired": true }),
+            &store,
+            None,
+            &[],
+            &[],
+            &mut proposals,
+        );
+        assert_eq!(tool_all["shoes"].as_array().map(|a| a.len()), Some(3));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

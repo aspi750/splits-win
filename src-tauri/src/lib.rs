@@ -3,6 +3,7 @@ pub mod coach;
 pub mod explorer;
 pub mod forensic_extractor;
 pub mod garmin;
+pub mod gear;
 pub mod models;
 pub mod readiness;
 pub mod scheduler;
@@ -450,6 +451,59 @@ async fn perform_full_garmin_sync(
     }
 
     let config = reconcile_scale_weights_and_config(&db, store, Utc::now().timestamp())?;
+    let all_activities_for_gear = db.list_activities(20_000).map_err(|e| e.to_string())?;
+    let mut fit_index = gear::backfill_index_from_db_fit_tracks(store.root(), &db);
+
+    // Piggyback lightweight .FIT gear/biomechanics indexing on incremental sync
+    // (capped to 5 newly synced unindexed non-HYROX running activities so sync stays fast).
+    if !needs_lifetime && !synced_activities.is_empty() && CredentialStore::read_garmin_key().is_some()
+    {
+        let mut unindexed_runs: Vec<&ActivityRecord> = synced_activities
+            .iter()
+            .filter(|a| {
+                classify_sport_family(&a.type_key) == SportFamily::Running
+                    && a.is_hyrox != Some(true)
+                    && !fit_index.entries.contains_key(&a.garmin_id)
+            })
+            .collect();
+        unindexed_runs.sort_by(|a, b| b.start_iso.cmp(&a.start_iso));
+        unindexed_runs.truncate(5);
+
+        for act in unindexed_runs {
+            match client.download_fit_bytes_fast_429(act.garmin_id).await {
+                Ok(bytes) => {
+                    if let Ok(parsed) = garmin::parse_fit_track(act.garmin_id, &bytes, &config) {
+                        let _ = db.upsert_fit_track(act.garmin_id, &parsed);
+                        let _ = db.set_activity_fit_temp_source(act.garmin_id, &parsed.temp_source);
+                        if parsed.gear_uuid.is_some() {
+                            let _ = db.set_activity_gear(
+                                act.garmin_id,
+                                parsed.gear_uuid.as_deref(),
+                                None,
+                            );
+                        }
+                        let entry = gear::record_track_in_index(store.root(), act.garmin_id, &parsed);
+                        fit_index.entries.insert(act.garmin_id, entry);
+                    }
+                }
+                Err(garmin::GarminError::RateLimited | garmin::GarminError::BadKey | garmin::GarminError::NoKey) => {
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    // Best-effort 504-safe Garmin Connect gear sync (never fails global sync)
+    let gear_sync_unavail = client
+        .sync_garmin_gear(store, &db, &all_activities_for_gear)
+        .await;
+    let _ = db.set_setting(
+        "gear_sync_unavailable_reason",
+        gear_sync_unavail.as_deref(),
+    );
+    let _ = gear::discover_unknown_gear_uuids(store, &db);
+
     let activities = db.list_activities(200).map_err(|e| e.to_string())?;
     let days = db.list_days(60).map_err(|e| e.to_string())?;
     let now = Utc::now();
@@ -848,6 +902,15 @@ async fn load_or_fetch_fit_track(
                         recompute_forensics_if_needed(&mut parsed);
                         let _ = db.upsert_fit_track(activity_id, &parsed);
                         let _ = db.set_activity_fit_temp_source(activity_id, &parsed.temp_source);
+                        gear::record_track_in_index(store.root(), activity_id, &parsed);
+                        if parsed.gear_uuid.is_some() {
+                            let _ = db.set_activity_gear(
+                                activity_id,
+                                parsed.gear_uuid.as_deref(),
+                                None,
+                            );
+                        }
+                        let _ = gear::discover_unknown_gear_uuids(store, db);
                         return Ok((Some(parsed), None));
                     }
                     Err(err) => {
@@ -866,6 +929,11 @@ async fn load_or_fetch_fit_track(
             let _ = db.upsert_fit_track(activity_id, &track);
         }
         let _ = db.set_activity_fit_temp_source(activity_id, &track.temp_source);
+        gear::record_track_in_index(store.root(), activity_id, &track);
+        if track.gear_uuid.is_some() {
+            let _ = db.set_activity_gear(activity_id, track.gear_uuid.as_deref(), None);
+            let _ = gear::discover_unknown_gear_uuids(store, db);
+        }
         return Ok((Some(track), fetch_error));
     }
 
@@ -877,6 +945,11 @@ async fn load_or_fetch_fit_track(
                 recompute_forensics_if_needed(&mut parsed);
                 let _ = db.upsert_fit_track(activity_id, &parsed);
                 let _ = db.set_activity_fit_temp_source(activity_id, &parsed.temp_source);
+                gear::record_track_in_index(store.root(), activity_id, &parsed);
+                if parsed.gear_uuid.is_some() {
+                    let _ = db.set_activity_gear(activity_id, parsed.gear_uuid.as_deref(), None);
+                }
+                let _ = gear::discover_unknown_gear_uuids(store, db);
                 Some(parsed)
             }
             Err(err) => {
@@ -1602,6 +1675,14 @@ async fn run_records_computation(
                                 }
                                 let _ = db.upsert_fit_track(act_id, &parsed);
                                 let _ = db.set_activity_fit_temp_source(act_id, &parsed.temp_source);
+                                if parsed.gear_uuid.is_some() {
+                                    let _ = db.set_activity_gear(
+                                        act_id,
+                                        parsed.gear_uuid.as_deref(),
+                                        None,
+                                    );
+                                }
+                                gear::record_track_in_index(store.root(), act_id, &parsed);
                                 newly_downloaded_fits += 1;
                             }
                         }
@@ -1628,6 +1709,7 @@ async fn run_records_computation(
         }
     }
 
+    let db_path_after_records = store.root().join("state").join("splits.sqlite");
     let app_for_scan = app.clone();
     let mut payload = tokio::task::spawn_blocking(move || {
         let db = Database::open(&db_path).map_err(|e| e.to_string())?;
@@ -1645,6 +1727,11 @@ async fn run_records_computation(
     })
     .await
     .map_err(|e| format!("Records worker failed: {e}"))??;
+
+    if let Ok(db) = Database::open(&db_path_after_records) {
+        let _ = gear::backfill_index_from_db_fit_tracks(store.root(), &db);
+        let _ = gear::discover_unknown_gear_uuids(&store, &db);
+    }
 
     payload.newly_downloaded_fits = newly_downloaded_fits;
     payload.prefetch_warning = prefetch_warning;
@@ -1681,6 +1768,358 @@ fn get_explorer_summary(
         &activities,
         sport_filter.as_deref().unwrap_or("run"),
     ))
+}
+
+fn normalize_gear_status_str(raw: Option<&str>, fallback: &str) -> String {
+    match raw
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("eligible") => "eligible".to_string(),
+        Some("gated") => "gated".to_string(),
+        Some("retired") | Some("blocked") | Some("not_eligible") => "retired".to_string(),
+        _ => fallback.to_string(),
+    }
+}
+
+fn load_or_init_gear_inventory(store: &SharedStore) -> Result<GearInventoryFile, String> {
+    if let Some(existing) = store
+        .read_json::<GearInventoryFile>("gear_inventory.json")
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(existing);
+    }
+    Ok(GearInventoryFile {
+        version: 1,
+        revision: 0,
+        updated_at: Utc::now().to_rfc3339(),
+        updated_by: "splits-win".to_string(),
+        items: std::collections::HashMap::new(),
+        pending: Vec::new(),
+    })
+}
+
+fn persist_gear_inventory_and_recompute(
+    store: &SharedStore,
+    db: &Database,
+    mut inventory: GearInventoryFile,
+) -> Result<(), String> {
+    let now = Utc::now();
+    inventory.version = 1;
+    inventory.revision += 1;
+    inventory.updated_at = now.to_rfc3339();
+    inventory.updated_by = "splits-win".to_string();
+    store
+        .write_json_atomic("gear_inventory.json", &inventory)
+        .map_err(|e| e.to_string())?;
+
+    let config = store
+        .load_athlete_config()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let activities = db.list_activities(200).map_err(|e| e.to_string())?;
+    let days = db.list_days(60).map_err(|e| e.to_string())?;
+    let today_str = now.format("%Y-%m-%d").to_string();
+    let plan = store
+        .load_plan_with_auto_rollover(&today_str, &now.to_rfc3339())
+        .ok()
+        .flatten();
+    let output = ReadinessEngine::evaluate(ReadinessInput {
+        now,
+        athlete_config: &config,
+        activities: &activities,
+        days: &days,
+        plan: plan.as_ref(),
+        gear_inventory: Some(&inventory),
+    });
+    output.persist(store.root()).map_err(|e| e.to_string())?;
+    spawn_cloud_sync_if_connected(store.root().to_path_buf());
+    Ok(())
+}
+
+fn build_gear_forensics_snapshot(
+    store: &SharedStore,
+    db: &Database,
+    include_retired: bool,
+) -> Result<gear::GearForensicsSnapshot, String> {
+    let fit_index = gear::backfill_index_from_db_fit_tracks(store.root(), db);
+    let _ = gear::discover_unknown_gear_uuids(store, db);
+    let inv = store
+        .read_json::<GearInventoryFile>("gear_inventory.json")
+        .map_err(|e| e.to_string())?;
+    let activities = db.list_activities(20_000).map_err(|e| e.to_string())?;
+    let gear_unavail = db
+        .get_setting("gear_sync_unavailable_reason")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+
+    let mut snapshot = gear::compute_gear_forensics(
+        inv.as_ref(),
+        &activities,
+        &fit_index,
+        gear_unavail,
+        Utc::now(),
+    );
+    if !include_retired {
+        snapshot.shoes.retain(|s| s.status != "retired");
+    }
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn get_gear_forensics(
+    state: State<'_, AppState>,
+    include_retired: Option<bool>,
+) -> Result<gear::GearForensicsSnapshot, String> {
+    let store = state.load_store()?;
+    let db = state.open_db()?;
+    build_gear_forensics_snapshot(&store, &db, include_retired.unwrap_or(true))
+}
+
+#[tauri::command]
+fn update_gear_item(
+    state: State<'_, AppState>,
+    id: String,
+    name: Option<String>,
+    status: Option<String>,
+    initial_km: Option<f64>,
+    retirement_threshold_km: Option<f64>,
+    gate_reason: Option<String>,
+) -> Result<gear::GearForensicsSnapshot, String> {
+    let store = state.load_store()?;
+    let db = state.open_db()?;
+    let mut inventory = load_or_init_gear_inventory(&store)?;
+
+    let norm_target = garmin::normalize_gear_uuid(&id);
+    let key = inventory
+        .items
+        .keys()
+        .find(|k| {
+            *k == &id
+                || k.eq_ignore_ascii_case(&id)
+                || (!norm_target.is_empty() && garmin::normalize_gear_uuid(k) == norm_target)
+        })
+        .cloned()
+        .ok_or_else(|| format!("Shoe '{id}' not found in gear_inventory.json"))?;
+
+    let item = inventory
+        .items
+        .get_mut(&key)
+        .ok_or_else(|| format!("Shoe '{id}' not found in gear_inventory.json"))?;
+
+    if let Some(ref raw_name) = name {
+        let trimmed = raw_name.trim();
+        if !trimmed.is_empty() {
+            item.alias = Some(trimmed.to_string());
+            if item.pending_naming == Some(true) {
+                item.pending_naming = None;
+            }
+        }
+    }
+    if let Some(ref raw_status) = status {
+        let canonical = normalize_gear_status_str(Some(raw_status), item.canonical_status());
+        let existing_reason = item.resolved_gate_reason();
+        item.eligibility = Some(GearEligibility::Detailed {
+            status: canonical,
+            decided_on: Some(Utc::now().format("%Y-%m-%d").to_string()),
+            decided_with: Some("splits-win".to_string()),
+            reason: gate_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or(existing_reason),
+        });
+    }
+    if let Some(init_km) = initial_km {
+        if init_km.is_finite() {
+            item.initial_km = Some(init_km.max(0.0));
+        }
+    }
+    if let Some(thresh_km) = retirement_threshold_km {
+        if thresh_km.is_finite() && thresh_km > 0.0 {
+            item.retirement_threshold_km = Some(thresh_km);
+        }
+    }
+    if let Some(ref raw_reason) = gate_reason {
+        let trimmed = raw_reason.trim();
+        item.gate_reason = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        if let Some(GearEligibility::Detailed { reason, .. }) = &mut item.eligibility {
+            *reason = item.gate_reason.clone();
+        }
+    }
+
+    if item.pending_naming != Some(true) {
+        let norm_key = garmin::normalize_gear_uuid(&key);
+        if !norm_key.is_empty() {
+            inventory
+                .pending
+                .retain(|p| garmin::normalize_gear_uuid(&p.uuid) != norm_key);
+        }
+    }
+
+    persist_gear_inventory_and_recompute(&store, &db, inventory)?;
+    build_gear_forensics_snapshot(&store, &db, true)
+}
+
+#[tauri::command]
+fn add_manual_gear_item(
+    state: State<'_, AppState>,
+    name: String,
+    status: Option<String>,
+    initial_km: Option<f64>,
+    retirement_threshold_km: Option<f64>,
+    gate_reason: Option<String>,
+) -> Result<gear::GearForensicsSnapshot, String> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return Err("Shoe name cannot be empty.".to_string());
+    }
+    let store = state.load_store()?;
+    let db = state.open_db()?;
+    let mut inventory = load_or_init_gear_inventory(&store)?;
+
+    let base_slug = format!("manual-{}", gear::slug_from_text(trimmed_name));
+    let mut key = base_slug.clone();
+    let mut suffix = 2usize;
+    while inventory.items.contains_key(&key) {
+        key = format!("{base_slug}-{suffix}");
+        suffix += 1;
+    }
+
+    let canonical_status = normalize_gear_status_str(status.as_deref(), "eligible");
+    let cleaned_reason = gate_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let init_km = initial_km.filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0);
+    let threshold_km = retirement_threshold_km
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(600.0);
+
+    inventory.items.insert(
+        key,
+        GearItem {
+            garmin: None,
+            alias: Some(trimmed_name.to_string()),
+            notes: None,
+            eligibility: Some(GearEligibility::Detailed {
+                status: canonical_status,
+                decided_on: Some(Utc::now().format("%Y-%m-%d").to_string()),
+                decided_with: Some("splits-win".to_string()),
+                reason: cleaned_reason.clone(),
+            }),
+            pending_naming: None,
+            retirement_threshold_km: Some(threshold_km),
+            initial_km: Some(init_km),
+            gate_reason: cleaned_reason,
+        },
+    );
+
+    persist_gear_inventory_and_recompute(&store, &db, inventory)?;
+    build_gear_forensics_snapshot(&store, &db, true)
+}
+
+#[tauri::command]
+fn name_pending_gear_item(
+    state: State<'_, AppState>,
+    uuid: String,
+    name: String,
+    status: String,
+    initial_km: Option<f64>,
+    retirement_threshold_km: Option<f64>,
+    gate_reason: Option<String>,
+) -> Result<gear::GearForensicsSnapshot, String> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return Err("Shoe name cannot be empty.".to_string());
+    }
+    let store = state.load_store()?;
+    let db = state.open_db()?;
+    let mut inventory = load_or_init_gear_inventory(&store)?;
+
+    let formatted_uuid = garmin::format_gear_uuid(&uuid);
+    let norm_uuid = garmin::normalize_gear_uuid(&formatted_uuid);
+    if norm_uuid.is_empty() {
+        return Err("Invalid gear UUID.".to_string());
+    }
+
+    let key = inventory
+        .items
+        .keys()
+        .find(|k| garmin::normalize_gear_uuid(k) == norm_uuid)
+        .cloned()
+        .unwrap_or_else(|| formatted_uuid.clone());
+
+    let canonical_status = normalize_gear_status_str(Some(&status), "eligible");
+    let cleaned_reason = gate_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let init_km = initial_km.filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0);
+    let threshold_km = retirement_threshold_km
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(600.0);
+
+    let entry = inventory.items.entry(key).or_insert_with(|| GearItem {
+        garmin: Some(GearGarminMeta {
+            name: Some(trimmed_name.to_string()),
+            brand: None,
+            model: None,
+            gear_type: Some("SHOES".to_string()),
+            status: Some(if canonical_status == "retired" {
+                "RETIRED".to_string()
+            } else {
+                "ACTIVE".to_string()
+            }),
+            distance_used_m: None,
+            activities_linked: None,
+            max_usage_distance_m: None,
+            first_use: None,
+            retrieved_at: None,
+        }),
+        alias: Some(trimmed_name.to_string()),
+        notes: None,
+        eligibility: None,
+        pending_naming: None,
+        retirement_threshold_km: Some(threshold_km),
+        initial_km: Some(init_km),
+        gate_reason: cleaned_reason.clone(),
+    });
+
+    entry.alias = Some(trimmed_name.to_string());
+    entry.pending_naming = None;
+    entry.initial_km = Some(init_km);
+    entry.retirement_threshold_km = Some(threshold_km);
+    entry.gate_reason = cleaned_reason.clone();
+    entry.eligibility = Some(GearEligibility::Detailed {
+        status: canonical_status.clone(),
+        decided_on: Some(Utc::now().format("%Y-%m-%d").to_string()),
+        decided_with: Some("splits-win".to_string()),
+        reason: cleaned_reason,
+    });
+    if let Some(ref mut g) = entry.garmin {
+        g.name = Some(trimmed_name.to_string());
+        if canonical_status == "retired" {
+            g.status = Some("RETIRED".to_string());
+        } else if g.status.as_deref() == Some("RETIRED") {
+            g.status = Some("ACTIVE".to_string());
+        }
+    }
+
+    inventory
+        .pending
+        .retain(|p| garmin::normalize_gear_uuid(&p.uuid) != norm_uuid);
+
+    persist_gear_inventory_and_recompute(&store, &db, inventory)?;
+    build_gear_forensics_snapshot(&store, &db, true)
 }
 
 #[tauri::command]
@@ -2199,6 +2638,10 @@ pub fn run() {
             get_records_summary,
             recompute_records_with_fit_prefetch,
             get_explorer_summary,
+            get_gear_forensics,
+            update_gear_item,
+            add_manual_gear_item,
+            name_pending_gear_item,
             get_cached_health_takes,
             get_or_generate_sleep_take,
             get_or_generate_hrv_take,

@@ -706,6 +706,7 @@ mod tests {
             training_load,
             average_power_w,
             shoe_name: None,
+            gear_uuid: None,
             is_hyrox,
             post_run_context: None,
             fit_temp_source: None,

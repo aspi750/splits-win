@@ -1178,14 +1178,40 @@ impl GearEligibility {
             GearEligibility::Simple(s) => s,
         }
     }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            GearEligibility::Detailed { reason, .. } => reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            GearEligibility::Simple(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GearItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub garmin: Option<GearGarminMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eligibility: Option<GearEligibility>,
+    #[serde(default, alias = "pendingNaming", skip_serializing_if = "Option::is_none")]
     pub pending_naming: Option<bool>,
+    #[serde(
+        default,
+        alias = "retirementThresholdKm",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub retirement_threshold_km: Option<f64>,
+    #[serde(default, alias = "initialKm", skip_serializing_if = "Option::is_none")]
+    pub initial_km: Option<f64>,
+    #[serde(default, alias = "gateReason", skip_serializing_if = "Option::is_none")]
+    pub gate_reason: Option<String>,
 }
 
 impl GearItem {
@@ -1208,19 +1234,91 @@ impl GearItem {
             .unwrap_or_else(|| "Unnamed Shoe".to_string())
     }
 
-    pub fn footwear_status(&self) -> &'static str {
-        match self.eligibility.as_ref().map(|e| e.status()) {
+    pub fn canonical_status(&self) -> &'static str {
+        match self
+            .eligibility
+            .as_ref()
+            .map(|e| e.status().trim().to_ascii_lowercase())
+            .as_deref()
+        {
             Some("eligible") => "eligible",
             Some("gated") => "gated",
-            Some("blocked") | Some("not_eligible") => "blocked",
+            Some("retired") | Some("blocked") | Some("not_eligible") => "retired",
             _ => {
-                if self.garmin.as_ref().and_then(|g| g.status.as_deref()) == Some("RETIRED") {
-                    "blocked"
+                if self
+                    .garmin
+                    .as_ref()
+                    .and_then(|g| g.status.as_deref())
+                    .map(|s| s.trim().eq_ignore_ascii_case("RETIRED"))
+                    .unwrap_or(false)
+                {
+                    "retired"
                 } else {
                     "gated"
                 }
             }
         }
+    }
+
+    pub fn footwear_status(&self) -> &'static str {
+        self.canonical_status()
+    }
+
+    pub fn resolved_retirement_threshold_km(&self) -> f64 {
+        if let Some(t) = self.retirement_threshold_km.filter(|&v| v > 0.0) {
+            return t;
+        }
+        if let Some(m) = self
+            .garmin
+            .as_ref()
+            .and_then(|g| g.max_usage_distance_m)
+            .filter(|&v| v > 0.0)
+        {
+            return m / 1000.0;
+        }
+        600.0
+    }
+
+    pub fn resolved_initial_km(&self) -> f64 {
+        self.initial_km.unwrap_or(0.0).max(0.0)
+    }
+
+    pub fn resolved_gate_reason(&self) -> Option<String> {
+        self.gate_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.eligibility.as_ref().and_then(|e| e.reason()).map(str::to_string))
+    }
+
+    pub fn is_pending_naming(&self) -> bool {
+        self.pending_naming == Some(true)
+    }
+
+    pub fn match_candidates(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push_unique = |raw: Option<&str>| {
+            if let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+                if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(s)) {
+                    out.push(s.to_string());
+                }
+            }
+        };
+        push_unique(self.alias.as_deref());
+        if let Some(g) = &self.garmin {
+            push_unique(g.name.as_deref());
+            push_unique(g.model.as_deref());
+            push_unique(g.brand.as_deref());
+            if let (Some(brand), Some(model)) = (
+                g.brand.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                g.model.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                let combined = format!("{brand} {model}");
+                push_unique(Some(&combined));
+            }
+        }
+        out
     }
 }
 
@@ -1229,6 +1327,7 @@ pub struct GearPendingItem {
     pub uuid: String,
     pub first_seen_activity_id: i64,
     pub first_seen_date: String,
+    #[serde(default)]
     pub asked: bool,
 }
 
@@ -1238,7 +1337,9 @@ pub struct GearInventoryFile {
     pub revision: i32,
     pub updated_at: String,
     pub updated_by: String,
+    #[serde(default)]
     pub items: HashMap<String, GearItem>,
+    #[serde(default)]
     pub pending: Vec<GearPendingItem>,
 }
 
@@ -1750,6 +1851,8 @@ pub struct ActivityRecord {
     #[serde(default)]
     pub average_power_w: Option<f64>,
     pub shoe_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gear_uuid: Option<String>,
     #[serde(default)]
     pub is_hyrox: Option<bool>,
     #[serde(default)]
@@ -2437,6 +2540,10 @@ pub struct FitTrackAnalysis {
     pub aerobic_te: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anaerobic_te: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gear_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gear_uuids: Vec<String>,
     #[serde(default)]
     pub parser_version: u32,
 }

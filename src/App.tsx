@@ -17,6 +17,7 @@ import {
   Eye,
   EyeOff,
   FileText,
+  Footprints,
   HeartPulse,
   MessageSquare,
   Moon,
@@ -39,6 +40,7 @@ import {
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ExpandableChart, closeActiveExpandedChart } from "./components/ExpandableChart";
 import { ExplorerView } from "./components/ExplorerView";
+import { GearView } from "./components/GearView";
 import { HRVView } from "./components/HRVView";
 import { OnboardingWizard } from "./components/OnboardingWizard";
 import { RecordsView } from "./components/RecordsView";
@@ -83,6 +85,7 @@ import {
   type FirstUseStage,
   type FitLap,
   type FitTrackPoint,
+  type GearForensicsSnapshot,
   type GoalType,
   type HrZoneSeconds,
   type ModelSettings,
@@ -108,6 +111,7 @@ type NavTab =
   | "hrv"
   | "records"
   | "explorer"
+  | "gear"
   | "coach"
   | "settings";
 
@@ -120,6 +124,7 @@ const SIDEBAR_TABS: NavTab[] = [
   "records",
   "explorer",
   "coach",
+  "gear",
 ];
 
 type LayoutTier = "compact" | "medium" | "expanded";
@@ -146,9 +151,10 @@ const INSIGHTS_TABS: { id: NavTab; label: string }[] = [
   { id: "hrv", label: "HRV" },
   { id: "records", label: "Records" },
   { id: "explorer", label: "Explorer" },
+  { id: "gear", label: "Gear" },
 ];
 
-const INSIGHTS_TAB_SET = new Set<NavTab>(["trends", "sleep", "hrv", "records", "explorer"]);
+const INSIGHTS_TAB_SET = new Set<NavTab>(["trends", "sleep", "hrv", "records", "explorer", "gear"]);
 
 function computeLayoutTier(): LayoutTier {
   if (typeof window === "undefined") return "expanded";
@@ -488,6 +494,9 @@ export default function App() {
   const [explorerData, setExplorerData] = useState<ExplorerSummaryPayload | null>(null);
   const [explorerLoading, setExplorerLoading] = useState(false);
   const [explorerError, setExplorerError] = useState<string | null>(null);
+  const [gearData, setGearData] = useState<GearForensicsSnapshot | null>(null);
+  const [gearLoading, setGearLoading] = useState(false);
+  const [gearError, setGearError] = useState<string | null>(null);
   const [backfillBusy, setBackfillBusy] = useState(false);
   const [syncWatchBusy, setSyncWatchBusy] = useState(false);
   const [backfillProgress, setBackfillProgress] = useState<BackfillProgressEvent | null>(null);
@@ -1056,6 +1065,26 @@ export default function App() {
     };
   }, [isOnboarded, tab, explorerFilter, syncEpoch]);
 
+  useEffect(() => {
+    if (!isOnboarded || tab !== "gear") return;
+    let cancelled = false;
+    setGearLoading(true);
+    setGearError(null);
+    void invoke<GearForensicsSnapshot>("get_gear_forensics", { includeRetired: true })
+      .then((res) => {
+        if (!cancelled) setGearData(res);
+      })
+      .catch((err) => {
+        if (!cancelled) setGearError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setGearLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOnboarded, tab, syncEpoch]);
+
   async function handleFullHistoryBackfill() {
     if (backfillBusy) return;
     setBackfillBusy(true);
@@ -1074,6 +1103,7 @@ export default function App() {
       setAnalyticsData(null);
       setRecordsData(null);
       setExplorerData(null);
+      setGearData(null);
       setSyncEpoch((e) => e + 1);
       await reload();
       const total = res?.total_activities ?? res?.synced_activities ?? 0;
@@ -1101,6 +1131,7 @@ export default function App() {
       setAnalyticsData(null);
       setRecordsData(null);
       setExplorerData(null);
+      setGearData(null);
       setSleepTake(null);
       setHrvTake(null);
       setSyncEpoch((e) => e + 1);
@@ -2305,6 +2336,11 @@ export default function App() {
           <span>Coach</span>
           <span className="nav-shortcut">Ctrl+8</span>
         </button>
+        <button className={`nav-btn ${tab === "gear" ? "active" : ""}`} onClick={() => setTab("gear")}>
+          <Footprints size={16} />
+          <span>Gear</span>
+          <span className="nav-shortcut">Ctrl+9</span>
+        </button>
         <div
           className="sidebar-footer"
           style={{
@@ -3391,6 +3427,53 @@ export default function App() {
           </ErrorBoundary>
         )}
 
+        {tab === "gear" && (
+          <ErrorBoundary>
+            <GearView
+              snapshot={gearData}
+              activities={analyticsData?.activities ?? state.activities}
+              loading={gearLoading}
+              error={gearError}
+              onUpdateGear={async (args) => {
+                const updated = await invoke<GearForensicsSnapshot>("update_gear_item", {
+                  id: args.id,
+                  name: args.name ?? null,
+                  status: args.status ?? null,
+                  initialKm: args.initial_km ?? null,
+                  retirementThresholdKm: args.retirement_threshold_km ?? null,
+                  gateReason: args.gate_reason ?? null,
+                });
+                setGearData(updated);
+                await reload();
+              }}
+              onAddManualGear={async (args) => {
+                const updated = await invoke<GearForensicsSnapshot>("add_manual_gear_item", {
+                  name: args.name,
+                  status: args.status ?? null,
+                  initialKm: args.initial_km ?? null,
+                  retirementThresholdKm: args.retirement_threshold_km ?? null,
+                  gateReason: args.gate_reason ?? null,
+                });
+                setGearData(updated);
+                await reload();
+              }}
+              onNamePendingGear={async (args) => {
+                const updated = await invoke<GearForensicsSnapshot>("name_pending_gear_item", {
+                  uuid: args.uuid,
+                  name: args.name,
+                  status: args.status,
+                  initialKm: args.initial_km ?? null,
+                  retirementThresholdKm: args.retirement_threshold_km ?? null,
+                  gateReason: args.gate_reason ?? null,
+                });
+                setGearData(updated);
+                await reload();
+              }}
+              onOpenRecords={() => setTab("records")}
+            />
+          </ErrorBoundary>
+        )}
+
         {tab === "explorer" && (
           <ErrorBoundary>
             <ExplorerView
@@ -3407,6 +3490,53 @@ export default function App() {
               backfillBusy={backfillBusy}
               backfillProgress={backfillProgress}
               onBackfillHistory={() => void handleFullHistoryBackfill()}
+            />
+          </ErrorBoundary>
+        )}
+
+        {tab === "gear" && (
+          <ErrorBoundary>
+            <GearView
+              snapshot={gearData}
+              activities={analyticsData?.activities ?? state.activities}
+              loading={gearLoading}
+              error={gearError}
+              onUpdateGear={async (args) => {
+                const updated = await invoke<GearForensicsSnapshot>("update_gear_item", {
+                  id: args.id,
+                  name: args.name ?? null,
+                  status: args.status ?? null,
+                  initialKm: args.initial_km ?? null,
+                  retirementThresholdKm: args.retirement_threshold_km ?? null,
+                  gateReason: args.gate_reason ?? null,
+                });
+                setGearData(updated);
+                await reload();
+              }}
+              onAddManualGear={async (args) => {
+                const updated = await invoke<GearForensicsSnapshot>("add_manual_gear_item", {
+                  name: args.name,
+                  status: args.status ?? null,
+                  initialKm: args.initial_km ?? null,
+                  retirementThresholdKm: args.retirement_threshold_km ?? null,
+                  gateReason: args.gate_reason ?? null,
+                });
+                setGearData(updated);
+                await reload();
+              }}
+              onNamePendingGear={async (args) => {
+                const updated = await invoke<GearForensicsSnapshot>("name_pending_gear_item", {
+                  uuid: args.uuid,
+                  name: args.name,
+                  status: args.status,
+                  initialKm: args.initial_km ?? null,
+                  retirementThresholdKm: args.retirement_threshold_km ?? null,
+                  gateReason: args.gate_reason ?? null,
+                });
+                setGearData(updated);
+                await reload();
+              }}
+              onOpenRecords={() => setTab("records")}
             />
           </ErrorBoundary>
         )}
@@ -6454,6 +6584,7 @@ export default function App() {
                         setAnalyticsData(null);
                         setRecordsData(null);
                         setExplorerData(null);
+                        setGearData(null);
                         setBackfillStatus(null);
                         autoBackfillTriggeredRef.current = false;
                         setSleepTake(null);

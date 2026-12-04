@@ -1,11 +1,11 @@
 use crate::models::{
     classify_sport_family, default_temp_source, ActivityRecord, AthleteConfig, BodyBatteryPoint,
     ClassifiedLap, CompromisedRunAudit, DayRecord, FitBaselineProbe, FitGuardrailAudit, FitLap,
-    FitSplit, FitTrackAnalysis, FitTrackPoint, HyroxDissection, LapKind, NightHrvDetail,
-    NightHrvReading, SportFamily, SwimLength, SwimSummary, WeightEntry, APP_SERVICE,
-    GARMIN_ACCOUNT, GARMIN_KEYRING_SERVICE,
+    FitSplit, FitTrackAnalysis, FitTrackPoint, GearEligibility, GearGarminMeta, GearInventoryFile,
+    GearItem, HyroxDissection, LapKind, NightHrvDetail, NightHrvReading, SportFamily, SwimLength,
+    SwimSummary, WeightEntry, APP_SERVICE, GARMIN_ACCOUNT, GARMIN_KEYRING_SERVICE,
 };
-use crate::storage::CredentialStore;
+use crate::storage::{CredentialStore, Database, SharedStore};
 use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, Utc};
 use reqwest::Client;
 use serde::Deserialize;
@@ -50,6 +50,113 @@ struct TokenState {
 
 static SHARED_GARMIN_TOKEN: OnceLock<std::sync::Mutex<Option<(String, TokenState)>>> =
     OnceLock::new();
+
+pub fn sanitize_http_error_body(status: u16, body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.starts_with('<') {
+        format!("Garmin server temporarily unavailable (HTTP {status})")
+    } else if trimmed.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        trimmed.chars().take(200).collect()
+    }
+}
+
+pub fn normalize_gear_uuid(raw: &str) -> String {
+    let cleaned = raw.trim().trim_matches('\0').trim();
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if matches!(lower.as_str(), "none" | "null" | "unknown") {
+        return String::new();
+    }
+    lower.replace('-', "")
+}
+
+pub fn format_gear_uuid(raw: &str) -> String {
+    let norm = normalize_gear_uuid(raw);
+    if norm.is_empty() {
+        return String::new();
+    }
+    if norm.len() == 32 && norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+        format!(
+            "{}-{}-{}-{}-{}",
+            &norm[0..8],
+            &norm[8..12],
+            &norm[12..16],
+            &norm[16..20],
+            &norm[20..32]
+        )
+    } else {
+        raw.trim().trim_matches('\0').trim().to_string()
+    }
+}
+
+fn extract_gear_uuid_from_fit_value(val: &fitparser::Value) -> Option<String> {
+    match val {
+        fitparser::Value::String(s) => {
+            let formatted = format_gear_uuid(s);
+            if normalize_gear_uuid(&formatted).is_empty() {
+                None
+            } else {
+                Some(formatted)
+            }
+        }
+        fitparser::Value::Array(items) => {
+            let mut bytes = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    fitparser::Value::Byte(b)
+                    | fitparser::Value::UInt8(b)
+                    | fitparser::Value::UInt8z(b)
+                    | fitparser::Value::Enum(b) => bytes.push(*b),
+                    fitparser::Value::SInt8(b) => bytes.push(*b as u8),
+                    _ => {}
+                }
+            }
+            if bytes.is_empty() {
+                return None;
+            }
+            // If 16-byte raw UUID and not all-zero or all-0xFF (FIT invalid sentinel)
+            // Also check if it's a 16-byte ASCII prefix vs binary: 16 bytes cannot hold a 32-char hex string,
+            // so 16 bytes with non-zero/non-0xFF data is always raw 128-bit UUID bytes.
+            if bytes.len() == 16
+                && bytes.iter().any(|&b| b != 0x00)
+                && bytes.iter().any(|&b| b != 0xFF)
+            {
+                let mut hex = String::with_capacity(32);
+                for b in &bytes {
+                    use std::fmt::Write as _;
+                    let _ = write!(hex, "{b:02x}");
+                }
+                let formatted = format_gear_uuid(&hex);
+                return if normalize_gear_uuid(&formatted).is_empty() {
+                    None
+                } else {
+                    Some(formatted)
+                };
+            }
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            let text = std::str::from_utf8(&bytes[..end]).ok()?;
+            let formatted = format_gear_uuid(text);
+            if normalize_gear_uuid(&formatted).is_empty() {
+                None
+            } else {
+                Some(formatted)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn push_unique_gear_uuid(out: &mut Vec<String>, raw: &str) {
+    let formatted = format_gear_uuid(raw);
+    let norm = normalize_gear_uuid(&formatted);
+    if !norm.is_empty() && !out.iter().any(|existing| normalize_gear_uuid(existing) == norm) {
+        out.push(formatted);
+    }
+}
 
 fn key_fingerprint(key: &str) -> String {
     let digest = Sha256::digest(key.as_bytes());
@@ -169,7 +276,7 @@ impl GarminClient {
                 tokio::time::sleep(StdDuration::from_secs(backoff_secs)).await;
                 continue;
             }
-            return Err(GarminError::Http(status, body.chars().take(200).collect()));
+            return Err(GarminError::Http(status, sanitize_http_error_body(status, &body)));
         }
 
         let token_val = token_val.ok_or(GarminError::RateLimited)?;
@@ -190,6 +297,69 @@ impl GarminClient {
 
     pub async fn get_bytes(&self, path: &str, query: &[(&str, &str)], accept: &str) -> Result<Vec<u8>, GarminError> {
         self.get_bytes_inner(path, query, accept, true).await
+    }
+
+    pub async fn get_bytes_with_timeout(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        accept: &str,
+        timeout_secs: u64,
+    ) -> Result<Vec<u8>, GarminError> {
+        let bearer = self.authenticate(false).await?;
+        self.pace_gap().await;
+        let url = format!("{GARMIN_API_BASE}{path}");
+        let resp = tokio::time::timeout(
+            StdDuration::from_secs(timeout_secs.max(1)),
+            self.http
+                .get(&url)
+                .query(query)
+                .header("Authorization", format!("Bearer {bearer}"))
+                .header("Accept", accept)
+                .send(),
+        )
+        .await
+        .map_err(|_| GarminError::Http(504, format!("Request timed out after {timeout_secs}s")))??;
+
+        let status = resp.status().as_u16();
+        match status {
+            200 => Ok(resp.bytes().await?.to_vec()),
+            204 => Ok(b"null".to_vec()),
+            401 => {
+                let fresh = self.authenticate(true).await?;
+                self.pace_gap().await;
+                let retry = tokio::time::timeout(
+                    StdDuration::from_secs(timeout_secs.max(1)),
+                    self.http
+                        .get(&url)
+                        .query(query)
+                        .header("Authorization", format!("Bearer {fresh}"))
+                        .header("Accept", accept)
+                        .send(),
+                )
+                .await
+                .map_err(|_| {
+                    GarminError::Http(504, format!("Request timed out after {timeout_secs}s"))
+                })??;
+                let r_status = retry.status().as_u16();
+                match r_status {
+                    200 => Ok(retry.bytes().await?.to_vec()),
+                    204 => Ok(b"null".to_vec()),
+                    401 | 403 => Err(GarminError::BadKey),
+                    429 => Err(GarminError::RateLimited),
+                    code => {
+                        let text = retry.text().await.unwrap_or_default();
+                        Err(GarminError::Http(code, sanitize_http_error_body(code, &text)))
+                    }
+                }
+            }
+            403 => Err(GarminError::BadKey),
+            429 => Err(GarminError::RateLimited),
+            code => {
+                let text = resp.text().await.unwrap_or_default();
+                Err(GarminError::Http(code, sanitize_http_error_body(code, &text)))
+            }
+        }
     }
 
     async fn get_bytes_inner(
@@ -231,7 +401,7 @@ impl GarminClient {
                 }
                 code => {
                     let text = resp.text().await.unwrap_or_default();
-                    return Err(GarminError::Http(code, text.chars().take(200).collect()));
+                    return Err(GarminError::Http(code, sanitize_http_error_body(code, &text)));
                 }
             }
         }
@@ -311,6 +481,7 @@ impl GarminClient {
         let dtos: Vec<ActivityDTO> = serde_json::from_slice(&act_bytes).unwrap_or_default();
         let mut activities = Vec::with_capacity(dtos.len());
         for dto in dtos {
+            let (dto_gear_uuid, dto_shoe_name) = extract_activity_dto_gear(&dto);
             activities.push(ActivityRecord {
                 garmin_id: dto.activity_id,
                 name: dto.activity_name.unwrap_or_default(),
@@ -325,7 +496,8 @@ impl GarminClient {
                 cadence_spm: dto.average_running_cadence_in_steps_per_minute,
                 training_load: dto.activity_training_load,
                 average_power_w: dto.avg_power,
-                shoe_name: None,
+                shoe_name: dto_shoe_name,
+                gear_uuid: dto_gear_uuid,
                 is_hyrox: None,
                 post_run_context: None,
                 fit_temp_source: None,
@@ -405,6 +577,7 @@ impl GarminClient {
             let dtos: Vec<ActivityDTO> = serde_json::from_slice(&act_bytes).unwrap_or_default();
             let count = dtos.len();
             for dto in dtos {
+                let (dto_gear_uuid, dto_shoe_name) = extract_activity_dto_gear(&dto);
                 activities.push(ActivityRecord {
                     garmin_id: dto.activity_id,
                     name: dto.activity_name.unwrap_or_default(),
@@ -422,7 +595,8 @@ impl GarminClient {
                     cadence_spm: dto.average_running_cadence_in_steps_per_minute,
                     training_load: dto.activity_training_load,
                     average_power_w: dto.avg_power,
-                    shoe_name: None,
+                    shoe_name: dto_shoe_name,
+                    gear_uuid: dto_gear_uuid,
                     is_hyrox: None,
                     post_run_context: None,
                     fit_temp_source: None,
@@ -689,6 +863,312 @@ impl GarminClient {
         let mut out: Vec<WeightEntry> = by_epoch.into_values().collect();
         out.sort_by(|a, b| b.timestamp_epoch_sec.cmp(&a.timestamp_epoch_sec));
         out
+    }
+
+    /// Best-effort Garmin Connect gear sync that NEVER fails global sync.
+    /// Returns `Some(reason)` when Garmin gear endpoints are unavailable (504/403/404/429/timeout),
+    /// or `None` when gear metadata succeeded.
+    pub async fn sync_garmin_gear(
+        &self,
+        store: &SharedStore,
+        db: &Database,
+        activities: &[ActivityRecord],
+    ) -> Option<String> {
+        let format_unavail = |err: &GarminError| -> String {
+            match err {
+                GarminError::Http(code, msg) => {
+                    if msg.starts_with("Garmin server temporarily unavailable") {
+                        format!("{msg} — add shoes manually with + Add Shoe or restore via Cloud Sync")
+                    } else {
+                        format!("Garmin gear sync unavailable (HTTP {code}) — add shoes manually with + Add Shoe or restore via Cloud Sync")
+                    }
+                }
+                _ => "Garmin gear sync unavailable right now — add shoes manually with + Add Shoe or restore via Cloud Sync".to_string(),
+            }
+        };
+
+        // 1. Resolve userProfilePk via socialProfile (10s timeout; circuit-break on error).
+        let mut resolved_pk: Option<i64> = None;
+        match self
+            .get_bytes_with_timeout("/userprofile-service/socialProfile", &[], "application/json", 10)
+            .await
+        {
+            Ok(bytes) => {
+                if let Ok(dto) = serde_json::from_slice::<SocialProfileDTO>(&bytes) {
+                    resolved_pk = dto.resolved_pk();
+                }
+            }
+            Err(err) => {
+                eprintln!("[gear] socialProfile unavailable (circuit-breaking): {err}");
+                return Some(format_unavail(&err));
+            }
+        }
+
+        if resolved_pk.is_none() {
+            if let Ok(bytes) = self
+                .get_bytes_with_timeout(
+                    "/userprofile-service/userprofile/settings",
+                    &[],
+                    "application/json",
+                    10,
+                )
+                .await
+            {
+                if let Ok(dto) = serde_json::from_slice::<SocialProfileDTO>(&bytes) {
+                    resolved_pk = dto.resolved_pk();
+                }
+            }
+        }
+
+        let Some(pk) = resolved_pk else {
+            return Some(
+                "Garmin gear sync unavailable right now — add shoes manually with + Add Shoe or restore via Cloud Sync".to_string(),
+            );
+        };
+
+        // 2. Fetch gear list via /gear-service/gear/filterGear?userProfilePk=<pk> (10s timeout).
+        let pk_str = pk.to_string();
+        let gear_dtos: Vec<GarminGearDTO> = match self
+            .get_bytes_with_timeout(
+                "/gear-service/gear/filterGear",
+                &[("userProfilePk", &pk_str)],
+                "application/json",
+                10,
+            )
+            .await
+        {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Err(err) => {
+                eprintln!("[gear] filterGear unavailable (circuit-breaking): {err}");
+                return Some(format_unavail(&err));
+            }
+        };
+
+        let footwear_dtos: Vec<GarminGearDTO> = gear_dtos
+            .into_iter()
+            .filter(|d| d.is_footwear())
+            .collect();
+
+        // 3. Fetch optional stats per shoe (8s timeout, break immediately on first error).
+        let mut stats_circuit_broken = false;
+        let now_iso = Utc::now().to_rfc3339();
+        let mut synced_items: Vec<(String, String, GearGarminMeta, bool)> = Vec::new();
+
+        for dto in footwear_dtos {
+            let raw_uuid = dto.uuid.as_deref().map(str::trim).unwrap_or("");
+            let formatted_uuid = format_gear_uuid(raw_uuid);
+            if normalize_gear_uuid(&formatted_uuid).is_empty() {
+                continue;
+            }
+            let Some(name) = dto.resolved_name() else {
+                continue;
+            };
+
+            let mut stats: Option<GarminGearStatsDTO> = None;
+            if !stats_circuit_broken {
+                match self
+                    .get_bytes_with_timeout(
+                        &format!("/gear-service/gear/stats/{formatted_uuid}"),
+                        &[],
+                        "application/json",
+                        8,
+                    )
+                    .await
+                {
+                    Ok(bytes) => {
+                        stats = serde_json::from_slice(&bytes).ok();
+                    }
+                    Err(err) => {
+                        eprintln!("[gear] gearStats unavailable (circuit-breaking stats): {err}");
+                        stats_circuit_broken = true;
+                    }
+                }
+            }
+
+            let is_retired = dto.is_retired();
+            let meta = GearGarminMeta {
+                name: Some(name.clone()),
+                brand: dto
+                    .gear_make_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                model: dto
+                    .gear_model_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                gear_type: dto
+                    .gear_type_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| Some("Shoes".to_string())),
+                status: Some(if is_retired { "RETIRED" } else { "ACTIVE" }.to_string()),
+                distance_used_m: stats.as_ref().and_then(|s| s.total_distance),
+                activities_linked: stats.as_ref().and_then(|s| s.total_activities),
+                max_usage_distance_m: dto.maximum_meters,
+                first_use: dto.date_begin.clone(),
+                retrieved_at: Some(now_iso.clone()),
+            };
+            synced_items.push((formatted_uuid, name, meta, is_retired));
+        }
+
+        if synced_items.is_empty() {
+            return Some(
+                "No Garmin footwear returned — add shoes manually with + Add Shoe or restore via Cloud Sync".to_string(),
+            );
+        }
+
+        // Merge into gear_inventory.json atomically without overwriting user-edited fields.
+        let mut inventory: GearInventoryFile = store
+            .read_json("gear_inventory.json")
+            .ok()
+            .flatten()
+            .unwrap_or(GearInventoryFile {
+                version: 1,
+                revision: 0,
+                updated_at: now_iso.clone(),
+                updated_by: "splits-win".to_string(),
+                items: HashMap::new(),
+                pending: Vec::new(),
+            });
+
+        let mut did_change = false;
+        for (formatted_uuid, name, incoming_meta, is_retired) in &synced_items {
+            let norm_uuid = normalize_gear_uuid(formatted_uuid);
+            let existing_key = inventory
+                .items
+                .keys()
+                .find(|k| {
+                    let nk = normalize_gear_uuid(k);
+                    (!nk.is_empty() && nk == norm_uuid) || k.eq_ignore_ascii_case(formatted_uuid)
+                })
+                .cloned()
+                .unwrap_or_else(|| formatted_uuid.clone());
+
+            if let Some(item) = inventory.items.get_mut(&existing_key) {
+                let prev = item.garmin.as_ref();
+                let meta_changed = prev.and_then(|p| p.name.as_deref()) != incoming_meta.name.as_deref()
+                    || prev.and_then(|p| p.brand.as_deref()) != incoming_meta.brand.as_deref()
+                    || prev.and_then(|p| p.model.as_deref()) != incoming_meta.model.as_deref()
+                    || prev.and_then(|p| p.gear_type.as_deref()) != incoming_meta.gear_type.as_deref()
+                    || prev.and_then(|p| p.status.as_deref()) != incoming_meta.status.as_deref()
+                    || prev.and_then(|p| p.distance_used_m) != incoming_meta.distance_used_m
+                    || prev.and_then(|p| p.activities_linked) != incoming_meta.activities_linked
+                    || prev.and_then(|p| p.max_usage_distance_m) != incoming_meta.max_usage_distance_m
+                    || prev.and_then(|p| p.first_use.as_deref()) != incoming_meta.first_use.as_deref();
+                if meta_changed {
+                    item.garmin = Some(incoming_meta.clone());
+                    did_change = true;
+                }
+                if item.pending_naming == Some(true) {
+                    item.alias = Some(name.clone());
+                    item.pending_naming = None;
+                    inventory
+                        .pending
+                        .retain(|p| normalize_gear_uuid(&p.uuid) != norm_uuid);
+                    did_change = true;
+                }
+            } else {
+                let threshold_km = incoming_meta
+                    .max_usage_distance_m
+                    .filter(|&m| m > 0.0 && m.is_finite())
+                    .map(|m| ((m / 1000.0) * 10.0).rounded_1())
+                    .unwrap_or(600.0);
+                let status_str = if *is_retired { "retired" } else { "eligible" };
+                inventory.items.insert(
+                    existing_key,
+                    GearItem {
+                        garmin: Some(incoming_meta.clone()),
+                        alias: Some(name.clone()),
+                        notes: None,
+                        eligibility: Some(GearEligibility::Detailed {
+                            status: status_str.to_string(),
+                            decided_on: None,
+                            decided_with: Some("garmin-sync".to_string()),
+                            reason: None,
+                        }),
+                        pending_naming: None,
+                        retirement_threshold_km: Some(threshold_km),
+                        initial_km: Some(0.0),
+                        gate_reason: None,
+                    },
+                );
+                inventory
+                    .pending
+                    .retain(|p| normalize_gear_uuid(&p.uuid) != norm_uuid);
+                did_change = true;
+            }
+        }
+
+        if did_change {
+            inventory.revision += 1;
+            inventory.updated_at = now_iso;
+            inventory.updated_by = "garmin-sync".to_string();
+            let _ = store.write_json_atomic("gear_inventory.json", &inventory);
+        }
+
+        // 4. Cap per-activity gear lookups to 8 most recent unlinked non-HYROX runs (8s timeout, break on first error).
+        let mut recent_unlinked: Vec<&ActivityRecord> = activities
+            .iter()
+            .filter(|a| {
+                classify_sport_family(&a.type_key) == SportFamily::Running
+                    && a.is_hyrox != Some(true)
+                    && a.gear_uuid
+                        .as_deref()
+                        .map(normalize_gear_uuid)
+                        .map_or(true, |n| n.is_empty())
+                    && a.shoe_name
+                        .as_deref()
+                        .map(str::trim)
+                        .map_or(true, |s| s.is_empty())
+            })
+            .collect();
+        recent_unlinked.sort_by(|a, b| b.start_iso.cmp(&a.start_iso));
+        recent_unlinked.truncate(8);
+
+        for act in recent_unlinked {
+            let act_id_str = act.garmin_id.to_string();
+            match self
+                .get_bytes_with_timeout(
+                    "/gear-service/gear",
+                    &[("activityId", &act_id_str)],
+                    "application/json",
+                    8,
+                )
+                .await
+            {
+                Ok(bytes) => {
+                    let act_gear: Vec<GarminGearDTO> =
+                        serde_json::from_slice(&bytes).unwrap_or_default();
+                    if let Some(shoe) = act_gear.into_iter().find(|d| d.is_footwear()) {
+                        let shoe_uuid = shoe
+                            .uuid
+                            .as_deref()
+                            .map(format_gear_uuid)
+                            .filter(|s| !normalize_gear_uuid(s).is_empty());
+                        let shoe_name = shoe.resolved_name();
+                        if shoe_uuid.is_some() || shoe_name.is_some() {
+                            let _ = db.set_activity_gear(
+                                act.garmin_id,
+                                shoe_uuid.as_deref(),
+                                shoe_name.as_deref(),
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[gear] activity gear unavailable (circuit-breaking): {err}");
+                    break;
+                }
+            }
+        }
+
+        None
     }
 }
 
@@ -1372,6 +1852,117 @@ struct ActivityDTO {
     start_latitude: Option<f64>,
     #[serde(default)]
     start_longitude: Option<f64>,
+    #[serde(default)]
+    gear: Option<serde_json::Value>,
+    #[serde(default, alias = "gearUuid")]
+    gear_uuid: Option<String>,
+    #[serde(default, alias = "gearName")]
+    gear_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SocialProfileDTO {
+    id: Option<i64>,
+    profile_id: Option<i64>,
+    user_profile_pk: Option<i64>,
+}
+
+impl SocialProfileDTO {
+    fn resolved_pk(&self) -> Option<i64> {
+        self.user_profile_pk.or(self.profile_id).or(self.id)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GarminGearDTO {
+    uuid: Option<String>,
+    display_name: Option<String>,
+    custom_make_model: Option<String>,
+    gear_make_name: Option<String>,
+    gear_model_name: Option<String>,
+    gear_type_name: Option<String>,
+    gear_status_name: Option<String>,
+    maximum_meters: Option<f64>,
+    date_begin: Option<String>,
+}
+
+impl GarminGearDTO {
+    fn resolved_name(&self) -> Option<String> {
+        for raw in [self.custom_make_model.as_deref(), self.display_name.as_deref()] {
+            if let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(s.to_string());
+            }
+        }
+        let brand = self.gear_make_name.as_deref().map(str::trim).unwrap_or("");
+        let model = self.gear_model_name.as_deref().map(str::trim).unwrap_or("");
+        let combined = [brand, model]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if combined.is_empty() {
+            None
+        } else {
+            Some(combined)
+        }
+    }
+
+    fn is_footwear(&self) -> bool {
+        let Some(kind) = self.gear_type_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return true;
+        };
+        let lower = kind.to_ascii_lowercase();
+        lower.contains("shoe") || lower.contains("foot") || lower.contains("run")
+    }
+
+    fn is_retired(&self) -> bool {
+        self.gear_status_name
+            .as_deref()
+            .map(|s| s.trim().eq_ignore_ascii_case("RETIRED"))
+            .unwrap_or(false)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GarminGearStatsDTO {
+    total_distance: Option<f64>,
+    total_activities: Option<i32>,
+}
+
+fn extract_activity_dto_gear(dto: &ActivityDTO) -> (Option<String>, Option<String>) {
+    let raw_uuid = dto
+        .gear_uuid
+        .as_deref()
+        .or_else(|| {
+            dto.gear.as_ref().and_then(|g| {
+                g.get("uuid")
+                    .or_else(|| g.get("gearUuid"))
+                    .and_then(|v| v.as_str())
+            })
+        });
+    let uuid = raw_uuid
+        .map(format_gear_uuid)
+        .filter(|s| !normalize_gear_uuid(s).is_empty());
+
+    let raw_name = dto
+        .gear_name
+        .as_deref()
+        .or_else(|| {
+            dto.gear.as_ref().and_then(|g| {
+                g.get("customMakeModel")
+                    .or_else(|| g.get("displayName"))
+                    .or_else(|| g.get("name"))
+                    .and_then(|v| v.as_str())
+            })
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    (uuid, raw_name)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1883,11 +2474,21 @@ pub fn parse_fit_track(
     let mut anaerobic_te: Option<f64> = None;
     let mut session_start_ts: Option<f64> = None;
     let mut earliest_ts: Option<f64> = None;
+    let mut gear_uuids: Vec<String> = Vec::new();
 
-    // Pass 1: inspect DeviceInfo, Session metadata, and earliest timestamp
+    // Pass 1: inspect DeviceInfo, Gear (message 526), Session metadata, and earliest timestamp
     // (MesgNum::Hr is intentionally excluded here because Garmin buffers pre-session HR.)
     for msg in &records {
         match msg.kind() {
+            fitparser::profile::MesgNum::Value(526) => {
+                for field in msg.fields() {
+                    if field.number() == 0 {
+                        if let Some(uuid) = extract_gear_uuid_from_fit_value(field.value()) {
+                            push_unique_gear_uuid(&mut gear_uuids, &uuid);
+                        }
+                    }
+                }
+            }
             fitparser::profile::MesgNum::DeviceInfo => {
                 if is_external_tempe_device_info(msg) {
                     temp_source = "garmin_tempe_fit".to_string();
@@ -2509,6 +3110,8 @@ pub fn parse_fit_track(
     analysis.session_calories = session_calories;
     analysis.aerobic_te = aerobic_te;
     analysis.anaerobic_te = anaerobic_te;
+    analysis.gear_uuid = gear_uuids.first().cloned();
+    analysis.gear_uuids = gear_uuids;
     analysis.parser_version = 4;
     analysis.forensic_telemetry = Some(
         crate::forensic_extractor::extract_forensic_telemetry_sport_aware(
@@ -2890,6 +3493,8 @@ pub fn analyze_fit_points(
         session_calories: None,
         aerobic_te: None,
         anaerobic_te: None,
+        gear_uuid: None,
+        gear_uuids: Vec::new(),
         parser_version: 4,
     }
 }
@@ -3110,4 +3715,123 @@ pub fn summarize_fit_file_for_intake(path: &std::path::Path) -> Result<String, S
         out.extend(lap_lines);
     }
     Ok(out.join("\n"))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fit_crc(bytes: &[u8]) -> u16 {
+        const TABLE: [u16; 16] = [
+            0x0000, 0xCC01, 0xD801, 0x1400, 0xF001, 0x3C00, 0x2800, 0xE401, 0xA001, 0x6C00, 0x7800,
+            0xB401, 0x5000, 0x9C01, 0x8801, 0x4400,
+        ];
+        let mut crc = 0u16;
+        for &b in bytes {
+            let tmp = TABLE[(crc & 0xF) as usize];
+            crc = (crc >> 4) & 0x0FFF;
+            crc = crc ^ tmp ^ TABLE[(b & 0xF) as usize];
+            let tmp2 = TABLE[(crc & 0xF) as usize];
+            crc = (crc >> 4) & 0x0FFF;
+            crc = crc ^ tmp2 ^ TABLE[((b >> 4) & 0xF) as usize];
+        }
+        crc
+    }
+
+    fn build_synthetic_fit_with_gear_mesg(base_type: u8, field_bytes: &[u8]) -> Vec<u8> {
+        let mut data = Vec::new();
+        // Definition message (local 0): global message 526 (LE: 0x0E, 0x02), 1 field (num=0, size, base_type)
+        data.push(0x40); // definition message, local mesg 0, little-endian
+        data.push(0x00); // reserved
+        data.push(0x00); // little-endian
+        data.extend_from_slice(&526u16.to_le_bytes());
+        data.push(1); // 1 field
+        data.push(0); // field def num 0
+        data.push(field_bytes.len() as u8);
+        data.push(base_type);
+
+        // Data message (local 0)
+        data.push(0x00);
+        data.extend_from_slice(field_bytes);
+
+        let data_size = data.len() as u32;
+        let mut header = Vec::with_capacity(14);
+        header.push(14); // header size
+        header.push(0x20); // protocol 2.0
+        header.extend_from_slice(&2100u16.to_le_bytes()); // profile version
+        header.extend_from_slice(&data_size.to_le_bytes());
+        header.extend_from_slice(b".FIT");
+        let h_crc = fit_crc(&header);
+        header.extend_from_slice(&h_crc.to_le_bytes());
+
+        let d_crc = fit_crc(&data);
+        let mut out = Vec::with_capacity(header.len() + data.len() + 2);
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&data);
+        out.extend_from_slice(&d_crc.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn fit_message_526_decodes_raw_16_byte_and_utf8_uuid_and_normalizes() {
+        assert_eq!(
+            normalize_gear_uuid("  550E8400-E29B-41D4-A716-446655440000 "),
+            "550e8400e29b41d4a716446655440000"
+        );
+        assert_eq!(normalize_gear_uuid("none"), "");
+        assert_eq!(normalize_gear_uuid("NULL"), "");
+        assert_eq!(
+            format_gear_uuid("550E8400E29B41D4A716446655440000"),
+            "550e8400-e29b-41d4-a716-446655440000"
+        );
+
+        let cfg = AthleteConfig::default();
+
+        // 1) Raw 16-byte UUID array (FIT base type 0x0D = byte)
+        let raw_uuid: [u8; 16] = [
+            0x55, 0x0E, 0x84, 0x00, 0xE2, 0x9B, 0x41, 0xD4, 0xA7, 0x16, 0x44, 0x66, 0x55, 0x44,
+            0x00, 0x01,
+        ];
+        let fit_raw = build_synthetic_fit_with_gear_mesg(0x0D, &raw_uuid);
+        let parsed_raw = parse_fit_track(101, &fit_raw, &cfg).expect("raw 16-byte FIT parses");
+        assert_eq!(
+            parsed_raw.gear_uuid.as_deref(),
+            Some("550e8400-e29b-41d4-a716-446655440001")
+        );
+        assert_eq!(
+            parsed_raw.gear_uuids,
+            vec!["550e8400-e29b-41d4-a716-446655440001".to_string()]
+        );
+
+        // 2) Null-terminated UTF-8 string (FIT base type 0x07 = string)
+        let utf8_bytes = b"A1B2C3D4-E5F6-7890-ABCD-EF1234567890\0\0";
+        let fit_str = build_synthetic_fit_with_gear_mesg(0x07, utf8_bytes);
+        let parsed_str = parse_fit_track(102, &fit_str, &cfg).expect("UTF-8 FIT parses");
+        assert_eq!(
+            parsed_str.gear_uuid.as_deref(),
+            Some("a1b2c3d4-e5f6-7890-abcd-ef1234567890")
+        );
+        assert_eq!(
+            parsed_str.gear_uuids,
+            vec!["a1b2c3d4-e5f6-7890-abcd-ef1234567890".to_string()]
+        );
+    }
+
+    #[test]
+    fn sanitize_http_error_body_redacts_html_504() {
+        let html = "<!DOCTYPE html><html><head><title>504 Gateway Time-out</title></head><body><h1>504</h1></body></html>";
+        assert_eq!(
+            sanitize_http_error_body(504, html),
+            "Garmin server temporarily unavailable (HTTP 504)"
+        );
+        assert_eq!(
+            sanitize_http_error_body(500, "  <html>oops</html>"),
+            "Garmin server temporarily unavailable (HTTP 500)"
+        );
+        assert_eq!(
+            sanitize_http_error_body(400, "{\"error\":\"bad request\"}"),
+            "{\"error\":\"bad request\"}"
+        );
+    }
 }
