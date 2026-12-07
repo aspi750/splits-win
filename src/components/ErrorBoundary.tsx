@@ -24,7 +24,7 @@ export class ErrorBoundary extends React.Component<
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
-    console.error("Splits Coach render error:", error, info.componentStack);
+    console.error("1Hz render error:", error, info.componentStack);
     this.setState({
       error,
       componentStack: info.componentStack ?? null,
@@ -116,7 +116,7 @@ export class ErrorBoundary extends React.Component<
             Frontend Render Error
           </div>
           <h2 style={{ margin: "0 0 8px", fontSize: 20 }}>
-            Splits Coach encountered a render error
+            1Hz encountered a render error
           </h2>
           <p
             style={{

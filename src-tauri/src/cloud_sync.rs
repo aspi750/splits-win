@@ -724,7 +724,7 @@ async fn wait_for_loopback_code(
                 return Err("OAuth callback did not include an authorization code.".to_string());
             };
 
-            let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Splits Coach</title></head><body style=\"font-family:system-ui,-apple-system,sans-serif;padding:40px;text-align:center;\"><h2>Connected to Splits Coach</h2><p>Google Drive appDataFolder access is enabled. You can close this tab.</p></body></html>";
+            let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>1Hz</title></head><body style=\"font-family:system-ui,-apple-system,sans-serif;padding:40px;text-align:center;\"><h2>Connected to 1Hz</h2><p>Google Drive appDataFolder access is enabled. You can close this tab.</p></body></html>";
             write_http_response(&mut socket, "200 OK", html).await;
             return Ok(code);
         }

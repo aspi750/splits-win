@@ -38,7 +38,7 @@ class MorningReadinessWorker(
       val reason = payload.optString("reason", "")
       Log.i("SplitsMorningWorker", "morning check complete shouldNotify=$shouldNotify reason=$reason")
       if (shouldNotify) {
-        val title = payload.optString("title", "Splits Coach Readiness")
+        val title = payload.optString("title", "1Hz Readiness")
         val body = payload.optString("body", "Open Today tab to view your daily briefing.")
         postNotification(applicationContext, title, body)
       }

@@ -3205,10 +3205,11 @@ pub fn run() {
             }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
-                let show_i = MenuItem::with_id(app, "show", "Open Splits Coach", true, None::<&str>)?;
+                let show_i = MenuItem::with_id(app, "show", "Open 1Hz", true, None::<&str>)?;
                 let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
                 let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
                 let _tray = TrayIconBuilder::new()
+                    .tooltip("1Hz")
                     .menu(&menu)
                     .on_menu_event(|app, event| match event.id.as_ref() {
                         "show" => {
@@ -3346,5 +3347,5 @@ pub fn run() {
             send_test_morning_notification,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Splits Coach");
+        .expect("error while running 1Hz");
 }

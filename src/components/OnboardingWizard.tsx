@@ -305,7 +305,7 @@ export function OnboardingWizard({
         );
         if (!hasCloudData) {
           setCloudRestoreNotice(
-            "Connected to Google Drive, but no existing Splits Coach backup was found. Continue setup below."
+            "Connected to Google Drive, but no existing 1Hz backup was found. Continue setup below."
           );
           return;
         }
@@ -547,7 +547,7 @@ export function OnboardingWizard({
       <div className="card onboarding-card" style={{ maxHeight: "90vh", overflowY: "auto" }}>
         <div className="card-header">
           <div>
-            <strong>Splits Coach Onboarding · Step {step} of 4</strong>
+            <strong>1Hz Onboarding · Step {step} of 4</strong>
             <div className="muted" style={{ fontSize: 12 }}>
               BYOK Private Setup · Garmin Personal API + Local SQLite + Gemini
             </div>
@@ -582,7 +582,7 @@ export function OnboardingWizard({
                 border: "1px solid var(--border)",
               }}
             >
-              <strong style={{ fontSize: 14 }}>Already using Splits Coach on another device?</strong>
+              <strong style={{ fontSize: 14 }}>Already using 1Hz on another device?</strong>
               <p className="muted" style={{ fontSize: 12.5, margin: "4px 0 10px" }}>
                 Sign in with Google Drive to restore your profile, training plan, gear, and synced API keys and jump straight to Today.
               </p>

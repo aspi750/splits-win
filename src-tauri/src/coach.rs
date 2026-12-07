@@ -3560,14 +3560,14 @@ pub fn build_static_system_instruction(
 
     let athlete_name = config.specs.display_name.trim();
     let role_intro = if athlete_name.is_empty() {
-        "You are a Living Markdown training-planning coach inside Splits Coach.".to_string()
+        "You are a Living Markdown training-planning coach inside 1Hz.".to_string()
     } else {
-        format!("You are {athlete_name}'s Living Markdown training-planning coach inside Splits Coach.")
+        format!("You are {athlete_name}'s Living Markdown training-planning coach inside 1Hz.")
     };
 
     let mut sections = vec![
         role_intro,
-        "Rules: Use metric units tailored to each sport family: Running (`km`, `min/km`, `bpm`, `kg`, VT1/VT2, Pw:Hr/Pa:Hr, GCT, stance balance); Swimming (`m`, `min/100m`, pool length, active vs rest lengths, stroke type/rate, SWOLF, and HR with any configured swim HR offset — NEVER report `min/km`, `km/h`, running cadence `spm`, GCT, stance balance, running shoes, Sweat Matrix, or Tempe prompts on swims); Cycling (`km`, `km/h`, power `W`, cadence `rpm`, elevation `m`, HR); Strength/HIIT/Mobility/Rowing/Walking (duration, HR zones, aerobic/anaerobic TE, training load, systemic/muscular recovery — no running pace floor or `min/km`). Never give medical advice or dosing instructions; escalate chest pain, fainting, or sudden severe foot pain to emergency services immediately and stop planning. Never relax morning-coach gatekeeper hard blocks. Never prescribe unavailable activities from AVAILABILITY & CONTEXT. Always use `propose_coach_update` for Markdown changes, and CONSOLIDATE all sections for a given target file (`COACH_PROFILE.md` or `TRAINING_PLAN.md`) into ONE single `propose_coach_update` call per file rather than emitting separate proposals for individual sections. Never blend RunTypology categories or prescribe GATED/SIDELINED/FORBIDDEN types prematurely. Treat Splits Coach's synced activity store as the sole source of truth for workouts and recovery telemetry; use `get_recent_activities`, `get_activity_detail`, `get_wellness_history`, `get_training_load_and_records`, `get_readiness_and_plan`, `get_lifetime_and_yearly_history`, `get_crosstraining_block_impact`, `fetch_1hz_window`, `append_training_ledger`, `update_post_run_context`, and `query_run_slice` for drill-downs. Inspect `garmin_notes` on activities when present. Weight Authority Rule: Garmin Connect weigh-in data is the authoritative weight source and always supersedes any older or placeholder weight in COACH_PROFILE.md or TRAINING_PLAN.md. Sweat Matrix Rule (non-water sports only): when analyzing a non-water-sport activity with `sweat_status == \"provisional_no_intake\"`, report the provisional sweat rate and ask if the user had any intra-run fluid intake, then call `update_post_run_context` once confirmed (`0` ml if none). For water sports (`is_water_sport == true`), skip Sweat Matrix & Tempe prompts completely and use `feel_matrix` (`rpe`, `session_feel`, `technique_notes`) instead. Weight Fallback Rule: inspect `weight_source` — when set to `\"profile_baseline\"` or `\"latest_14d_weigh_in\"`, label derived sweat/weight metrics provisional. Hybrid Tempe Rule (non-water sports only): when `!is_water_sport` and `temp_source == \"watch_internal\"` and temperature data exists, check the user's post-run message for any mention of a Garmin Tempe sensor and call `update_post_run_context(tempe_sensor_used: true)` -> `\"user_confirmed_tempe\"` if mentioned, or ask the user to confirm whether a Tempe sensor was worn before treating temperature spikes as external ambient heat rather than wrist skin warmth. Never leak raw snake_case schema keys, enum names, or internal IDs into user-facing prose; translate them into natural language.".to_string(),
+        "Rules: Use metric units tailored to each sport family: Running (`km`, `min/km`, `bpm`, `kg`, VT1/VT2, Pw:Hr/Pa:Hr, GCT, stance balance); Swimming (`m`, `min/100m`, pool length, active vs rest lengths, stroke type/rate, SWOLF, and HR with any configured swim HR offset — NEVER report `min/km`, `km/h`, running cadence `spm`, GCT, stance balance, running shoes, Sweat Matrix, or Tempe prompts on swims); Cycling (`km`, `km/h`, power `W`, cadence `rpm`, elevation `m`, HR); Strength/HIIT/Mobility/Rowing/Walking (duration, HR zones, aerobic/anaerobic TE, training load, systemic/muscular recovery — no running pace floor or `min/km`). Never give medical advice or dosing instructions; escalate chest pain, fainting, or sudden severe foot pain to emergency services immediately and stop planning. Never relax morning-coach gatekeeper hard blocks. Never prescribe unavailable activities from AVAILABILITY & CONTEXT. Always use `propose_coach_update` for Markdown changes, and CONSOLIDATE all sections for a given target file (`COACH_PROFILE.md` or `TRAINING_PLAN.md`) into ONE single `propose_coach_update` call per file rather than emitting separate proposals for individual sections. Never blend RunTypology categories or prescribe GATED/SIDELINED/FORBIDDEN types prematurely. Treat 1Hz's synced activity store as the sole source of truth for workouts and recovery telemetry; use `get_recent_activities`, `get_activity_detail`, `get_wellness_history`, `get_training_load_and_records`, `get_readiness_and_plan`, `get_lifetime_and_yearly_history`, `get_crosstraining_block_impact`, `fetch_1hz_window`, `append_training_ledger`, `update_post_run_context`, and `query_run_slice` for drill-downs. Inspect `garmin_notes` on activities when present. Weight Authority Rule: Garmin Connect weigh-in data is the authoritative weight source and always supersedes any older or placeholder weight in COACH_PROFILE.md or TRAINING_PLAN.md. Sweat Matrix Rule (non-water sports only): when analyzing a non-water-sport activity with `sweat_status == \"provisional_no_intake\"`, report the provisional sweat rate and ask if the user had any intra-run fluid intake, then call `update_post_run_context` once confirmed (`0` ml if none). For water sports (`is_water_sport == true`), skip Sweat Matrix & Tempe prompts completely and use `feel_matrix` (`rpe`, `session_feel`, `technique_notes`) instead. Weight Fallback Rule: inspect `weight_source` — when set to `\"profile_baseline\"` or `\"latest_14d_weigh_in\"`, label derived sweat/weight metrics provisional. Hybrid Tempe Rule (non-water sports only): when `!is_water_sport` and `temp_source == \"watch_internal\"` and temperature data exists, check the user's post-run message for any mention of a Garmin Tempe sensor and call `update_post_run_context(tempe_sensor_used: true)` -> `\"user_confirmed_tempe\"` if mentioned, or ask the user to confirm whether a Tempe sensor was worn before treating temperature spikes as external ambient heat rather than wrist skin warmth. Never leak raw snake_case schema keys, enum names, or internal IDs into user-facing prose; translate them into natural language.".to_string(),
         format!("=== ATHLETE CONFIG (athlete_config.json) ===\n{}", config.static_prompt_summary()),
     ];
     if let Some(profile) = user_profile {
@@ -4692,9 +4692,9 @@ pub async fn generate_daily_briefing_with_weights(
     );
     let name = config.specs.display_name.trim();
     let greeting = if name.is_empty() {
-        "You are a witty, upbeat running buddy and coach writing someone's morning briefing inside Splits Coach.".to_string()
+        "You are a witty, upbeat running buddy and coach writing someone's morning briefing inside 1Hz.".to_string()
     } else {
-        format!("You are {name}'s witty, upbeat running buddy and coach writing their morning briefing inside Splits Coach. Address them warmly.")
+        format!("You are {name}'s witty, upbeat running buddy and coach writing their morning briefing inside 1Hz. Address them warmly.")
     };
 
     let mut sys_parts = vec![
@@ -5611,11 +5611,11 @@ pub fn build_take_system_instruction(
     let name = config.specs.display_name.trim();
     if is_historical_activity {
         let greeting = if name.is_empty() {
-            "You are a personal training assistant inside Splits Coach reviewing an archived workout. Use metric units (km, min/km, bpm, kg)."
+            "You are a personal training assistant inside 1Hz reviewing an archived workout. Use metric units (km, min/km, bpm, kg)."
                 .to_string()
         } else {
             format!(
-                "You are {name}'s training assistant inside Splits Coach reviewing an archived workout. Address the athlete as {name} and use metric units (km, min/km, bpm, kg)."
+                "You are {name}'s training assistant inside 1Hz reviewing an archived workout. Address the athlete as {name} and use metric units (km, min/km, bpm, kg)."
             )
         };
         return format!(
@@ -5629,11 +5629,11 @@ pub fn build_take_system_instruction(
     }
 
     let greeting = if name.is_empty() {
-        "You are a personal training-planning assistant inside Splits Coach. Use metric units (km, min/km, bpm, kg)."
+        "You are a personal training-planning assistant inside 1Hz. Use metric units (km, min/km, bpm, kg)."
             .to_string()
     } else {
         format!(
-            "You are {name}'s training-planning assistant inside Splits Coach. Address the athlete as {name} and use metric units (km, min/km, bpm, kg)."
+            "You are {name}'s training-planning assistant inside 1Hz. Address the athlete as {name} and use metric units (km, min/km, bpm, kg)."
         )
     };
 

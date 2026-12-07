@@ -449,7 +449,7 @@ export default function App() {
   const [confirmCleanSlate, setConfirmCleanSlate] = useState(false);
   const [cleanSlateBusy, setCleanSlateBusy] = useState(false);
 
-  const [appVersion, setAppVersion] = useState<string>("0.3.0-beta");
+  const [appVersion, setAppVersion] = useState<string>("0.3.1-beta");
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     try {
@@ -1399,7 +1399,7 @@ export default function App() {
       return (
         <div className="main">
           <div className="card" style={{ maxWidth: 560, margin: "40px auto" }}>
-            <h3 style={{ marginTop: 0 }}>Failed to load Splits Coach</h3>
+            <h3 style={{ marginTop: 0 }}>Failed to load 1Hz</h3>
             <p className="key-status-err" style={{ marginBottom: 14 }}>
               {bootstrapError}
             </p>
@@ -1410,7 +1410,7 @@ export default function App() {
         </div>
       );
     }
-    return <div className="main">Loading Splits Coach…</div>;
+    return <div className="main">Loading 1Hz…</div>;
   }
 
   const shouldShowOnboarding =
@@ -1548,7 +1548,7 @@ export default function App() {
       <div className="onboarding card">
         {onboardStep === 1 && (
           <>
-            <h2>Welcome to Splits Coach</h2>
+            <h2>Welcome to 1Hz</h2>
             <p className="muted">
               Your Garmin training, sleep, HRV, and deterministic readiness analyst — private on your PC.
             </p>
@@ -2563,7 +2563,7 @@ export default function App() {
       data-platform={isMobilePlatform ? "mobile" : "desktop"}
     >
       <aside className="sidebar">
-        <h1>Splits Coach</h1>
+        <h1>1Hz</h1>
         <button className={`nav-btn ${tab === "today" ? "active" : ""}`} onClick={() => setTab("today")}>
           <Sun size={16} />
           <span>Today</span>
@@ -2686,7 +2686,7 @@ export default function App() {
       {layoutTier === "compact" && tab !== "coach" && (
         <header className="compact-top-bar">
           <div className="compact-top-brand">
-            <span>Splits Coach</span>
+            <span>1Hz</span>
             {UTILITY_TAB_SET.has(tab) && (
               <span className="pill accent compact-top-utility-pill">
                 {tab === "gear" ? "Gear" : tab === "explorer" ? "Explorer" : "Settings"}
@@ -7123,7 +7123,7 @@ export default function App() {
                   >
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
                       <div>
-                        <strong>Splits Coach v{availableUpdate.version}</strong>
+                        <strong>1Hz v{availableUpdate.version}</strong>
                         {availableUpdate.body && (
                           <div className="muted" style={{ fontSize: 12, marginTop: 4, whiteSpace: "pre-wrap" }}>
                             {availableUpdate.body}
@@ -7265,6 +7265,10 @@ export default function App() {
                   </button>
                 </div>
               )}
+            </div>
+
+            <div className="muted" style={{ fontSize: 12, textAlign: "center", gridColumn: "1 / -1", paddingTop: 4 }}>
+              1Hz v{appVersion} · © 2026 A750LABS. Based on Splits by Bytefabrika.
             </div>
           </div>
         )}
