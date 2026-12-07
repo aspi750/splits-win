@@ -26,3 +26,8 @@
 -keepclassmembers class com.aspi.splits_coach.MainActivity {
     native <methods>;
 }
+-keep class com.aspi.splits_coach.MorningReadinessWorker { *; }
+-keep class com.aspi.splits_coach.MorningBootReceiver { *; }
+-keepclassmembers class com.aspi.splits_coach.MainActivity$AndroidNotificationBridge {
+    @android.webkit.JavascriptInterface <methods>;
+}

@@ -3,12 +3,14 @@ import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { isPermissionGranted, requestPermission } from "@tauri-apps/plugin-notification";
 import type { Update } from "@tauri-apps/plugin-updater";
 import {
   Activity,
   AlertTriangle,
   ArrowLeft,
   ArrowUp,
+  Bell,
   Calendar,
   Check,
   ChevronDown,
@@ -71,11 +73,15 @@ import {
   type AnalyticsDatasetPayload,
   type AthleteConfig,
   type AthleteType,
+  type AuthoritativeTarget,
   type BackfillProgressEvent,
   type BodyBatteryPoint,
   type BootstrapState,
   type CachedHealthTakes,
+  type CalendarActionOp,
+  type CalendarActionProposal,
   type CalendarDataPayload,
+  type CalendarOutcomeEntry,
   type ChatMessage,
   type CloudSyncReport,
   type CloudSyncStatus,
@@ -95,10 +101,13 @@ import {
   type GoalType,
   type HrZoneSeconds,
   type ModelSettings,
+  type MorningNotificationConfig,
+  type MorningNotificationPayload,
   type PlanFile,
   type PlanSession,
   type PostRunContext,
   type RaceDistancePreset,
+  type ReadinessState,
   type RecordsPayload,
   type RecordsProgressEvent,
   type SessionFeel,
@@ -141,6 +150,11 @@ type LayoutTier = "compact" | "medium" | "expanded";
 declare global {
   interface Window {
     __splitsHandleBack?: () => "consumed" | "root";
+    __splitsOpenToday?: () => void;
+    SplitsAndroidNotifications?: {
+      postTest: (title: string, body: string) => void;
+      setEnabled: (enabled: boolean) => void;
+    };
   }
 }
 
@@ -491,6 +505,16 @@ export default function App() {
   const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
   const [dismissedMissingKeysBanner, setDismissedMissingKeysBanner] = useState(false);
   const startupCloudSyncTriggeredRef = useRef(false);
+  const [morningNotifConfig, setMorningNotifConfig] = useState<MorningNotificationConfig>({
+    enabled: true,
+    time_hhmm: "08:00",
+    last_sent_date: null,
+  });
+  const [morningNotifPermGranted, setMorningNotifPermGranted] = useState<boolean | null>(null);
+  const [morningNotifBusy, setMorningNotifBusy] = useState(false);
+  const [morningNotifStatus, setMorningNotifStatus] = useState<string | null>(null);
+  const [morningNotifError, setMorningNotifError] = useState<string | null>(null);
+  const reloadRef = useRef<() => Promise<BootstrapState | null>>(async () => null);
 
   function applyThemeMode(mode: ThemeMode) {
     setThemeMode(mode);
@@ -589,6 +613,19 @@ export default function App() {
         }
       } catch {
         // Cloud sync status should not block app bootstrap
+      }
+      try {
+        const notifCfg = await invoke<MorningNotificationConfig>("get_morning_notification_config");
+        setMorningNotifConfig(notifCfg);
+        window.SplitsAndroidNotifications?.setEnabled(notifCfg.enabled);
+      } catch {
+        // Notification config should not block app bootstrap
+      }
+      try {
+        const granted = await isPermissionGranted();
+        setMorningNotifPermGranted(granted);
+      } catch {
+        // Non-fatal if notification permission check is unsupported
       }
       return data;
     } catch (err) {
@@ -732,11 +769,22 @@ export default function App() {
     }
   }, [tab]);
 
+  reloadRef.current = reload;
+
   useEffect(() => {
     window.__splitsHandleBack = () => handleBackRef.current();
+    window.__splitsOpenToday = () => {
+      setSelectedActivity(null);
+      setShowUtilityMenu(false);
+      setTab("today");
+      void reloadRef.current();
+    };
     return () => {
       if (window.__splitsHandleBack) {
         delete window.__splitsHandleBack;
+      }
+      if (window.__splitsOpenToday) {
+        delete window.__splitsOpenToday;
       }
     };
   }, []);
@@ -1802,6 +1850,7 @@ export default function App() {
         text?: string;
         packet?: string;
         proposals?: CoachUpdateProposal[];
+        calendar_action_proposals?: CalendarActionProposal[];
         last_turn_prompt_tokens?: number;
         last_turn_cached_tokens?: number;
         thread_prompt_tokens?: number;
@@ -1827,6 +1876,7 @@ export default function App() {
       }
 
       const proposals = res.proposals ?? [];
+      const calendarActionProposals = res.calendar_action_proposals ?? [];
       setMessages((prev) => {
         const next = [...prev];
         if (opts?.displayText && userMsgIndex < next.length && next[userMsgIndex].role === "user") {
@@ -1839,6 +1889,7 @@ export default function App() {
               role: "assistant",
               text: res.text || next[idx].text,
               proposals,
+              calendar_action_proposals: calendarActionProposals,
             };
           } else {
             if (res.packet) void navigator.clipboard.writeText(res.packet);
@@ -1851,12 +1902,14 @@ export default function App() {
         persistChatHistory(next);
         return next;
       });
-      const firstPending = proposals.find((p) => p.status === "pending_user_approval");
-      if (firstPending) {
+      const firstPendingId =
+        proposals.find((p) => p.status === "pending_user_approval")?.id ??
+        calendarActionProposals.find((p) => p.status === "pending")?.id;
+      if (firstPendingId) {
         requestAnimationFrame(() => {
           requestAnimationFrame(() => {
             document
-              .getElementById(`proposal-${firstPending.id}`)
+              .getElementById(`proposal-${firstPendingId}`)
               ?.scrollIntoView({ behavior: "smooth", block: "start" });
           });
         });
@@ -1960,7 +2013,7 @@ export default function App() {
       `(typology: ${session.type}, distance: ${dist || "open"} km, duration: ${dur || "open"} min, HR cap: <= ${session.hr_cap_bpm} bpm).${noteClause} ` +
       `First call get_readiness_and_plan to inspect the latest plan.json, readiness gatekeeper, and athlete availability/spacing constraints. ` +
       `Then propose a compliant session swap or rescheduling option (respecting hard blocks, min_hours_between_runs, and active guardrails) ` +
-      `and deliver it via propose_coach_update updating TRAINING_PLAN.md and plan_json.`;
+      `and deliver it via propose_calendar_action so the athlete receives a 1-click Apply to Calendar card.`;
     await sendPrompt(prompt, {
       streamingDisplayText: `Swap session: ${titleLabel} (${session.date})`,
       displayText: `Swap session: ${titleLabel} (${session.date})`,
@@ -2260,6 +2313,111 @@ export default function App() {
             ?.scrollIntoView({ behavior: "smooth", block: "start" });
         });
       });
+    }
+  }
+
+  async function handleApplyCalendarAction(msgIdx: number, propId: string) {
+    const targetProp = messages[msgIdx]?.calendar_action_proposals?.find((p) => p.id === propId);
+    if (!targetProp) return;
+    try {
+      const res = await invoke<{
+        plan: PlanFile;
+        outcomes: CalendarOutcomeEntry[];
+        outcomes_updated: boolean;
+        readiness_state: ReadinessState;
+        today_adapted_target: AuthoritativeTarget;
+      }>("apply_calendar_action_proposal", {
+        proposalJson: targetProp,
+        expectedRevision: targetProp.base_plan_revision ?? null,
+      });
+
+      setState((prev) =>
+        prev
+          ? {
+              ...prev,
+              readiness_state: res.readiness_state,
+            }
+          : prev
+      );
+      setCalendarData((prev) =>
+        prev
+          ? {
+              ...prev,
+              plan: res.plan,
+              outcomes: res.outcomes,
+              today_adapted_target: res.today_adapted_target,
+            }
+          : prev
+      );
+      setMessages((prev) => {
+        const updated = prev.map((m, i) =>
+          i !== msgIdx
+            ? m
+            : {
+                ...m,
+                calendar_action_proposals: m.calendar_action_proposals?.map((p) =>
+                  p.id === propId ? { ...p, status: "applied" as const, error_message: null } : p
+                ),
+              }
+        );
+        persistChatHistory(updated);
+        return updated;
+      });
+      await Promise.all([reload(), refreshCalendarData()]);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      setMessages((prev) => {
+        const updated = prev.map((m, i) =>
+          i !== msgIdx
+            ? m
+            : {
+                ...m,
+                calendar_action_proposals: m.calendar_action_proposals?.map((p) =>
+                  p.id === propId ? { ...p, status: "failed" as const, error_message: errMsg } : p
+                ),
+              }
+        );
+        persistChatHistory(updated);
+        return updated;
+      });
+    }
+  }
+
+  async function handleDismissCalendarAction(msgIdx: number, propId: string) {
+    setMessages((prev) => {
+      const updated = prev.map((m, i) =>
+        i !== msgIdx
+          ? m
+          : {
+              ...m,
+              calendar_action_proposals: m.calendar_action_proposals?.map((p) =>
+                p.id === propId ? { ...p, status: "dismissed" as const, error_message: null } : p
+              ),
+            }
+      );
+      persistChatHistory(updated);
+      return updated;
+    });
+    void invoke("dismiss_calendar_action_proposal", { proposalId: propId }).catch(() => {
+      // Best-effort SQLite dismissal update
+    });
+  }
+
+  function formatCalendarOpFallback(op: CalendarActionOp): string {
+    const title = op.title?.trim() || op.type?.replace(/_/g, " ") || op.session_id || "Session";
+    switch (op.action) {
+      case "reschedule":
+        return `Move: ${title} (${op.date ?? "?"} → ${op.new_date ?? "?"})`;
+      case "edit":
+        return `Edit: ${title}${op.date ? ` (${op.date})` : ""}`;
+      case "skip":
+        return `Skip: ${op.date ?? "?"} · ${title}${op.skip_reason ? ` — ${op.skip_reason}` : ""}`;
+      case "add":
+        return `Add: ${title} (${op.date ?? op.new_date ?? "?"})`;
+      case "remove":
+        return `Remove: ${title}${op.date ? ` (${op.date})` : ""}`;
+      default:
+        return `${op.action}: ${title}`;
     }
   }
 
@@ -4357,25 +4515,30 @@ export default function App() {
                 )}
 
                 {(() => {
-                  const pendingProposals = messages.flatMap((m) =>
-                    (m.proposals ?? []).filter((p) => p.status === "pending_user_approval")
-                  );
+                  const pendingIds = messages.flatMap((m) => [
+                    ...(m.proposals ?? [])
+                      .filter((p) => p.status === "pending_user_approval")
+                      .map((p) => p.id),
+                    ...(m.calendar_action_proposals ?? [])
+                      .filter((p) => p.status === "pending")
+                      .map((p) => p.id),
+                  ]);
                   return (
                     <div className="chat-box">
-                      {pendingProposals.length > 0 && (
+                      {pendingIds.length > 0 && (
                         <button
                           type="button"
                           className="pending-jump-pill"
                           onClick={() =>
                             document
-                              .getElementById(`proposal-${pendingProposals[0].id}`)
+                              .getElementById(`proposal-${pendingIds[0]}`)
                               ?.scrollIntoView({ behavior: "smooth", block: "start" })
                           }
                         >
                           <ArrowUp size={13} />
-                          {pendingProposals.length === 1
+                          {pendingIds.length === 1
                             ? "1 Proposal Pending"
-                            : `${pendingProposals.length} Proposals Pending`}
+                            : `${pendingIds.length} Proposals Pending`}
                         </button>
                       )}
                       {messages.map((m, i) =>
@@ -4531,6 +4694,126 @@ export default function App() {
                                     )}
                                     {diffOpen && <pre className="raw-diff-pre">{p.diff_preview}</pre>}
                                   </div>
+                                </div>
+                              );
+                            })}
+                            {m.calendar_action_proposals?.map((cp) => {
+                              const isApplied = cp.status === "applied";
+                              const isDismissed = cp.status === "dismissed";
+                              const canAct = cp.status === "pending" || cp.status === "failed";
+                              const opCount = cp.operations?.length ?? 0;
+                              const badgeClass = isApplied
+                                ? "green"
+                                : isDismissed
+                                ? ""
+                                : cp.status === "failed"
+                                ? "red"
+                                : "accent";
+                              const badgeLabel = isApplied
+                                ? "Applied"
+                                : isDismissed
+                                ? "Dismissed"
+                                : cp.status === "failed"
+                                ? "Conflict / Error"
+                                : "Pending";
+                              return (
+                                <div
+                                  key={cp.id}
+                                  id={`proposal-${cp.id}`}
+                                  className={`proposal-card calendar-action-card ${cp.status === "failed" ? "has-error" : ""}`}
+                                >
+                                  <div className="proposal-header" style={{ flexWrap: "wrap", gap: 10 }}>
+                                    <div style={{ minWidth: 0, flex: "1 1 220px" }}>
+                                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                                        <span className="proposal-title" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                                          <Calendar size={15} />
+                                          Calendar Action
+                                        </span>
+                                        <span className="muted" style={{ fontSize: 12 }}>
+                                          {opCount} change{opCount === 1 ? "" : "s"}
+                                        </span>
+                                        <span className={`pill ${badgeClass}`}>{badgeLabel}</span>
+                                      </div>
+                                      <div className="calendar-action-summary">{cp.summary}</div>
+                                    </div>
+                                    {layoutTier !== "compact" && (
+                                      <div className="proposal-header-actions">
+                                        {canAct ? (
+                                          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                                            <button
+                                              type="button"
+                                              className="primary"
+                                              onClick={() => void handleApplyCalendarAction(i, cp.id)}
+                                            >
+                                              Apply to Calendar
+                                            </button>
+                                            <button
+                                              type="button"
+                                              className="secondary"
+                                              onClick={() => void handleDismissCalendarAction(i, cp.id)}
+                                            >
+                                              Dismiss
+                                            </button>
+                                          </div>
+                                        ) : isApplied ? (
+                                          <span className="pill green calendar-applied-badge">
+                                            <Check size={13} />
+                                            Applied to Calendar
+                                          </span>
+                                        ) : null}
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  <div className="calendar-action-ops">
+                                    {(cp.operations ?? []).map((op, opIdx) => {
+                                      const line =
+                                        cp.operation_summaries?.[opIdx] ?? formatCalendarOpFallback(op);
+                                      return (
+                                        <div key={`${cp.id}-op-${opIdx}`} className="calendar-action-op-row">
+                                          <span className={`calendar-action-op-tag op-${op.action}`}>
+                                            {op.action}
+                                          </span>
+                                          <span className="calendar-action-op-text">{line}</span>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+
+                                  {cp.error_message && (
+                                    <div className="calendar-action-error">
+                                      <AlertTriangle size={14} />
+                                      <span>{cp.error_message}</span>
+                                    </div>
+                                  )}
+
+                                  {layoutTier === "compact" && (
+                                    <div className="proposal-footer">
+                                      {canAct ? (
+                                        <div className="proposal-footer-stacked">
+                                          <button
+                                            type="button"
+                                            className="primary proposal-btn-approve"
+                                            onClick={() => void handleApplyCalendarAction(i, cp.id)}
+                                          >
+                                            Apply to Calendar
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="secondary"
+                                            onClick={() => void handleDismissCalendarAction(i, cp.id)}
+                                          >
+                                            Dismiss
+                                          </button>
+                                        </div>
+                                      ) : isApplied ? (
+                                        <span className="pill green calendar-applied-badge">
+                                          <Check size={13} />
+                                          Applied to Calendar
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                  )}
                                 </div>
                               );
                             })}
@@ -4741,6 +5024,186 @@ export default function App() {
                   ))}
                 </div>
               </div>
+            </div>
+
+            <div className="card">
+              <div className="card-header" style={{ marginBottom: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <Bell size={16} />
+                  <div>
+                    <h3 style={{ margin: 0 }}>Morning Readiness Notifications</h3>
+                    <div className="muted" style={{ fontSize: 12.5 }}>
+                      Polls after this time until last night&apos;s sleep syncs (12:00 fallback). Local to this device.
+                    </div>
+                  </div>
+                </div>
+                <span
+                  className={`pill ${morningNotifConfig.enabled ? "green" : ""}`}
+                  style={
+                    morningNotifConfig.enabled
+                      ? undefined
+                      : { background: "rgba(128,128,128,0.16)", color: "var(--muted)" }
+                  }
+                >
+                  {morningNotifConfig.enabled ? "Enabled" : "Off"}
+                </span>
+              </div>
+
+              <div
+                style={{
+                  display: "flex",
+                  gap: 12,
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  marginBottom: 10,
+                }}
+              >
+                <button
+                  type="button"
+                  className={morningNotifConfig.enabled ? "primary" : "secondary"}
+                  disabled={morningNotifBusy}
+                  onClick={async () => {
+                    const nextEnabled = !morningNotifConfig.enabled;
+                    setMorningNotifBusy(true);
+                    setMorningNotifError(null);
+                    setMorningNotifStatus(null);
+                    try {
+                      const saved = await invoke<MorningNotificationConfig>(
+                        "save_morning_notification_config",
+                        {
+                          enabled: nextEnabled,
+                          timeHhmm: morningNotifConfig.time_hhmm,
+                        }
+                      );
+                      setMorningNotifConfig(saved);
+                      window.SplitsAndroidNotifications?.setEnabled(saved.enabled);
+                    } catch (err) {
+                      setMorningNotifError(err instanceof Error ? err.message : String(err));
+                    } finally {
+                      setMorningNotifBusy(false);
+                    }
+                  }}
+                >
+                  Daily Morning Briefing: {morningNotifConfig.enabled ? "On" : "Off"}
+                </button>
+
+                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+                  <span className="muted">Earliest Alert Time</span>
+                  <input
+                    type="time"
+                    value={morningNotifConfig.time_hhmm}
+                    disabled={morningNotifBusy}
+                    onChange={async (e) => {
+                      const nextTime = e.target.value;
+                      if (!nextTime) return;
+                      setMorningNotifBusy(true);
+                      setMorningNotifError(null);
+                      setMorningNotifStatus(null);
+                      try {
+                        const saved = await invoke<MorningNotificationConfig>(
+                          "save_morning_notification_config",
+                          {
+                            enabled: morningNotifConfig.enabled,
+                            timeHhmm: nextTime,
+                          }
+                        );
+                        setMorningNotifConfig(saved);
+                      } catch (err) {
+                        setMorningNotifError(err instanceof Error ? err.message : String(err));
+                      } finally {
+                        setMorningNotifBusy(false);
+                      }
+                    }}
+                  />
+                </label>
+              </div>
+
+              {(isMobilePlatform || morningNotifPermGranted === false) && (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    flexWrap: "wrap",
+                    marginBottom: 10,
+                    fontSize: 12.5,
+                  }}
+                >
+                  <span className="muted">
+                    Notification permission:{" "}
+                    <strong>
+                      {morningNotifPermGranted === true
+                        ? "Granted"
+                        : morningNotifPermGranted === false
+                        ? "Not allowed"
+                        : "Unknown"}
+                    </strong>
+                  </span>
+                  {morningNotifPermGranted !== true && (
+                    <button
+                      type="button"
+                      className="secondary"
+                      disabled={morningNotifBusy}
+                      onClick={async () => {
+                        setMorningNotifError(null);
+                        try {
+                          const perm = await requestPermission();
+                          setMorningNotifPermGranted(perm === "granted");
+                        } catch (err) {
+                          setMorningNotifError(err instanceof Error ? err.message : String(err));
+                        }
+                      }}
+                    >
+                      Allow Notifications
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={morningNotifBusy}
+                  onClick={async () => {
+                    setMorningNotifBusy(true);
+                    setMorningNotifError(null);
+                    setMorningNotifStatus(null);
+                    try {
+                      let granted = morningNotifPermGranted;
+                      if (granted !== true) {
+                        const perm = await requestPermission();
+                        granted = perm === "granted";
+                        setMorningNotifPermGranted(granted);
+                      }
+                      const payload = await invoke<MorningNotificationPayload>(
+                        "send_test_morning_notification"
+                      );
+                      if (isMobilePlatform && window.SplitsAndroidNotifications) {
+                        window.SplitsAndroidNotifications.postTest(payload.title, payload.body);
+                      }
+                      setMorningNotifStatus(`Sent: ${payload.title}`);
+                    } catch (err) {
+                      setMorningNotifError(err instanceof Error ? err.message : String(err));
+                    } finally {
+                      setMorningNotifBusy(false);
+                    }
+                  }}
+                >
+                  {morningNotifBusy ? "Sending…" : "Send Test Notification"}
+                </button>
+                {morningNotifStatus && (
+                  <span className="pill green" style={{ fontSize: 12 }}>
+                    {morningNotifStatus}
+                  </span>
+                )}
+              </div>
+              {morningNotifError && (
+                <div className="key-status-err" style={{ marginTop: 8, fontSize: 12.5 }}>
+                  {morningNotifError}
+                </div>
+              )}
             </div>
 
             <div className="card">

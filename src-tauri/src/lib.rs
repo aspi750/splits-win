@@ -11,7 +11,7 @@ pub mod storage;
 pub mod trends;
 pub mod workout_export;
 
-use chrono::{Local, Utc};
+use chrono::{Local, Timelike, Utc};
 use models::*;
 pub use models::rollover_plan_if_expired;
 use readiness::{ReadinessEngine, ReadinessInput};
@@ -393,6 +393,7 @@ async fn perform_full_garmin_sync(
     app: Option<&AppHandle>,
     store: &SharedStore,
     force_lifetime: bool,
+    headless: bool,
 ) -> Result<(usize, usize, usize, ReadinessState), String> {
     let db_path = store.root().join("state").join("splits.sqlite");
     let needs_lifetime = {
@@ -530,7 +531,9 @@ async fn perform_full_garmin_sync(
         acts,
         &format!("Synced {acts} activities and {days_count} days."),
     );
-    spawn_cloud_sync_if_connected(store.root().to_path_buf());
+    if !headless {
+        spawn_cloud_sync_if_connected(store.root().to_path_buf());
+    }
 
     Ok((acts, days_count, weights_count, output.readiness_state))
 }
@@ -542,7 +545,7 @@ async fn sync_garmin_now(
 ) -> Result<serde_json::Value, String> {
     let store = state.load_store()?;
     let (acts, days_count, weights_count, readiness_state) =
-        perform_full_garmin_sync(Some(&app), &store, false).await?;
+        perform_full_garmin_sync(Some(&app), &store, false, false).await?;
 
     Ok(serde_json::json!({
         "synced_activities": acts,
@@ -559,7 +562,7 @@ async fn backfill_lifetime_history(
 ) -> Result<serde_json::Value, String> {
     let store = state.load_store()?;
     let (acts, days_count, weights_count, readiness_state) =
-        perform_full_garmin_sync(Some(&app), &store, true).await?;
+        perform_full_garmin_sync(Some(&app), &store, true, false).await?;
     let db = state.open_db()?;
     let total_activities = db.count_activities().unwrap_or(acts);
 
@@ -1156,7 +1159,7 @@ async fn complete_history_sync_stage(
 ) -> Result<serde_json::Value, String> {
     let store = state.load_store()?;
     if run_garmin_sync {
-        perform_full_garmin_sync(Some(&app), &store, false).await?;
+        perform_full_garmin_sync(Some(&app), &store, false, false).await?;
     }
     let db = state.open_db()?;
 
@@ -1269,6 +1272,7 @@ async fn send_coach_message(
             "mode": "gemini_api",
             "text": turn_result.text,
             "proposals": turn_result.proposals,
+            "calendar_action_proposals": turn_result.calendar_action_proposals,
             "last_turn_prompt_tokens": turn_result.last_turn_prompt_tokens,
             "last_turn_cached_tokens": turn_result.last_turn_cached_tokens,
             "thread_prompt_tokens": thread_total,
@@ -1291,6 +1295,7 @@ async fn send_coach_message(
             "mode": "clipboard_packet",
             "packet": packet,
             "proposals": [],
+            "calendar_action_proposals": [],
         }))
     }
 }
@@ -1711,6 +1716,43 @@ fn update_plan_session(
         "readiness_state": readiness_state,
         "today_adapted_target": today_adapted_target,
     }))
+}
+
+#[tauri::command]
+fn apply_calendar_action_proposal(
+    state: State<'_, AppState>,
+    proposal_json: serde_json::Value,
+    expected_revision: Option<i32>,
+) -> Result<serde_json::Value, String> {
+    let store = state.load_store()?;
+    let db = state.open_db()?;
+    let proposal: CalendarActionProposal = match proposal_json {
+        serde_json::Value::String(raw) => serde_json::from_str(&raw).map_err(|e| e.to_string())?,
+        other => serde_json::from_value(other).map_err(|e| e.to_string())?,
+    };
+    let (saved, outcomes_updated) = store
+        .apply_calendar_action_proposal(&proposal, expected_revision, "splits-coach")
+        .map_err(|e| e.to_string())?;
+    let (readiness_state, today_adapted_target) =
+        recompute_readiness_after_plan_mutation(&store, &db, &saved)?;
+    let outcomes = load_calendar_outcomes(&store);
+    Ok(serde_json::json!({
+        "plan": saved,
+        "outcomes": outcomes,
+        "outcomes_updated": outcomes_updated,
+        "readiness_state": readiness_state,
+        "today_adapted_target": today_adapted_target,
+    }))
+}
+
+#[tauri::command]
+fn dismiss_calendar_action_proposal(
+    state: State<'_, AppState>,
+    proposal_id: String,
+) -> Result<(), String> {
+    let db = state.open_db()?;
+    db.dismiss_calendar_action_proposal(&proposal_id)
+        .map_err(|e| e.to_string())
 }
 
 fn finalize_workout_export(
@@ -2858,6 +2900,260 @@ fn complete_onboarding_from_cloud_restore(
     Ok(profile)
 }
 
+fn evaluate_and_persist_readiness(
+    store: &SharedStore,
+    db: &Database,
+) -> Result<(ReadinessState, AuthoritativeTarget), String> {
+    let config = store
+        .load_athlete_config()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let activities = db.list_activities(200).map_err(|e| e.to_string())?;
+    let days = db.list_days(60).map_err(|e| e.to_string())?;
+    let now = Utc::now();
+    let today_str = now.format("%Y-%m-%d").to_string();
+    let plan = store
+        .load_plan_with_auto_rollover(&today_str, &now.to_rfc3339())
+        .map_err(|e| e.to_string())?;
+    let gear: Option<GearInventoryFile> = store
+        .read_json("gear_inventory.json")
+        .map_err(|e| e.to_string())?;
+    let output = ReadinessEngine::evaluate(ReadinessInput {
+        now,
+        athlete_config: &config,
+        activities: &activities,
+        days: &days,
+        plan: plan.as_ref(),
+        gear_inventory: gear.as_ref(),
+    });
+    output.persist(store.root()).map_err(|e| e.to_string())?;
+    Ok((output.readiness_state, output.authoritative_target))
+}
+
+pub async fn run_morning_readiness_check(
+    store: &SharedStore,
+    force: bool,
+    now_local: chrono::DateTime<chrono::Local>,
+) -> Result<scheduler::MorningNotificationPayload, String> {
+    let today = now_local.format("%Y-%m-%d").to_string();
+    let db_path = store.root().join("state").join("splits.sqlite");
+
+    {
+        let db = Database::open(&db_path).map_err(|e| e.to_string())?;
+        let cfg = db
+            .get_morning_notification_config()
+            .map_err(|e| e.to_string())?;
+        if !force {
+            if !cfg.enabled {
+                return Ok(scheduler::MorningNotificationPayload {
+                    should_notify: false,
+                    title: String::new(),
+                    body: String::new(),
+                    date: today,
+                    reason: "disabled".to_string(),
+                });
+            }
+            if !scheduler::should_evaluate_morning_window(
+                now_local.hour(),
+                now_local.minute(),
+                &cfg.time_hhmm,
+                cfg.last_sent_date.as_deref(),
+                &today,
+            ) {
+                return Ok(scheduler::MorningNotificationPayload {
+                    should_notify: false,
+                    title: String::new(),
+                    body: String::new(),
+                    date: today,
+                    reason: "outside_window_or_already_sent".to_string(),
+                });
+            }
+        }
+    }
+
+    if !force {
+        let drive_connected = CredentialStore::read_google_drive_credentials()
+            .refresh_token
+            .is_some();
+        if drive_connected {
+            let _ = cloud_sync::sync_now(store).await;
+        }
+        if CredentialStore::read_garmin_key().is_some() {
+            let _ = perform_full_garmin_sync(None, store, false, true).await;
+        }
+        if drive_connected {
+            let _ = cloud_sync::sync_now(store).await;
+        }
+    }
+
+    let db = Database::open(&db_path).map_err(|e| e.to_string())?;
+    let days = db.list_days(14).map_err(|e| e.to_string())?;
+    let sleep_synced = days
+        .iter()
+        .find(|d| d.date == today)
+        .map_or(false, |d| {
+            d.sleep_seconds.or(d.sleep_duration_sec).unwrap_or(0) > 0
+        });
+
+    if !force && !scheduler::should_dispatch_for_sleep_state(sleep_synced, now_local.hour()) {
+        return Ok(scheduler::MorningNotificationPayload {
+            should_notify: false,
+            title: String::new(),
+            body: String::new(),
+            date: today,
+            reason: "waiting_for_sleep".to_string(),
+        });
+    }
+
+    let cached_state: Option<ReadinessState> = store.read_json("readiness_state.json").ok().flatten();
+    let cached_target: Option<AuthoritativeTarget> =
+        store.read_json("today_adapted_target.json").ok().flatten();
+
+    let (readiness_state, target) = match (cached_state, cached_target) {
+        (Some(s), Some(t)) => (s, Some(t)),
+        _ => {
+            let (s, t) = evaluate_and_persist_readiness(store, &db)?;
+            (s, Some(t))
+        }
+    };
+
+    let (title, body) =
+        scheduler::format_morning_notification(&readiness_state, target.as_ref(), sleep_synced);
+
+    if !force {
+        db.set_morning_notification_last_sent_date(Some(&today))
+            .map_err(|e| e.to_string())?;
+    }
+
+    Ok(scheduler::MorningNotificationPayload {
+        should_notify: true,
+        title,
+        body,
+        date: today,
+        reason: if force {
+            "test".to_string()
+        } else {
+            "dispatched".to_string()
+        },
+    })
+}
+
+#[tauri::command]
+fn get_morning_notification_config(
+    state: State<'_, AppState>,
+) -> Result<scheduler::MorningNotificationConfig, String> {
+    let db = state.open_db()?;
+    db.get_morning_notification_config()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_morning_notification_config(
+    state: State<'_, AppState>,
+    enabled: bool,
+    time_hhmm: String,
+) -> Result<scheduler::MorningNotificationConfig, String> {
+    let db = state.open_db()?;
+    db.save_morning_notification_config(enabled, &time_hhmm)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn send_test_morning_notification(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<scheduler::MorningNotificationPayload, String> {
+    let store = state.load_store()?;
+    let payload = run_morning_readiness_check(&store, true, Local::now()).await?;
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = &app;
+        use tauri_plugin_notification::NotificationExt;
+        let _ = app
+            .notification()
+            .builder()
+            .title(&payload.title)
+            .body(&payload.body)
+            .show();
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = &app;
+    }
+    Ok(payload)
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_aspi_splits_1coach_MorningReadinessWorker_nativeRunMorningCheck<
+    'local,
+>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JClass<'local>,
+    files_dir: jni::objects::JString<'local>,
+    force: jni::sys::jboolean,
+) -> jni::sys::jstring {
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let files_dir_rust: String = match env.get_string(&files_dir) {
+        Ok(s) => s.into(),
+        Err(err) => {
+            let fallback = scheduler::MorningNotificationPayload {
+                should_notify: false,
+                title: String::new(),
+                body: String::new(),
+                date: today,
+                reason: format!("error: invalid files_dir: {err}"),
+            };
+            let json = serde_json::to_string(&fallback).unwrap_or_default();
+            return env
+                .new_string(json)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+        }
+    };
+
+    let force_bool = force != 0;
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        storage::set_app_data_dir_override(PathBuf::from(files_dir_rust));
+        let store = SharedStore::new(None).map_err(|e| e.to_string())?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        rt.block_on(run_morning_readiness_check(
+            &store,
+            force_bool,
+            Local::now(),
+        ))
+    }));
+
+    let payload = match outcome {
+        Ok(Ok(p)) => p,
+        Ok(Err(err)) => scheduler::MorningNotificationPayload {
+            should_notify: false,
+            title: String::new(),
+            body: String::new(),
+            date: today,
+            reason: format!("error: {err}"),
+        },
+        Err(_) => scheduler::MorningNotificationPayload {
+            should_notify: false,
+            title: String::new(),
+            body: String::new(),
+            date: today,
+            reason: "error: panic in nativeRunMorningCheck".to_string(),
+        },
+    };
+
+    let json = serde_json::to_string(&payload).unwrap_or_else(|_| {
+        r#"{"should_notify":false,"title":"","body":"","date":"","reason":"error: serialize"}"#
+            .to_string()
+    });
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[allow(unused_mut)]
@@ -2916,6 +3212,50 @@ pub fn run() {
                         _ => {}
                     })
                     .build(app)?;
+
+                let ticker_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    loop {
+                        let now_local = Local::now();
+                        let eligible_store = (|| -> Option<SharedStore> {
+                            let app_state = ticker_handle.state::<AppState>();
+                            let store = app_state.load_store().ok()?;
+                            let db = Database::open(&store.root().join("state").join("splits.sqlite")).ok()?;
+                            let cfg = db.get_morning_notification_config().ok()?;
+                            let today = now_local.format("%Y-%m-%d").to_string();
+                            if cfg.enabled
+                                && scheduler::should_evaluate_morning_window(
+                                    now_local.hour(),
+                                    now_local.minute(),
+                                    &cfg.time_hhmm,
+                                    cfg.last_sent_date.as_deref(),
+                                    &today,
+                                )
+                            {
+                                Some(store)
+                            } else {
+                                None
+                            }
+                        })();
+                        if let Some(store) = eligible_store {
+                            if let Ok(payload) =
+                                run_morning_readiness_check(&store, false, now_local).await
+                            {
+                                if payload.should_notify {
+                                    use tauri_plugin_notification::NotificationExt;
+                                    let _ = ticker_handle
+                                        .notification()
+                                        .builder()
+                                        .title(&payload.title)
+                                        .body(&payload.body)
+                                        .show();
+                                }
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                    }
+                });
             }
             Ok(())
         })
@@ -2979,6 +3319,8 @@ pub fn run() {
             get_calendar_data,
             reschedule_plan_session,
             update_plan_session,
+            apply_calendar_action_proposal,
+            dismiss_calendar_action_proposal,
             export_session_ics,
             export_plan_ics,
             export_session_fit,
@@ -2990,6 +3332,9 @@ pub fn run() {
             disconnect_google_drive,
             set_cloud_sync_api_keys,
             complete_onboarding_from_cloud_restore,
+            get_morning_notification_config,
+            save_morning_notification_config,
+            send_test_morning_notification,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Splits Coach");

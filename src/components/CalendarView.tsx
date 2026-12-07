@@ -158,7 +158,7 @@ function resolveSessionStatus(
   if (outcomeMatch) {
     const o = outcomeMatch.outcome.toLowerCase();
     if (o === "modified" || o === "swapped") return "Adapted";
-    if (o === "cancelled") return "Missed";
+    if (o === "cancelled" || o === "skipped") return "Missed";
   }
 
   const completed = isRunningTypology(session.type)

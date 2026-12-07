@@ -1191,6 +1191,29 @@ pub fn rollover_plan_if_expired(plan: &PlanFile, today: &str, now_iso: &str) -> 
     plan.rollover_if_expired(today, now_iso)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutcomeEntry {
+    pub session_id: String,
+    pub date: String,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_inputs: Option<HashMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prescription_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutcomesFile {
+    pub version: i32,
+    pub revision: i32,
+    pub updated_at: String,
+    pub updated_by: String,
+    #[serde(default)]
+    pub entries: Vec<OutcomeEntry>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GearGarminMeta {
     pub name: Option<String>,
@@ -2031,7 +2054,7 @@ pub struct CoachChatTurn {
     pub display_text: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredChatMessage {
     pub role: String,
@@ -2048,12 +2071,16 @@ pub struct StoredChatMessage {
     pub is_stage3_audit: bool,
     #[serde(default)]
     pub proposals: Vec<CoachUpdateProposal>,
+    #[serde(default, rename = "calendar_action_proposals", alias = "calendarActionProposals")]
+    pub calendar_action_proposals: Vec<CalendarActionProposal>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CoachTurnResult {
     pub text: String,
     pub proposals: Vec<CoachUpdateProposal>,
+    #[serde(default)]
+    pub calendar_action_proposals: Vec<CalendarActionProposal>,
     pub last_turn_prompt_tokens: i32,
     pub last_turn_cached_tokens: i32,
 }
@@ -2171,6 +2198,247 @@ pub struct CoachUpdateProposal {
     pub plan_json: Option<PlanFile>,
     #[serde(default)]
     pub profile_thresholds: Option<CoachProfileThresholds>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CalendarActionOp {
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, rename = "type", alias = "session_type", skip_serializing_if = "Option::is_none")]
+    pub session_type: Option<RunTypology>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_distance_km: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_duration_min: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hr_cap_bpm: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shoe_constraints: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modality: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpe_cap: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<String>,
+}
+
+impl CalendarActionOp {
+    fn format_range(values: Option<&[f64]>, unit: &str, decimals: usize) -> Option<String> {
+        let vals = values?;
+        if vals.is_empty() {
+            return None;
+        }
+        let formatted: Vec<String> = vals
+            .iter()
+            .map(|v| {
+                if decimals == 0 {
+                    format!("{}", v.round() as i64)
+                } else {
+                    format!("{v:.decimals$}")
+                }
+            })
+            .collect();
+        if formatted.len() == 2 && formatted[0] != formatted[1] {
+            Some(format!("{}–{} {unit}", formatted[0], formatted[1]))
+        } else {
+            Some(format!("{} {unit}", formatted[0]))
+        }
+    }
+
+    pub fn display_summary(&self, plan: Option<&PlanFile>) -> String {
+        let existing: Option<&PlanSession> = plan.and_then(|p| {
+            if let Some(sid) = self.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(m) = p.sessions.iter().find(|s| s.id == sid) {
+                    return Some(m);
+                }
+            }
+            if let Some(d) = self.date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return p.sessions.iter().find(|s| s.date == d);
+            }
+            None
+        });
+
+        let resolved_name = self
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| existing.map(|s| s.resolved_title()))
+            .or_else(|| self.session_type.as_ref().map(|t| t.display_name().to_string()))
+            .or_else(|| self.session_id.clone())
+            .unwrap_or_else(|| "Session".to_string());
+
+        let base_name = existing.map(|s| s.resolved_title()).unwrap_or_else(|| resolved_name.clone());
+
+        match self.action.trim().to_ascii_lowercase().as_str() {
+            "reschedule" => {
+                let old_date = existing
+                    .map(|s| s.date.as_str())
+                    .or(self.date.as_deref())
+                    .unwrap_or("?");
+                let target_date = self
+                    .new_date
+                    .as_deref()
+                    .or(self.date.as_deref())
+                    .unwrap_or("?");
+                let mut extras = Vec::new();
+                if let Some(dist) = Self::format_range(self.target_distance_km.as_deref(), "km", 1) {
+                    extras.push(dist);
+                }
+                if let Some(dur) = Self::format_range(self.target_duration_min.as_deref(), "min", 0) {
+                    extras.push(dur);
+                }
+                if let Some(hr) = self.hr_cap_bpm {
+                    extras.push(format!("HR <= {hr} bpm"));
+                }
+                let suffix = if extras.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", extras.join(", "))
+                };
+                format!("Move: {base_name} ({old_date} → {target_date}){suffix}")
+            }
+            "edit" => {
+                let mut changes = Vec::new();
+                if let Some(t) = self.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if existing.map(|e| e.resolved_title()) != Some(t.to_string()) {
+                        let before = existing.map(|e| e.resolved_title()).unwrap_or_else(|| "title".to_string());
+                        changes.push(format!("{before} → {t}"));
+                    }
+                }
+                if let Some(ref next_type) = self.session_type {
+                    if existing.map(|e| &e.session_type) != Some(next_type) {
+                        let before = existing
+                            .map(|e| e.session_type.display_name())
+                            .unwrap_or("type");
+                        changes.push(format!("{before} → {}", next_type.display_name()));
+                    }
+                }
+                if let Some(ref next_dist) = self.target_distance_km {
+                    let before = Self::format_range(existing.map(|e| e.target.distance_km.as_slice()), "km", 1)
+                        .unwrap_or_else(|| "—".to_string());
+                    let after = Self::format_range(Some(next_dist.as_slice()), "km", 1)
+                        .unwrap_or_else(|| "—".to_string());
+                    changes.push(format!("{before} → {after}"));
+                }
+                if let Some(ref next_dur) = self.target_duration_min {
+                    let before = Self::format_range(existing.map(|e| e.target.duration_min.as_slice()), "min", 0)
+                        .unwrap_or_else(|| "—".to_string());
+                    let after = Self::format_range(Some(next_dur.as_slice()), "min", 0)
+                        .unwrap_or_else(|| "—".to_string());
+                    changes.push(format!("{before} → {after}"));
+                }
+                if let Some(hr) = self.hr_cap_bpm {
+                    if existing.map(|e| e.hr_cap_bpm) != Some(hr) {
+                        let before = existing
+                            .map(|e| format!("HR <= {}", e.hr_cap_bpm))
+                            .unwrap_or_else(|| "HR".to_string());
+                        changes.push(format!("{before} → HR <= {hr} bpm"));
+                    }
+                }
+                if let Some(nd) = self.new_date.as_deref().or(self.date.as_deref()) {
+                    if let Some(ed) = existing.map(|e| e.date.as_str()) {
+                        if nd != ed {
+                            changes.push(format!("{ed} → {nd}"));
+                        }
+                    }
+                }
+                if changes.is_empty()
+                    && self
+                        .notes
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_some()
+                {
+                    changes.push("notes updated".to_string());
+                }
+                let detail = if changes.is_empty() {
+                    "updated parameters".to_string()
+                } else {
+                    changes.join("; ")
+                };
+                let date_suffix = existing
+                    .map(|e| e.date.as_str())
+                    .or(self.date.as_deref())
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default();
+                format!("Edit: {base_name}{date_suffix} · {detail}")
+            }
+            "skip" => {
+                let d = existing
+                    .map(|s| s.date.as_str())
+                    .or(self.date.as_deref())
+                    .unwrap_or("?");
+                let reason_suffix = self
+                    .skip_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|r| format!(" — {r}"))
+                    .unwrap_or_default();
+                format!("Skip: {d} · {base_name}{reason_suffix}")
+            }
+            "add" => {
+                let d = self
+                    .date
+                    .as_deref()
+                    .or(self.new_date.as_deref())
+                    .unwrap_or("?");
+                let mut parts = Vec::new();
+                if let Some(dist) = Self::format_range(self.target_distance_km.as_deref(), "km", 1) {
+                    parts.push(dist);
+                }
+                if let Some(dur) = Self::format_range(self.target_duration_min.as_deref(), "min", 0) {
+                    parts.push(dur);
+                }
+                if let Some(hr) = self.hr_cap_bpm {
+                    parts.push(format!("HR <= {hr} bpm"));
+                }
+                let detail = if parts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", parts.join(", "))
+                };
+                format!("Add: {resolved_name} ({d}){detail}")
+            }
+            "remove" => {
+                let d = existing
+                    .map(|s| s.date.as_str())
+                    .or(self.date.as_deref())
+                    .unwrap_or("?");
+                format!("Remove: {base_name} ({d})")
+            }
+            other => format!("{other}: {resolved_name}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CalendarActionProposal {
+    pub id: String,
+    pub summary: String,
+    #[serde(default)]
+    pub operations: Vec<CalendarActionOp>,
+    #[serde(default)]
+    pub base_plan_revision: Option<i32>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default)]
+    pub operation_summaries: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

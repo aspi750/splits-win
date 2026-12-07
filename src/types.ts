@@ -365,6 +365,7 @@ export interface ChatMessage {
   text: string;
   displayText?: string;
   proposals?: CoachUpdateProposal[];
+  calendar_action_proposals?: CalendarActionProposal[];
   hiddenInUI?: boolean;
   stageLabel?: string;
   anchorId?: string;
@@ -587,6 +588,38 @@ export interface CoachUpdateProposal {
   status: string;
   plan_json?: unknown | null;
   profile_thresholds?: CoachProfileThresholds | null;
+}
+
+export type CalendarActionKind = "reschedule" | "edit" | "skip" | "add" | "remove";
+
+export interface CalendarActionOp {
+  action: CalendarActionKind;
+  session_id?: string | null;
+  date?: string | null;
+  new_date?: string | null;
+  title?: string | null;
+  type?: string | null;
+  target_distance_km?: number[] | null;
+  target_duration_min?: number[] | null;
+  hr_cap_bpm?: number | null;
+  shoe_constraints?: string[] | null;
+  notes?: string | null;
+  modality?: string | null;
+  purpose?: string | null;
+  rpe_cap?: number | null;
+  skip_reason?: string | null;
+}
+
+export type CalendarActionProposalStatus = "pending" | "applied" | "dismissed" | "failed";
+
+export interface CalendarActionProposal {
+  id: string;
+  summary: string;
+  operations: CalendarActionOp[];
+  base_plan_revision?: number | null;
+  status: CalendarActionProposalStatus;
+  error_message?: string | null;
+  operation_summaries?: string[];
 }
 
 export interface FitTrackPoint {
@@ -1293,6 +1326,20 @@ export interface CalendarDataPayload {
   eligible_shoes: string[];
   daily_load: DailyLoadPoint[];
   activities: ActivityRecord[];
+}
+
+export interface MorningNotificationConfig {
+  enabled: boolean;
+  time_hhmm: string;
+  last_sent_date: string | null;
+}
+
+export interface MorningNotificationPayload {
+  should_notify: boolean;
+  title: string;
+  body: string;
+  date: string;
+  reason: string;
 }
 
 export function isHyroxDisciplineEnabled(

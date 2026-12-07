@@ -643,6 +643,73 @@ pub fn gemini_tool_declarations() -> Value {
                 },
                 "required": ["activity_id"]
             }
+        },
+        {
+            "name": "propose_calendar_action",
+            "description": "Propose an atomic batch of calendar & plan.json mutations (reschedule, edit, skip, add, or remove sessions) surfaced as a 1-click Apply to Calendar card. Never mutates plan.json or outcomes.json directly.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "summary": {
+                        "type": "STRING",
+                        "description": "Concise human-readable summary of the proposed schedule adjustment."
+                    },
+                    "operations": {
+                        "type": "ARRAY",
+                        "description": "Ordered list of calendar operations to apply atomically.",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "action": {
+                                    "type": "STRING",
+                                    "enum": ["reschedule", "edit", "skip", "add", "remove"],
+                                    "description": "Operation kind."
+                                },
+                                "session_id": {
+                                    "type": "STRING",
+                                    "description": "Target session ID from plan.json (required for reschedule, edit, skip, remove)."
+                                },
+                                "date": {
+                                    "type": "STRING",
+                                    "description": "Target date in YYYY-MM-DD (required for add; optional fallback for skip)."
+                                },
+                                "new_date": {
+                                    "type": "STRING",
+                                    "description": "Destination date in YYYY-MM-DD (required for reschedule)."
+                                },
+                                "title": { "type": "STRING" },
+                                "type": {
+                                    "type": "STRING",
+                                    "description": "Optional RunTypology raw value (e.g. run_walk_reentry, easy_aerobic, long_run, cross_train_aerobic, strength, mobility_recovery)."
+                                },
+                                "target_distance_km": {
+                                    "type": "ARRAY",
+                                    "items": { "type": "NUMBER" }
+                                },
+                                "target_duration_min": {
+                                    "type": "ARRAY",
+                                    "items": { "type": "NUMBER" }
+                                },
+                                "hr_cap_bpm": { "type": "INTEGER" },
+                                "shoe_constraints": {
+                                    "type": "ARRAY",
+                                    "items": { "type": "STRING" }
+                                },
+                                "notes": { "type": "STRING" },
+                                "modality": { "type": "STRING" },
+                                "purpose": { "type": "STRING" },
+                                "rpe_cap": { "type": "INTEGER" },
+                                "skip_reason": {
+                                    "type": "STRING",
+                                    "description": "Reason logged to outcomes.json when action is skip."
+                                }
+                            },
+                            "required": ["action"]
+                        }
+                    }
+                },
+                "required": ["summary", "operations"]
+            }
         }
     ])
 }
@@ -708,6 +775,7 @@ fn tool_status_label(name: &str) -> &'static str {
         "get_crosstraining_block_impact" => "Analyzing cross-training block impact…",
         "get_gear_forensics" => "Inspecting shoe rotation & wear forensics…",
         "propose_coach_update" => "Drafting profile/plan update…",
+        "propose_calendar_action" => "Drafting calendar action proposal…",
         "query_run_slice" => "Inspecting run kilometer slice…",
         "fetch_1hz_window" => "Fetching 1Hz second-by-second window…",
         "append_training_ledger" => "Appending entry to ASPI_Training_Log.txt…",
@@ -856,6 +924,7 @@ pub async fn run_gemini_coach_turn(
         intake_parts,
     );
     let mut proposals = Vec::new();
+    let mut calendar_proposals = Vec::new();
     let mut final_text = String::new();
     let mut last_prompt_tokens = 0_i32;
     let mut last_cached_tokens = 0_i32;
@@ -989,7 +1058,16 @@ pub async fn run_gemini_coach_turn(
                     json!({ "tool": name, "label": label, "active": true }),
                 );
             }
-            let tool_resp = execute_tool(&name, &args, store, db, activities, days, &mut proposals);
+            let tool_resp = execute_tool(
+                &name,
+                &args,
+                store,
+                db,
+                activities,
+                days,
+                &mut proposals,
+                &mut calendar_proposals,
+            );
             if let Some(app_handle) = app {
                 let _ = app_handle.emit(
                     "coach:tool_status",
@@ -1012,6 +1090,7 @@ pub async fn run_gemini_coach_turn(
     Ok(CoachTurnResult {
         text: final_text,
         proposals: consolidated,
+        calendar_action_proposals: calendar_proposals,
         last_turn_prompt_tokens: last_prompt_tokens,
         last_turn_cached_tokens: last_cached_tokens,
     })
@@ -1639,6 +1718,130 @@ pub fn build_training_summary_tool_payload(
     })
 }
 
+pub fn propose_calendar_action_from_args(
+    args: &Value,
+    store: &SharedStore,
+) -> (Value, Option<CalendarActionProposal>) {
+    let raw_summary = args
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let Some(raw_ops) = args.get("operations").and_then(|v| v.as_array()) else {
+        return (
+            json!({ "error": "propose_calendar_action requires a non-empty operations array." }),
+            None,
+        );
+    };
+    if raw_ops.is_empty() {
+        return (
+            json!({ "error": "propose_calendar_action requires a non-empty operations array." }),
+            None,
+        );
+    }
+
+    let mut parsed_ops: Vec<CalendarActionOp> = Vec::new();
+    for raw in raw_ops {
+        let Some(action_raw) = raw.get("action").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let action = action_raw.trim().to_ascii_lowercase();
+        if !matches!(
+            action.as_str(),
+            "reschedule" | "edit" | "skip" | "add" | "remove"
+        ) {
+            continue;
+        }
+        let opt_str = |key: &str| -> Option<String> {
+            raw.get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let opt_f64_vec = |key: &str| -> Option<Vec<f64>> {
+            let val = raw.get(key)?;
+            if let Some(arr) = val.as_array() {
+                let nums: Vec<f64> = arr.iter().filter_map(|x| x.as_f64()).collect();
+                Some(nums)
+            } else {
+                val.as_f64().map(|n| vec![n])
+            }
+        };
+        let opt_str_vec = |key: &str| -> Option<Vec<String>> {
+            let arr = raw.get(key)?.as_array()?;
+            Some(
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            )
+        };
+        let session_type = opt_str("type")
+            .or_else(|| opt_str("session_type"))
+            .and_then(|t| RunTypology::from_str_lossy(&t));
+
+        parsed_ops.push(CalendarActionOp {
+            action,
+            session_id: opt_str("session_id"),
+            date: opt_str("date"),
+            new_date: opt_str("new_date"),
+            title: opt_str("title"),
+            session_type,
+            target_distance_km: opt_f64_vec("target_distance_km"),
+            target_duration_min: opt_f64_vec("target_duration_min"),
+            hr_cap_bpm: raw.get("hr_cap_bpm").and_then(|v| v.as_i64()).map(|v| v as i32),
+            shoe_constraints: opt_str_vec("shoe_constraints"),
+            notes: opt_str("notes"),
+            modality: opt_str("modality"),
+            purpose: opt_str("purpose"),
+            rpe_cap: raw.get("rpe_cap").and_then(|v| v.as_i64()).map(|v| v as i32),
+            skip_reason: opt_str("skip_reason"),
+        });
+    }
+
+    if parsed_ops.is_empty() {
+        return (
+            json!({ "error": "No valid operations parsed in propose_calendar_action." }),
+            None,
+        );
+    }
+
+    let current_plan = store.read_json::<PlanFile>("plan.json").ok().flatten();
+    let operation_summaries: Vec<String> = parsed_ops
+        .iter()
+        .map(|op| op.display_summary(current_plan.as_ref()))
+        .collect();
+    let resolved_summary = if raw_summary.is_empty() {
+        operation_summaries
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Update training calendar".to_string())
+    } else {
+        raw_summary.to_string()
+    };
+
+    let proposal = CalendarActionProposal {
+        id: uuid::Uuid::new_v4().to_string(),
+        summary: resolved_summary,
+        operation_summaries,
+        base_plan_revision: current_plan.as_ref().map(|p| p.revision),
+        operations: parsed_ops,
+        status: "pending".to_string(),
+        error_message: None,
+    };
+
+    let response = json!({
+        "status": "proposed",
+        "proposal_id": proposal.id,
+        "operation_count": proposal.operations.len(),
+    });
+    (response, Some(proposal))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_tool(
     name: &str,
     args: &Value,
@@ -1647,6 +1850,7 @@ fn execute_tool(
     activities: &[ActivityRecord],
     days: &[DayRecord],
     proposals: &mut Vec<CoachUpdateProposal>,
+    calendar_proposals: &mut Vec<CalendarActionProposal>,
 ) -> Value {
     match name {
         "propose_coach_update" => {
@@ -1835,6 +2039,13 @@ fn execute_tool(
             } else {
                 json!({ "error": format!("Could not update post_run_context for activity '{raw_id}'.") })
             }
+        }
+        "propose_calendar_action" => {
+            let (resp, maybe_prop) = propose_calendar_action_from_args(args, store);
+            if let Some(prop) = maybe_prop {
+                calendar_proposals.push(prop);
+            }
+            resp
         }
         _ => json!({ "status": "ok", "note": "Local summary returned", "count": activities.len() }),
     }
@@ -3306,7 +3517,7 @@ pub fn build_static_system_instruction(
         ));
     }
     sections.push(
-        "PROPOSAL CONSOLIDATION & GUARDRAIL INTAKE RULES:\n- Always consolidate all updates for a target file into ONE single propose_coach_update call containing the complete updated document or combined sections — never emit multiple separate propose_coach_update calls for the same file in a single turn.\n- Whenever proposing a COACH_PROFILE.md update, also populate `profile_thresholds` with all known quantitative parameters (vt1_bpm, vt2_bpm, vt1_pace_sec_per_km, vt2_pace_sec_per_km, lthr_bpm, max_hr_bpm, resting_hr_bpm, z2_range_bpm, z3_range_bpm, weight_kg, primary_distance, hr_first_governor, hard_pace_floor_sec_per_km) so Settings -> Athlete Profile stays synchronized automatically.\n- During initial profile setup, discuss and clarify `HR-First Governor` (`enforceEasyHRCeiling`), `Hard Pace Floor` (`minPaceSecPerKm`), easy HR ceiling, and minimum rest hours conversationally with the athlete.\n- If Objective target time is blank/nil, treat the goal as healthy completion without inventing a finish time or target pace."
+        "PROPOSAL CONSOLIDATION & GUARDRAIL INTAKE RULES:\n- Always consolidate all updates for a target file into ONE single propose_coach_update call containing the complete updated document or combined sections — never emit multiple separate propose_coach_update calls for the same file in a single turn.\n- Whenever proposing a COACH_PROFILE.md update, also populate `profile_thresholds` with all known quantitative parameters (vt1_bpm, vt2_bpm, vt1_pace_sec_per_km, vt2_pace_sec_per_km, lthr_bpm, max_hr_bpm, resting_hr_bpm, z2_range_bpm, z3_range_bpm, weight_kg, primary_distance, hr_first_governor, hard_pace_floor_sec_per_km) so Settings -> Athlete Profile stays synchronized automatically.\n- During initial profile setup, discuss and clarify `HR-First Governor` (`enforceEasyHRCeiling`), `Hard Pace Floor` (`minPaceSecPerKm`), easy HR ceiling, and minimum rest hours conversationally with the athlete.\n- If Objective target time is blank/nil, treat the goal as healthy completion without inventing a finish time or target pace.\n- Whenever you recommend moving, swapping, skipping, adding, or editing a scheduled workout in `plan.json`, or when the athlete asks to update the calendar (including 'Swap session' requests from Calendar), you MUST call `propose_calendar_action` in that same turn so the athlete receives a 1-click Apply card. Never leave a concrete schedule change as prose only."
             .to_string(),
     );
     if !profile_md.trim().is_empty() {
@@ -3601,9 +3812,10 @@ pub fn build_volatile_turn_context_with_fit_cache(
                     .map(|n| format!(" · notes: {n}"))
                     .unwrap_or_default();
                 format!(
-                    "- {} | {} [{}]{dist_txt}{dur_txt} · HR <= {} bpm{note_txt}",
+                    "- {} | {} [id={}] [{}]{dist_txt}{dur_txt} · HR <= {} bpm{note_txt}",
                     s.date,
                     s.resolved_title(),
+                    s.id,
                     s.session_type.as_str(),
                     s.hr_cap_bpm
                 )
@@ -6100,6 +6312,7 @@ mod tests {
         assert!(!volatile.contains("Retired Pair"));
 
         let mut proposals = Vec::new();
+        let mut cal_proposals = Vec::new();
         let tool_active = execute_tool(
             "get_gear_forensics",
             &json!({ "include_retired": false }),
@@ -6108,6 +6321,7 @@ mod tests {
             &[],
             &[],
             &mut proposals,
+            &mut cal_proposals,
         );
         assert_eq!(tool_active["shoes"].as_array().map(|a| a.len()), Some(1));
         assert_eq!(tool_active["shoes"][0]["name"], "Superblast 3");
@@ -6120,6 +6334,7 @@ mod tests {
             &[],
             &[],
             &mut proposals,
+            &mut cal_proposals,
         );
         assert_eq!(tool_all["shoes"].as_array().map(|a| a.len()), Some(3));
 

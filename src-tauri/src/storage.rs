@@ -294,6 +294,401 @@ impl SharedStore {
         Ok(plan)
     }
 
+    pub fn apply_calendar_action_proposal(
+        &self,
+        proposal: &CalendarActionProposal,
+        expected_revision: Option<i32>,
+        updated_by: &str,
+    ) -> Result<(PlanFile, bool), StorageError> {
+        if proposal.operations.is_empty() {
+            return Err(StorageError::InvalidInput(
+                "Calendar action proposal contains no operations.".to_string(),
+            ));
+        }
+
+        let mut plan = self
+            .read_json::<PlanFile>("plan.json")?
+            .ok_or_else(|| StorageError::InvalidInput("No active plan.json found.".to_string()))?;
+
+        if let Some(expected) = expected_revision {
+            if plan.revision != expected {
+                return Err(StorageError::RevisionMismatch {
+                    file: "plan.json".to_string(),
+                    expected,
+                    actual: plan.revision,
+                });
+            }
+        }
+
+        let validate_date = |raw: &str| -> Result<String, StorageError> {
+            let trimmed = raw.trim();
+            if trimmed.len() != 10 || NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").is_err() {
+                return Err(StorageError::InvalidInput(format!(
+                    "Invalid target date '{raw}' (expected YYYY-MM-DD)."
+                )));
+            }
+            Ok(trimmed.to_string())
+        };
+
+        let slugify = |raw: &str| -> String {
+            let mut slug = String::new();
+            let mut prev_dash = false;
+            for ch in raw.chars() {
+                if ch.is_ascii_alphanumeric() {
+                    slug.push(ch.to_ascii_lowercase());
+                    prev_dash = false;
+                } else if !prev_dash && !slug.is_empty() {
+                    slug.push('-');
+                    prev_dash = true;
+                }
+            }
+            let trimmed = slug.trim_matches('-').to_string();
+            if trimmed.is_empty() {
+                "session".to_string()
+            } else {
+                trimmed
+            }
+        };
+
+        let mut pending_outcomes: Vec<OutcomeEntry> = Vec::new();
+
+        for op in &proposal.operations {
+            match op.action.trim().to_ascii_lowercase().as_str() {
+                "reschedule" => {
+                    let sid = op
+                        .session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            StorageError::InvalidInput(
+                                "Reschedule operation requires session_id.".to_string(),
+                            )
+                        })?;
+                    let target_date = op
+                        .new_date
+                        .as_deref()
+                        .or(op.date.as_deref())
+                        .ok_or_else(|| {
+                            StorageError::InvalidInput(
+                                "Reschedule operation requires new_date.".to_string(),
+                            )
+                        })?;
+                    let valid_date = validate_date(target_date)?;
+                    let session = plan
+                        .sessions
+                        .iter_mut()
+                        .find(|s| s.id == sid)
+                        .ok_or_else(|| {
+                            StorageError::InvalidInput(format!(
+                                "Session '{sid}' not found in plan.json."
+                            ))
+                        })?;
+                    session.date = valid_date.clone();
+                    if valid_date < plan.covers.from {
+                        plan.covers.from = valid_date.clone();
+                    }
+                    if valid_date > plan.covers.to {
+                        plan.covers.to = valid_date;
+                    }
+                }
+                "edit" => {
+                    let sid = op
+                        .session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            StorageError::InvalidInput(
+                                "Edit operation requires session_id.".to_string(),
+                            )
+                        })?;
+                    let opt_new_date = match op.new_date.as_deref().or(op.date.as_deref()) {
+                        Some(raw) if !raw.trim().is_empty() => Some(validate_date(raw)?),
+                        _ => None,
+                    };
+                    let session = plan
+                        .sessions
+                        .iter_mut()
+                        .find(|s| s.id == sid)
+                        .ok_or_else(|| {
+                            StorageError::InvalidInput(format!(
+                                "Session '{sid}' not found in plan.json."
+                            ))
+                        })?;
+                    if let Some(ref raw_title) = op.title {
+                        let t = raw_title.trim();
+                        session.title = if t.is_empty() {
+                            None
+                        } else {
+                            Some(t.to_string())
+                        };
+                    }
+                    if let Some(st) = op.session_type.clone() {
+                        session.session_type = st;
+                    }
+                    if let Some(ref dist) = op.target_distance_km {
+                        session.target.distance_km = dist
+                            .iter()
+                            .copied()
+                            .filter(|v| v.is_finite())
+                            .map(|v| (v.max(0.0) * 10.0).round() / 10.0)
+                            .collect();
+                    }
+                    if let Some(ref dur) = op.target_duration_min {
+                        session.target.duration_min = dur
+                            .iter()
+                            .copied()
+                            .filter(|v| v.is_finite())
+                            .map(|v| v.max(0.0).round())
+                            .collect();
+                    }
+                    if let Some(hr) = op.hr_cap_bpm {
+                        session.hr_cap_bpm = hr.clamp(80, 220);
+                    }
+                    if let Some(ref shoes) = op.shoe_constraints {
+                        session.shoe_constraints = shoes.clone();
+                    }
+                    if let Some(ref raw_notes) = op.notes {
+                        let n = raw_notes.trim();
+                        session.notes = if n.is_empty() {
+                            None
+                        } else {
+                            Some(n.to_string())
+                        };
+                    }
+                    if let Some(ref mod_str) = op.modality {
+                        let m = mod_str.trim();
+                        session.modality = if m.is_empty() {
+                            None
+                        } else {
+                            Some(m.to_string())
+                        };
+                    }
+                    if let Some(ref purp) = op.purpose {
+                        let p = purp.trim();
+                        session.purpose = if p.is_empty() {
+                            None
+                        } else {
+                            Some(p.to_string())
+                        };
+                    }
+                    if let Some(rpe) = op.rpe_cap {
+                        session.rpe_cap = Some(rpe.clamp(1, 10));
+                    }
+                    if let Some(valid_date) = opt_new_date {
+                        session.date = valid_date.clone();
+                        if valid_date < plan.covers.from {
+                            plan.covers.from = valid_date.clone();
+                        }
+                        if valid_date > plan.covers.to {
+                            plan.covers.to = valid_date;
+                        }
+                    }
+                }
+                "skip" => {
+                    let sid = op
+                        .session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            StorageError::InvalidInput(
+                                "Skip operation requires session_id.".to_string(),
+                            )
+                        })?;
+                    let matched_date = plan
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == sid)
+                        .map(|s| s.date.clone());
+                    let date = match matched_date {
+                        Some(d) => d,
+                        None => {
+                            let raw_d = op.date.as_deref().ok_or_else(|| {
+                                StorageError::InvalidInput(
+                                    "Skip operation requires a valid session or date.".to_string(),
+                                )
+                            })?;
+                            validate_date(raw_d)?
+                        }
+                    };
+                    let reason = op
+                        .skip_reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    pending_outcomes.push(OutcomeEntry {
+                        session_id: sid.to_string(),
+                        date,
+                        outcome: "skipped".to_string(),
+                        reason,
+                        health_inputs: None,
+                        prescription_ref: None,
+                    });
+                }
+                "add" => {
+                    let raw_date = op.date.as_deref().or(op.new_date.as_deref()).ok_or_else(|| {
+                        StorageError::InvalidInput("Add operation requires date.".to_string())
+                    })?;
+                    let valid_date = validate_date(raw_date)?;
+                    let session_type = op
+                        .session_type
+                        .clone()
+                        .unwrap_or(RunTypology::EasyAerobic);
+                    let title = op
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let slug_src = title
+                        .as_deref()
+                        .unwrap_or_else(|| session_type.display_name());
+                    let base_id = format!("{valid_date}-{}", slugify(slug_src));
+                    let mut new_id = base_id.clone();
+                    let mut suffix = 2usize;
+                    while plan.sessions.iter().any(|s| s.id == new_id) {
+                        new_id = format!("{base_id}-{suffix}");
+                        suffix += 1;
+                    }
+                    let distance_km = op
+                        .target_distance_km
+                        .as_ref()
+                        .map(|v| {
+                            v.iter()
+                                .copied()
+                                .filter(|x| x.is_finite())
+                                .map(|x| (x.max(0.0) * 10.0).round() / 10.0)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let duration_min = op
+                        .target_duration_min
+                        .as_ref()
+                        .map(|v| {
+                            v.iter()
+                                .copied()
+                                .filter(|x| x.is_finite())
+                                .map(|x| x.max(0.0).round())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let hr_cap_bpm = op.hr_cap_bpm.unwrap_or(140).clamp(80, 220);
+                    let notes = op
+                        .notes
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let modality = op
+                        .modality
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let purpose = op
+                        .purpose
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    plan.sessions.push(PlanSession {
+                        id: new_id,
+                        date: valid_date.clone(),
+                        session_type,
+                        target: PlanTargetRange {
+                            duration_min,
+                            distance_km,
+                        },
+                        hr_cap_bpm,
+                        shoe_constraints: op.shoe_constraints.clone().unwrap_or_default(),
+                        alternatives: Vec::new(),
+                        modality,
+                        purpose,
+                        rpe_cap: op.rpe_cap.map(|r| r.clamp(1, 10)),
+                        title,
+                        notes,
+                    });
+                    if valid_date < plan.covers.from {
+                        plan.covers.from = valid_date.clone();
+                    }
+                    if valid_date > plan.covers.to {
+                        plan.covers.to = valid_date;
+                    }
+                }
+                "remove" => {
+                    let sid = op
+                        .session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            StorageError::InvalidInput(
+                                "Remove operation requires session_id.".to_string(),
+                            )
+                        })?;
+                    let before = plan.sessions.len();
+                    plan.sessions.retain(|s| s.id != sid);
+                    if plan.sessions.len() == before {
+                        return Err(StorageError::InvalidInput(format!(
+                            "Session '{sid}' not found in plan.json."
+                        )));
+                    }
+                }
+                other => {
+                    return Err(StorageError::InvalidInput(format!(
+                        "Unsupported calendar action '{other}'."
+                    )));
+                }
+            }
+        }
+
+        plan.sessions
+            .sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.id.cmp(&b.id)));
+        let now_iso = chrono::Utc::now().to_rfc3339();
+        plan.revision += 1;
+        plan.updated_at = now_iso.clone();
+        plan.updated_by = updated_by.to_string();
+
+        let target = self.root_dir.join("plan.json");
+        self.copy_to_backups_if_exists(&target)?;
+        self.write_json_atomic("plan.json", &plan)?;
+
+        let outcomes_updated = !pending_outcomes.is_empty();
+        if outcomes_updated {
+            let mut outcomes = self
+                .read_json::<OutcomesFile>("outcomes.json")?
+                .unwrap_or_else(|| OutcomesFile {
+                    version: 1,
+                    revision: 0,
+                    updated_at: now_iso.clone(),
+                    updated_by: updated_by.to_string(),
+                    entries: Vec::new(),
+                });
+            for entry in pending_outcomes {
+                if let Some(existing) = outcomes
+                    .entries
+                    .iter_mut()
+                    .find(|e| e.session_id == entry.session_id && e.date == entry.date)
+                {
+                    *existing = entry;
+                } else {
+                    outcomes.entries.push(entry);
+                }
+            }
+            outcomes.revision += 1;
+            outcomes.updated_at = now_iso;
+            outcomes.updated_by = updated_by.to_string();
+            let outcomes_path = self.root_dir.join("outcomes.json");
+            self.copy_to_backups_if_exists(&outcomes_path)?;
+            self.write_json_atomic("outcomes.json", &outcomes)?;
+        }
+
+        Ok((plan, outcomes_updated))
+    }
+
     pub fn load_athlete_config(&self) -> Result<Option<AthleteConfig>, StorageError> {
         self.read_json("athlete_config.json")
     }
@@ -1235,11 +1630,16 @@ impl Database {
                 anchor_id TEXT,
                 is_stage3_audit INTEGER NOT NULL DEFAULT 0,
                 proposals_json TEXT,
+                calendar_action_proposals_json TEXT,
                 created_at TEXT NOT NULL
             );",
         )?;
         let conn = self.conn.lock().unwrap();
         let _ = conn.execute("ALTER TABLE chat_messages ADD COLUMN display_text TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE chat_messages ADD COLUMN calendar_action_proposals_json TEXT",
+            [],
+        );
         // Backwards-compatible column additions on existing databases
         let _ = conn.execute("ALTER TABLE activities ADD COLUMN is_hyrox INTEGER", []);
         let _ = conn.execute("ALTER TABLE activities ADD COLUMN post_run_context_json TEXT", []);
@@ -1377,9 +1777,14 @@ impl Database {
             } else {
                 Some(serde_json::to_string(&msg.proposals)?)
             };
+            let calendar_proposals_json = if msg.calendar_action_proposals.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&msg.calendar_action_proposals)?)
+            };
             tx.execute(
-                "INSERT INTO chat_messages (role, text, display_text, hidden_in_ui, stage_label, anchor_id, is_stage3_audit, proposals_json, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO chat_messages (role, text, display_text, hidden_in_ui, stage_label, anchor_id, is_stage3_audit, proposals_json, calendar_action_proposals_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     msg.role,
                     msg.text,
@@ -1389,6 +1794,7 @@ impl Database {
                     msg.anchor_id,
                     if msg.is_stage3_audit { 1 } else { 0 },
                     proposals_json,
+                    calendar_proposals_json,
                     now,
                 ],
             )?;
@@ -1400,7 +1806,7 @@ impl Database {
     pub fn list_chat_messages(&self) -> Result<Vec<StoredChatMessage>, StorageError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT role, text, display_text, hidden_in_ui, stage_label, anchor_id, is_stage3_audit, proposals_json
+            "SELECT role, text, display_text, hidden_in_ui, stage_label, anchor_id, is_stage3_audit, proposals_json, calendar_action_proposals_json
              FROM chat_messages
              ORDER BY id ASC",
         )?;
@@ -1411,6 +1817,10 @@ impl Database {
             let proposals = proposals_str
                 .and_then(|s| serde_json::from_str::<Vec<CoachUpdateProposal>>(&s).ok())
                 .unwrap_or_default();
+            let cal_proposals_str: Option<String> = r.get(8)?;
+            let calendar_action_proposals = cal_proposals_str
+                .and_then(|s| serde_json::from_str::<Vec<CalendarActionProposal>>(&s).ok())
+                .unwrap_or_default();
             Ok(StoredChatMessage {
                 role: r.get(0)?,
                 text: r.get(1)?,
@@ -1420,6 +1830,7 @@ impl Database {
                 anchor_id: r.get(5)?,
                 is_stage3_audit: stage3_int != 0,
                 proposals,
+                calendar_action_proposals,
             })
         })?;
         let mut out = Vec::new();
@@ -1427,6 +1838,40 @@ impl Database {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    pub fn dismiss_calendar_action_proposal(&self, proposal_id: &str) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, calendar_action_proposals_json
+                 FROM chat_messages
+                 WHERE calendar_action_proposals_json IS NOT NULL",
+            )?;
+            let mapped = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            mapped.filter_map(Result::ok).collect()
+        };
+        for (row_id, raw_json) in rows {
+            if let Ok(mut list) = serde_json::from_str::<Vec<CalendarActionProposal>>(&raw_json) {
+                let mut changed = false;
+                for item in &mut list {
+                    if item.id == proposal_id {
+                        item.status = "dismissed".to_string();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let updated_json = serde_json::to_string(&list)?;
+                    tx.execute(
+                        "UPDATE chat_messages SET calendar_action_proposals_json = ?1 WHERE id = ?2",
+                        params![updated_json, row_id],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn clear_chat_messages(&self) -> Result<(), StorageError> {
@@ -1507,6 +1952,64 @@ impl Database {
             }
         }
         Ok(())
+    }
+
+    pub fn get_morning_notification_config(
+        &self,
+    ) -> Result<crate::scheduler::MorningNotificationConfig, StorageError> {
+        let enabled = match self
+            .get_setting(crate::scheduler::MORNING_NOTIFICATION_ENABLED_KEY)?
+            .as_deref()
+        {
+            Some("false") => false,
+            _ => true,
+        };
+        let time_hhmm = match self.get_setting(crate::scheduler::MORNING_NOTIFICATION_TIME_KEY)? {
+            Some(raw) if crate::scheduler::parse_hhmm(&raw).is_some() => {
+                let (h, m) = crate::scheduler::parse_hhmm(&raw).unwrap();
+                format!("{h:02}:{m:02}")
+            }
+            _ => crate::scheduler::DEFAULT_MORNING_NOTIFICATION_TIME.to_string(),
+        };
+        let last_sent_date =
+            self.get_setting(crate::scheduler::MORNING_NOTIFICATION_LAST_SENT_DATE_KEY)?;
+        Ok(crate::scheduler::MorningNotificationConfig {
+            enabled,
+            time_hhmm,
+            last_sent_date,
+        })
+    }
+
+    pub fn save_morning_notification_config(
+        &self,
+        enabled: bool,
+        time_hhmm: &str,
+    ) -> Result<crate::scheduler::MorningNotificationConfig, StorageError> {
+        let (h, m) = crate::scheduler::parse_hhmm(time_hhmm).ok_or_else(|| {
+            StorageError::InvalidInput(format!(
+                "Invalid notification time '{time_hhmm}' (expected HH:mm 24h)."
+            ))
+        })?;
+        let canonical = format!("{h:02}:{m:02}");
+        self.set_setting(
+            crate::scheduler::MORNING_NOTIFICATION_ENABLED_KEY,
+            Some(if enabled { "true" } else { "false" }),
+        )?;
+        self.set_setting(
+            crate::scheduler::MORNING_NOTIFICATION_TIME_KEY,
+            Some(&canonical),
+        )?;
+        self.get_morning_notification_config()
+    }
+
+    pub fn set_morning_notification_last_sent_date(
+        &self,
+        date: Option<&str>,
+    ) -> Result<(), StorageError> {
+        self.set_setting(
+            crate::scheduler::MORNING_NOTIFICATION_LAST_SENT_DATE_KEY,
+            date,
+        )
     }
 
     pub fn load_model_settings(&self) -> Result<ModelSettings, StorageError> {

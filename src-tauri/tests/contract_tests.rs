@@ -7,12 +7,14 @@ use splits_win_lib::coach::{
     build_readiness_and_plan_tool_payload, build_static_system_instruction,
     build_volatile_turn_context, build_wellness_history_tool_payload, compact_history_markdown,
     compute_activity_compliance, fetch_1hz_window_from_track, format_user_profile_context,
-    hydrate_profile_from_proposal_with_weight_guard, parse_usage_metadata, replacing_section,
+    gemini_tool_declarations, hydrate_profile_from_proposal_with_weight_guard,
+    parse_usage_metadata, propose_calendar_action_from_args, replacing_section,
     slice_fit_track_by_km, starter_coach_profile_markdown, starter_plan_file,
     starter_training_plan_markdown, without_dashes, CoachPacketBuilder,
     build_activity_take_facts, build_take_system_instruction, contemporaneous_activity_peers,
     is_historical_activity,
 };
+use splits_win_lib::storage::StorageError;
 use splits_win_lib::reconcile_scale_weights_and_config;
 use splits_win_lib::forensic_extractor::extract_forensic_telemetry;
 use splits_win_lib::garmin::{
@@ -24,7 +26,9 @@ use splits_win_lib::models::*;
 use splits_win_lib::readiness::{ReadinessEngine, ReadinessInput};
 use splits_win_lib::rollover_plan_if_expired;
 use splits_win_lib::scheduler::{
-    is_within_catch_up_window, should_catch_up_briefing, should_send_morning_notification,
+    format_morning_notification, is_within_catch_up_window, parse_hhmm,
+    should_catch_up_briefing, should_dispatch_for_sleep_state, should_evaluate_morning_window,
+    should_send_morning_notification, MorningNotificationConfig,
 };
 use splits_win_lib::storage::{CredentialStore, Database, SharedStore};
 
@@ -6711,6 +6715,7 @@ fn test_sport_specific_coach_context_and_chat_display_text() {
             anchor_id: None,
             is_stage3_audit: false,
             proposals: Vec::new(),
+            calendar_action_proposals: Vec::new(),
         },
         StoredChatMessage {
             role: "assistant".to_string(),
@@ -6721,6 +6726,7 @@ fn test_sport_specific_coach_context_and_chat_display_text() {
             anchor_id: None,
             is_stage3_audit: false,
             proposals: Vec::new(),
+            calendar_action_proposals: Vec::new(),
         },
     ];
     db.replace_chat_messages(&chat).unwrap();
@@ -7493,6 +7499,602 @@ fn v0_3_0_c_calendar_reschedule_edit_atomic_and_prompt_cache_safe() {
     assert_eq!(static_before, static_after);
     assert!(!static_after.contains("=== ACTIVE PLAN SCHEDULE (plan.json) ==="));
     assert!(volatile_after.contains("2026-12-12 | Threshold Tempo"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_propose_calendar_action_declaration_and_dispatch() {
+    let decls = gemini_tool_declarations();
+    let arr = decls.as_array().expect("tool declarations array");
+    let decl = arr
+        .iter()
+        .find(|v| v.get("name").and_then(|n| n.as_str()) == Some("propose_calendar_action"));
+    assert!(decl.is_some(), "propose_calendar_action tool declaration missing");
+
+    let dir = std::env::temp_dir().join(format!("splits_cal_dispatch_{}", uuid::Uuid::new_v4()));
+    let store = SharedStore::new(Some(dir.clone())).unwrap();
+    let today_nd = chrono::Local::now().date_naive();
+    let today = today_nd.format("%Y-%m-%d").to_string();
+    let tomorrow = (today_nd + Duration::days(1)).format("%Y-%m-%d").to_string();
+
+    let plan = PlanFile {
+        version: 1,
+        revision: 1,
+        updated_at: "2026-12-04T09:00:00+01:00".to_string(),
+        updated_by: "splits-coach".to_string(),
+        covers: PlanDateRange {
+            from: today.clone(),
+            to: tomorrow.clone(),
+        },
+        status: PlanStatus::Valid,
+        envelope: PlanEnvelope {
+            max_weekly_km: 18.0,
+            max_single_run_km: 6.0,
+            mesocycle_phase: "base".to_string(),
+            min_hours_between_runs: 48.0,
+            walk_hr_cap_bpm: Some(133),
+        },
+        sessions: vec![PlanSession {
+            id: format!("{today}-reentry"),
+            date: today.clone(),
+            session_type: RunTypology::RunWalkReentry,
+            target: PlanTargetRange {
+                duration_min: vec![30.0],
+                distance_km: vec![4.0],
+            },
+            hr_cap_bpm: 133,
+            shoe_constraints: vec!["Superblast 3".to_string()],
+            alternatives: vec![],
+            modality: None,
+            purpose: None,
+            rpe_cap: None,
+            title: Some("Run-Walk Re-entry".to_string()),
+            notes: None,
+        }],
+    };
+    store.write_json_atomic("plan.json", &plan).unwrap();
+
+    let args = serde_json::json!({
+        "summary": "Skip today's run due to calf cramp and reschedule to tomorrow.",
+        "operations": [
+            {
+                "action": "skip",
+                "session_id": format!("{today}-reentry"),
+                "date": today,
+                "skip_reason": "Post-swim calf cramp"
+            },
+            {
+                "action": "reschedule",
+                "session_id": format!("{today}-reentry"),
+                "new_date": tomorrow
+            }
+        ]
+    });
+
+    let (resp, maybe_prop) = propose_calendar_action_from_args(&args, &store);
+    let prop = maybe_prop.expect("proposal should be created");
+    assert_eq!(prop.status, "pending");
+    assert_eq!(prop.base_plan_revision, Some(1));
+    assert_eq!(prop.operations.len(), 2);
+    assert_eq!(prop.operation_summaries.len(), 2);
+    assert!(prop.operation_summaries[0].contains("Skip:"));
+    assert!(prop.operation_summaries[0].contains("Post-swim calf cramp"));
+    assert!(prop.operation_summaries[1].contains(&format!("Move: Run-Walk Re-entry ({today} → {tomorrow})")));
+
+    assert_eq!(resp["status"].as_str(), Some("proposed"));
+    assert_eq!(resp["proposal_id"].as_str(), Some(prop.id.as_str()));
+    assert_eq!(resp["operation_count"].as_i64(), Some(2));
+
+    // Must not mutate disk files during tool dispatch
+    let disk_plan = store.read_json::<PlanFile>("plan.json").unwrap().unwrap();
+    assert_eq!(disk_plan.revision, 1);
+    assert!(store.read_json::<OutcomesFile>("outcomes.json").unwrap().is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_apply_calendar_action_proposal_atomic_batch_and_revision_guard() {
+    let dir = std::env::temp_dir().join(format!("splits_cal_apply_{}", uuid::Uuid::new_v4()));
+    let store = SharedStore::new(Some(dir.clone())).unwrap();
+    let today_nd = chrono::Local::now().date_naive();
+    let day0 = today_nd.format("%Y-%m-%d").to_string();
+    let day1 = (today_nd + Duration::days(1)).format("%Y-%m-%d").to_string();
+    let day3 = (today_nd + Duration::days(3)).format("%Y-%m-%d").to_string();
+    let day10 = (today_nd + Duration::days(10)).format("%Y-%m-%d").to_string();
+
+    let plan = PlanFile {
+        version: 1,
+        revision: 1,
+        updated_at: "2026-12-04T09:00:00+01:00".to_string(),
+        updated_by: "splits-coach".to_string(),
+        covers: PlanDateRange {
+            from: day0.clone(),
+            to: day3.clone(),
+        },
+        status: PlanStatus::Valid,
+        envelope: PlanEnvelope {
+            max_weekly_km: 20.0,
+            max_single_run_km: 8.0,
+            mesocycle_phase: "base".to_string(),
+            min_hours_between_runs: 48.0,
+            walk_hr_cap_bpm: Some(133),
+        },
+        sessions: vec![
+            PlanSession {
+                id: "sess-skip".to_string(),
+                date: day0.clone(),
+                session_type: RunTypology::RunWalkReentry,
+                target: PlanTargetRange {
+                    duration_min: vec![25.0],
+                    distance_km: vec![3.5],
+                },
+                hr_cap_bpm: 133,
+                shoe_constraints: vec!["Superblast 3".to_string()],
+                alternatives: vec![],
+                modality: None,
+                purpose: None,
+                rpe_cap: None,
+                title: Some("Morning Run-Walk".to_string()),
+                notes: None,
+            },
+            PlanSession {
+                id: "sess-move".to_string(),
+                date: day1.clone(),
+                session_type: RunTypology::EasyAerobic,
+                target: PlanTargetRange {
+                    duration_min: vec![35.0],
+                    distance_km: vec![5.0],
+                },
+                hr_cap_bpm: 138,
+                shoe_constraints: vec!["Superblast 3".to_string()],
+                alternatives: vec![],
+                modality: None,
+                purpose: None,
+                rpe_cap: None,
+                title: Some("Easy Z2 Run".to_string()),
+                notes: None,
+            },
+            PlanSession {
+                id: "sess-edit".to_string(),
+                date: day3.clone(),
+                session_type: RunTypology::Strength,
+                target: PlanTargetRange {
+                    duration_min: vec![40.0],
+                    distance_km: vec![],
+                },
+                hr_cap_bpm: 145,
+                shoe_constraints: vec![],
+                alternatives: vec![],
+                modality: None,
+                purpose: None,
+                rpe_cap: None,
+                title: Some("Core & Stability".to_string()),
+                notes: None,
+            },
+        ],
+    };
+    store.write_json_atomic("plan.json", &plan).unwrap();
+
+    let proposal = CalendarActionProposal {
+        id: "prop-batch-1".to_string(),
+        summary: "Skip today, reschedule easy run, edit strength, add mobility.".to_string(),
+        operations: vec![
+            CalendarActionOp {
+                action: "skip".to_string(),
+                session_id: Some("sess-skip".to_string()),
+                date: Some(day0.clone()),
+                skip_reason: Some("Post-swim calf cramp".to_string()),
+                ..Default::default()
+            },
+            CalendarActionOp {
+                action: "reschedule".to_string(),
+                session_id: Some("sess-move".to_string()),
+                new_date: Some(day10.clone()),
+                ..Default::default()
+            },
+            CalendarActionOp {
+                action: "edit".to_string(),
+                session_id: Some("sess-edit".to_string()),
+                target_duration_min: Some(vec![30.0]),
+                hr_cap_bpm: Some(135),
+                notes: Some("Keep RPE <= 6".to_string()),
+                ..Default::default()
+            },
+            CalendarActionOp {
+                action: "add".to_string(),
+                date: Some(day1.clone()),
+                title: Some("Hip & Calf Mobility".to_string()),
+                session_type: Some(RunTypology::MobilityRecovery),
+                target_duration_min: Some(vec![20.0]),
+                hr_cap_bpm: Some(115),
+                ..Default::default()
+            },
+        ],
+        base_plan_revision: Some(1),
+        status: "pending".to_string(),
+        error_message: None,
+        operation_summaries: vec![],
+    };
+
+    // 1. Stale expected_revision must fail without mutating plan.json or creating outcomes.json
+    let stale_err = store
+        .apply_calendar_action_proposal(&proposal, Some(0), "splits-coach")
+        .unwrap_err();
+    assert!(matches!(
+        stale_err,
+        StorageError::RevisionMismatch {
+            expected: 0,
+            actual: 1,
+            ..
+        }
+    ));
+    assert_eq!(store.read_json::<PlanFile>("plan.json").unwrap().unwrap().revision, 1);
+    assert!(store.read_json::<OutcomesFile>("outcomes.json").unwrap().is_none());
+
+    // 2. Apply valid batch
+    let (saved_plan, outcomes_updated) = store
+        .apply_calendar_action_proposal(&proposal, Some(1), "splits-coach")
+        .unwrap();
+    assert!(outcomes_updated);
+    assert_eq!(saved_plan.revision, 2);
+    assert_eq!(saved_plan.updated_by, "splits-coach");
+    assert_eq!(saved_plan.covers.to, day10);
+    assert_eq!(saved_plan.sessions.len(), 4);
+
+    let moved = saved_plan.sessions.iter().find(|s| s.id == "sess-move").unwrap();
+    assert_eq!(moved.date, day10);
+
+    let edited = saved_plan.sessions.iter().find(|s| s.id == "sess-edit").unwrap();
+    assert_eq!(edited.target.duration_min, vec![30.0]);
+    assert_eq!(edited.hr_cap_bpm, 135);
+    assert_eq!(edited.notes.as_deref(), Some("Keep RPE <= 6"));
+
+    let added = saved_plan
+        .sessions
+        .iter()
+        .find(|s| s.date == day1 && s.session_type == RunTypology::MobilityRecovery)
+        .unwrap();
+    assert_eq!(added.id, format!("{day1}-hip-calf-mobility"));
+
+    let outcomes = store.read_json::<OutcomesFile>("outcomes.json").unwrap().unwrap();
+    assert_eq!(outcomes.revision, 1);
+    assert_eq!(outcomes.entries.len(), 1);
+    assert_eq!(outcomes.entries[0].session_id, "sess-skip");
+    assert_eq!(outcomes.entries[0].outcome, "skipped");
+    assert_eq!(
+        outcomes.entries[0].reason.as_deref(),
+        Some("Post-swim calf cramp")
+    );
+
+    assert!(std::fs::read_dir(dir.join(".backups")).unwrap().next().is_some());
+    assert!(std::fs::read_dir(dir.join("history")).unwrap().next().is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_static_system_instruction_byte_stable_with_calendar_directive() {
+    let dir = std::env::temp_dir().join(format!("splits_cal_cache_{}", uuid::Uuid::new_v4()));
+    let store = SharedStore::new(Some(dir.clone())).unwrap();
+    let cfg = AthleteConfig::default();
+    let today_nd = chrono::Local::now().date_naive();
+    let today = today_nd.format("%Y-%m-%d").to_string();
+    let tomorrow = (today_nd + Duration::days(1)).format("%Y-%m-%d").to_string();
+
+    let plan = PlanFile {
+        version: 1,
+        revision: 1,
+        updated_at: "2026-12-04T09:00:00+01:00".to_string(),
+        updated_by: "splits-coach".to_string(),
+        covers: PlanDateRange {
+            from: today.clone(),
+            to: tomorrow.clone(),
+        },
+        status: PlanStatus::Valid,
+        envelope: PlanEnvelope {
+            max_weekly_km: 15.0,
+            max_single_run_km: 5.0,
+            mesocycle_phase: "base".to_string(),
+            min_hours_between_runs: 48.0,
+            walk_hr_cap_bpm: Some(138),
+        },
+        sessions: vec![PlanSession {
+            id: format!("{today}-easy"),
+            date: today.clone(),
+            session_type: RunTypology::EasyAerobic,
+            target: PlanTargetRange {
+                duration_min: vec![30.0],
+                distance_km: vec![4.5],
+            },
+            hr_cap_bpm: 138,
+            shoe_constraints: vec![],
+            alternatives: vec![],
+            modality: None,
+            purpose: None,
+            rpe_cap: None,
+            title: Some("Easy Run".to_string()),
+            notes: None,
+        }],
+    };
+    store.write_json_atomic("plan.json", &plan).unwrap();
+
+    let static_turn1 = build_static_system_instruction(&store, &cfg, None);
+    assert!(static_turn1.contains("propose_calendar_action"));
+    assert!(!static_turn1.contains(&format!("{today}-easy")));
+
+    let prop = CalendarActionProposal {
+        id: "prop-move".to_string(),
+        summary: "Move Easy Run".to_string(),
+        operations: vec![CalendarActionOp {
+            action: "reschedule".to_string(),
+            session_id: Some(format!("{today}-easy")),
+            new_date: Some(tomorrow.clone()),
+            ..Default::default()
+        }],
+        base_plan_revision: Some(1),
+        status: "pending".to_string(),
+        error_message: None,
+        operation_summaries: vec![],
+    };
+    let _ = store
+        .apply_calendar_action_proposal(&prop, Some(1), "splits-coach")
+        .unwrap();
+
+    let static_turn2 = build_static_system_instruction(&store, &cfg, None);
+    assert_eq!(static_turn1, static_turn2);
+
+    let volatile_turn2 = build_volatile_turn_context(
+        &store,
+        &cfg,
+        &[],
+        &[],
+        &[],
+        None,
+        None,
+        false,
+        Utc::now(),
+    );
+    assert!(volatile_turn2.contains(&format!("[id={today}-easy]")));
+    assert!(volatile_turn2.contains(&tomorrow));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn make_test_readiness_state(
+    decision: &str,
+    run_permitted: bool,
+    hard_blocks: Vec<&str>,
+    distance_km: f64,
+    duration_mins: i32,
+    shoe_platform: &str,
+    hr_ceiling_bpm: i32,
+) -> ReadinessState {
+    ReadinessState {
+        version: 1,
+        updated_at: "2026-04-06T07:00:00Z".to_string(),
+        updated_by: "test".to_string(),
+        date: "2026-04-06".to_string(),
+        gatekeeper: ReadinessGatekeeper {
+            run_permitted,
+            hard_blocks: hard_blocks.into_iter().map(str::to_string).collect(),
+            caution_flags: vec![],
+            hours_since_last_run: 36.0,
+            rolling_7d_km: 12.0,
+            rolling_7d_runs: 2,
+            remaining_weekly_budget_km: 8.0,
+            effective_today_max_km: 6.0,
+            rolling_7d_xt_mins: None,
+            rolling_7d_systemic_load: None,
+            hours_since_last_heavy_xt: None,
+        },
+        plan_context: ReadinessPlanContext {
+            source: "shared_plan_json".to_string(),
+            revision: 1,
+            mesocycle_phase: "build".to_string(),
+            walk_hr_cap_bpm: 110,
+            today_planned_session: None,
+        },
+        shoe_eligibility: ReadinessShoeEligibility {
+            source: None,
+            revision: None,
+            eligible_run_shoes: vec![shoe_platform.to_string()],
+            gated_shoes: vec![],
+            blocked_shoes: vec![],
+            non_run_footwear: vec![],
+            plan_shoe_constraints: vec![],
+        },
+        telemetry_provenance: TelemetryProvenance {
+            source: "garmin".to_string(),
+            date: "2026-04-06".to_string(),
+            rhr_baseline_bpm: Some(50),
+            rhr_baseline_source: Some("garmin".to_string()),
+        },
+        prescription_summary: PrescriptionSummary {
+            decision: decision.to_string(),
+            distance_km,
+            duration_mins,
+            shoe_platform: shoe_platform.to_string(),
+            hr_ceiling_bpm,
+        },
+    }
+}
+
+fn make_test_target(
+    decision: &str,
+    prescribed_title: Option<&str>,
+    distance_km: Option<f64>,
+    duration_mins: Option<i32>,
+    hr_ceiling_bpm: Option<i32>,
+    shoe_platform: Option<&str>,
+) -> AuthoritativeTarget {
+    AuthoritativeTarget {
+        generated_at: Some("2026-04-06T07:00:00Z".to_string()),
+        evaluation_date: Some("2026-04-06".to_string()),
+        day_of_week: Some("Monday".to_string()),
+        overall_readiness_summary: None,
+        deterministic_metrics: None,
+        prescription: Some(Prescription {
+            status_badge: None,
+            decision: Some(decision.to_string()),
+            prescribed_title: prescribed_title.map(str::to_string),
+            distance_km,
+            duration_mins,
+            shoe_platform: shoe_platform.map(str::to_string),
+            hr_ceiling_bpm,
+            cadence_target_spm: None,
+            execution_structure: None,
+            autonomic_and_load_audit: None,
+            biomechanical_guardrails_checklist: None,
+        }),
+        fitbit_observation: None,
+    }
+}
+
+#[test]
+fn morning_notification_window_boundaries() {
+    assert_eq!(parse_hhmm("08:00"), Some((8, 0)));
+    assert_eq!(parse_hhmm("23:59"), Some((23, 59)));
+    assert_eq!(parse_hhmm("24:00"), None);
+    assert_eq!(parse_hhmm("08:60"), None);
+    assert_eq!(parse_hhmm("8:00"), None);
+
+    let today = "2026-04-06";
+    // Before HH:mm
+    assert!(!should_evaluate_morning_window(7, 59, "08:00", None, today));
+    // Exactly at HH:mm
+    assert!(should_evaluate_morning_window(8, 0, "08:00", None, today));
+    // After HH:mm within window
+    assert!(should_evaluate_morning_window(11, 30, "08:00", None, today));
+    // Already sent today
+    assert!(!should_evaluate_morning_window(
+        8,
+        15,
+        "08:00",
+        Some(today),
+        today
+    ));
+    // Sent yesterday -> allowed today
+    assert!(should_evaluate_morning_window(
+        8,
+        15,
+        "08:00",
+        Some("2026-04-05"),
+        today
+    ));
+    // Catch-up cutoff at 18:00
+    assert!(should_evaluate_morning_window(17, 59, "08:00", None, today));
+    assert!(!should_evaluate_morning_window(18, 0, "08:00", None, today));
+    // Invalid target time
+    assert!(!should_evaluate_morning_window(9, 0, "25:99", None, today));
+}
+
+#[test]
+fn morning_notification_sleep_state_dispatch() {
+    assert!(should_dispatch_for_sleep_state(true, 8));
+    assert!(!should_dispatch_for_sleep_state(false, 8));
+    assert!(!should_dispatch_for_sleep_state(false, 11));
+    assert!(should_dispatch_for_sleep_state(false, 12));
+}
+
+#[test]
+fn morning_notification_formatting_all_verdicts() {
+    let run_state = make_test_readiness_state("RUN", true, vec![], 6.0, 38, "Novablast 5", 142);
+    let run_target = make_test_target(
+        "RUN",
+        Some("Aerobic Base Run"),
+        Some(6.0),
+        Some(38),
+        Some(142),
+        Some("Novablast 5"),
+    );
+    let (title, body) = format_morning_notification(&run_state, Some(&run_target), true);
+    assert_eq!(title, "🟢 RUN · Aerobic Base Run");
+    assert_eq!(body, "6.0 km · HR ≤ 142 bpm · Novablast 5");
+
+    let adapted_state =
+        make_test_readiness_state("ADAPTED_RUN", true, vec![], 4.5, 30, "Superblast 2", 135);
+    let adapted_target = make_test_target(
+        "ADAPTED_RUN",
+        Some("Adapted Easy Aerobic"),
+        Some(4.5),
+        Some(30),
+        Some(135),
+        Some("Superblast 2"),
+    );
+    let (title, body) = format_morning_notification(&adapted_state, Some(&adapted_target), false);
+    assert_eq!(title, "🟡 ADAPTED · Adapted Easy Aerobic");
+    assert_eq!(body, "4.5 km · HR ≤ 135 bpm · Superblast 2 · (sleep pending)");
+
+    let xt_state = make_test_readiness_state(
+        "CROSS_TRAIN",
+        false,
+        vec!["Impact spacing"],
+        0.0,
+        40,
+        "Cross-Training (Bike)",
+        125,
+    );
+    let xt_target = make_test_target(
+        "CROSS_TRAIN",
+        Some("Bike (Low-Impact Substitution)"),
+        Some(0.0),
+        Some(40),
+        Some(125),
+        Some("Cross-Training (Bike)"),
+    );
+    let (title, body) = format_morning_notification(&xt_state, Some(&xt_target), true);
+    assert_eq!(title, "🔵 CROSS-TRAIN · Bike (Low-Impact Substitution)");
+    assert_eq!(body, "40 min · HR ≤ 125 bpm · Cross-Training (Bike)");
+
+    let rest_state = make_test_readiness_state(
+        "REST_DECOMPRESSION",
+        false,
+        vec!["HRV suppressed (-14 ms below baseline)"],
+        0.0,
+        0,
+        "N/A - Rest",
+        105,
+    );
+    let rest_target = make_test_target(
+        "REST_DECOMPRESSION",
+        Some("Rest from running"),
+        Some(0.0),
+        Some(0),
+        Some(105),
+        Some("N/A - Rest"),
+    );
+    let (title, body) = format_morning_notification(&rest_state, Some(&rest_target), false);
+    assert_eq!(title, "🔴 REST · Rest from running");
+    assert_eq!(
+        body,
+        "HRV suppressed (-14 ms below baseline) · (sleep pending)"
+    );
+}
+
+#[test]
+fn morning_notification_sqlite_settings_roundtrip() {
+    let dir = make_temp_dir("morning-notif-settings");
+    let db = Database::open(&dir.join("splits.sqlite")).unwrap();
+
+    let defaults = db.get_morning_notification_config().unwrap();
+    assert_eq!(defaults, MorningNotificationConfig::default());
+
+    assert!(db.save_morning_notification_config(true, "24:00").is_err());
+    assert!(db.save_morning_notification_config(true, "abc").is_err());
+
+    let saved = db.save_morning_notification_config(false, "07:30").unwrap();
+    assert!(!saved.enabled);
+    assert_eq!(saved.time_hhmm, "07:30");
+    assert_eq!(saved.last_sent_date, None);
+
+    db.set_morning_notification_last_sent_date(Some("2026-04-06"))
+        .unwrap();
+    let loaded = db.get_morning_notification_config().unwrap();
+    assert!(!loaded.enabled);
+    assert_eq!(loaded.time_hhmm, "07:30");
+    assert_eq!(loaded.last_sent_date.as_deref(), Some("2026-04-06"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

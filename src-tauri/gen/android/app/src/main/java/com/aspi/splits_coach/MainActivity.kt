@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
 import android.view.View
+import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -17,12 +18,32 @@ import androidx.core.view.WindowInsetsCompat
 class MainActivity : TauriActivity() {
   private var appWebView: WebView? = null
   private var lastBackPressMs: Long = 0L
+  private var pendingOpenToday: Boolean = false
 
   private external fun nativeHandleOAuthRedirect(url: String): Boolean
+
+  private inner class AndroidNotificationBridge {
+    @JavascriptInterface
+    fun postTest(title: String, body: String) {
+      MorningReadinessWorker.postNotification(applicationContext, title, body)
+    }
+
+    @JavascriptInterface
+    fun setEnabled(enabled: Boolean) {
+      if (enabled) {
+        MorningReadinessWorker.ensureChannel(applicationContext)
+        MorningReadinessWorker.schedulePeriodic(applicationContext)
+      } else {
+        MorningReadinessWorker.cancelScheduled(applicationContext)
+      }
+    }
+  }
 
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     appWebView = webView
+    webView.addJavascriptInterface(AndroidNotificationBridge(), "SplitsAndroidNotifications")
+    dispatchOpenTodayIfReady()
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -68,7 +89,10 @@ class MainActivity : TauriActivity() {
         }
       }
     )
+    MorningReadinessWorker.ensureChannel(this)
+    MorningReadinessWorker.schedulePeriodic(this)
     forwardOAuthIntentIfPresent(intent, "onCreate")
+    handleNotificationIntentIfPresent(intent)
   }
 
   private fun handleRootBackPress() {
@@ -90,6 +114,30 @@ class MainActivity : TauriActivity() {
     super.onNewIntent(intent)
     setIntent(intent)
     forwardOAuthIntentIfPresent(intent, "onNewIntent")
+    handleNotificationIntentIfPresent(intent)
+  }
+
+  private fun handleNotificationIntentIfPresent(intent: Intent?) {
+    if (intent?.getStringExtra(MorningReadinessWorker.EXTRA_OPEN_TAB) == "today") {
+      intent.removeExtra(MorningReadinessWorker.EXTRA_OPEN_TAB)
+      pendingOpenToday = true
+      dispatchOpenTodayIfReady()
+    }
+  }
+
+  private fun dispatchOpenTodayIfReady() {
+    if (!pendingOpenToday) return
+    val wv = appWebView ?: return
+    pendingOpenToday = false
+    runOnUiThread {
+      wv.evaluateJavascript(
+        "(function(){try{if(typeof window.__splitsOpenToday==='function'){window.__splitsOpenToday();return 'ok';}}catch(e){}return 'pending';})()"
+      ) { result ->
+        if (result?.trim()?.trim('"') != "ok") {
+          pendingOpenToday = true
+        }
+      }
+    }
   }
 
   private fun forwardOAuthIntentIfPresent(intent: Intent?, source: String) {
