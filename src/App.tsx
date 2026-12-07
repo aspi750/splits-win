@@ -25,6 +25,7 @@ import {
   HeartPulse,
   Menu,
   MessageSquare,
+  Mic,
   Moon,
   MoreHorizontal,
   Paperclip,
@@ -43,6 +44,12 @@ import {
   X,
 } from "lucide-react";
 import { CalendarView, closeActiveCalendarOverlay } from "./components/CalendarView";
+import {
+  MAX_VOICE_DURATION_SEC,
+  startVoiceRecording,
+  type RecordedVoiceClip,
+  type VoiceRecorderSession,
+} from "./utils/voiceRecorder";
 import { CoachMarkdown } from "./components/CoachMarkdown";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ExpandableChart, closeActiveExpandedChart } from "./components/ExpandableChart";
@@ -100,6 +107,7 @@ import {
   type GearForensicsSnapshot,
   type GoalType,
   type HrZoneSeconds,
+  type InlineAudioAttachment,
   type ModelSettings,
   type MorningNotificationConfig,
   type MorningNotificationPayload,
@@ -374,6 +382,11 @@ export default function App() {
   const [liveToolLabel, setLiveToolLabel] = useState<string | null>(null);
   const [copiedPacket, setCopiedPacket] = useState(false);
   const [showModelPopover, setShowModelPopover] = useState(false);
+  const [voiceRecording, setVoiceRecording] = useState(false);
+  const [voiceElapsedSec, setVoiceElapsedSec] = useState(0);
+  const [voiceProcessing, setVoiceProcessing] = useState(false);
+  const voiceSessionRef = useRef<VoiceRecorderSession | null>(null);
+  const pendingVoiceCheckInRef = useRef(false);
 
   const [selectedActivity, setSelectedActivity] = useState<ActivityDetailPayload | null>(null);
   const [detailReturnTab, setDetailReturnTab] = useState<NavTab>("activities");
@@ -786,8 +799,17 @@ export default function App() {
       if (window.__splitsOpenToday) {
         delete window.__splitsOpenToday;
       }
+      voiceSessionRef.current?.cancel();
+      voiceSessionRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    if (tab === "coach" && pendingVoiceCheckInRef.current) {
+      pendingVoiceCheckInRef.current = false;
+      void startVoiceCheckIn();
+    }
+  }, [tab]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -1819,23 +1841,36 @@ export default function App() {
       planningMode?: boolean;
       displayText?: string;
       streamingDisplayText?: string;
+      audioAttachment?: InlineAudioAttachment;
     }
   ) {
     const trimmed = promptText.trim();
-    if (!trimmed || busy) return;
+    if ((!trimmed && !opts?.audioAttachment) || busy) return;
+    const durSec = opts?.audioAttachment?.duration_sec;
+    const voiceMarker = durSec != null ? `[Voice check-in (${durSec}s)]` : "[Voice check-in]";
+    const storedText = opts?.audioAttachment
+      ? trimmed
+        ? `${trimmed}\n${voiceMarker}`
+        : voiceMarker
+      : trimmed;
+    const voiceDisplay = durSec != null ? `🎤 Voice check-in (${durSec}s)` : "🎤 Voice check-in";
+    const resolvedDisplayText =
+      opts?.displayText ??
+      (opts?.audioAttachment ? (trimmed ? `${trimmed}\n${voiceDisplay}` : voiceDisplay) : undefined);
+
     const turnId = ++activeCoachTurnRef.current;
     coachBusyTurnRef.current = turnId;
     setCoachError(null);
     const historySnapshot = messages
       .filter((m) => m.text.trim().length > 0)
       .map((m) => ({ role: m.role, text: m.text }));
-    const initialDisplay = opts?.streamingDisplayText ?? opts?.displayText;
+    const initialDisplay = opts?.streamingDisplayText ?? resolvedDisplayText;
     const userMsgIndex = messages.length;
     setMessages((prev) => [
       ...prev,
       {
         role: "user",
-        text: trimmed,
+        text: storedText,
         displayText: initialDisplay,
         hiddenInUI: opts?.hiddenInUI,
         stageLabel: opts?.stageLabel,
@@ -1851,6 +1886,7 @@ export default function App() {
         packet?: string;
         proposals?: CoachUpdateProposal[];
         calendar_action_proposals?: CalendarActionProposal[];
+        post_run_context_updated?: boolean;
         last_turn_prompt_tokens?: number;
         last_turn_cached_tokens?: number;
         thread_prompt_tokens?: number;
@@ -1859,6 +1895,7 @@ export default function App() {
         history: historySnapshot,
         planningMode: Boolean(opts?.planningMode),
         priorThreadPromptTokens: threadPromptTokens,
+        audioAttachment: opts?.audioAttachment ?? null,
       });
 
       if (activeCoachTurnRef.current !== turnId) {
@@ -1879,8 +1916,8 @@ export default function App() {
       const calendarActionProposals = res.calendar_action_proposals ?? [];
       setMessages((prev) => {
         const next = [...prev];
-        if (opts?.displayText && userMsgIndex < next.length && next[userMsgIndex].role === "user") {
-          next[userMsgIndex] = { ...next[userMsgIndex], displayText: opts.displayText };
+        if (resolvedDisplayText && userMsgIndex < next.length && next[userMsgIndex].role === "user") {
+          next[userMsgIndex] = { ...next[userMsgIndex], displayText: resolvedDisplayText };
         }
         const idx = next.length - 1;
         if (idx >= 0 && next[idx].role === "assistant") {
@@ -1902,6 +1939,9 @@ export default function App() {
         persistChatHistory(next);
         return next;
       });
+      if (res.post_run_context_updated || calendarActionProposals.length > 0) {
+        void reload();
+      }
       const firstPendingId =
         proposals.find((p) => p.status === "pending_user_approval")?.id ??
         calendarActionProposals.find((p) => p.status === "pending")?.id;
@@ -1922,8 +1962,8 @@ export default function App() {
       setCoachError(msg);
       setMessages((prev) => {
         const next = [...prev];
-        if (opts?.displayText && userMsgIndex < next.length && next[userMsgIndex].role === "user") {
-          next[userMsgIndex] = { ...next[userMsgIndex], displayText: opts.displayText };
+        if (resolvedDisplayText && userMsgIndex < next.length && next[userMsgIndex].role === "user") {
+          next[userMsgIndex] = { ...next[userMsgIndex], displayText: resolvedDisplayText };
         }
         const idx = next.length - 1;
         if (idx >= 0 && next[idx].role === "assistant" && !next[idx].text) {
@@ -1945,6 +1985,90 @@ export default function App() {
     const text = chatInput;
     setChatInput("");
     await sendPrompt(text);
+  }
+
+  function formatVoiceTimer(sec: number): string {
+    const clamped = Math.max(0, Math.min(MAX_VOICE_DURATION_SEC, Math.floor(sec)));
+    const m = Math.floor(clamped / 60);
+    const s = clamped % 60;
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+
+  async function submitRecordedVoiceClip(clip: RecordedVoiceClip) {
+    const note = chatInput.trim();
+    setChatInput("");
+    await sendPrompt(note, {
+      audioAttachment: {
+        mime_type: clip.mimeType,
+        data_base64: clip.dataBase64,
+        duration_sec: clip.durationSec,
+      },
+    });
+  }
+
+  async function startVoiceCheckIn() {
+    if (busy || voiceRecording || voiceProcessing) return;
+    setCoachError(null);
+    setVoiceElapsedSec(0);
+    try {
+      const session = await startVoiceRecording({
+        onTick: (sec) => setVoiceElapsedSec(sec),
+        onAutoStop: (clip) => {
+          voiceSessionRef.current = null;
+          setVoiceRecording(false);
+          setVoiceElapsedSec(0);
+          setVoiceProcessing(false);
+          void submitRecordedVoiceClip(clip);
+        },
+        onError: (msg) => {
+          voiceSessionRef.current = null;
+          setVoiceRecording(false);
+          setVoiceElapsedSec(0);
+          setVoiceProcessing(false);
+          setCoachError(msg);
+        },
+      });
+      voiceSessionRef.current = session;
+      setVoiceRecording(true);
+    } catch (err) {
+      setVoiceRecording(false);
+      setVoiceElapsedSec(0);
+      setCoachError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  function cancelVoiceCheckIn() {
+    voiceSessionRef.current?.cancel();
+    voiceSessionRef.current = null;
+    setVoiceRecording(false);
+    setVoiceElapsedSec(0);
+    setVoiceProcessing(false);
+  }
+
+  async function finishAndSendVoiceCheckIn() {
+    const session = voiceSessionRef.current;
+    if (!session || voiceProcessing) return;
+    voiceSessionRef.current = null;
+    setVoiceProcessing(true);
+    try {
+      const clip = await session.stop();
+      setVoiceRecording(false);
+      setVoiceElapsedSec(0);
+      if (clip) {
+        await submitRecordedVoiceClip(clip);
+      }
+    } catch (err) {
+      setVoiceRecording(false);
+      setVoiceElapsedSec(0);
+      setCoachError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setVoiceProcessing(false);
+    }
+  }
+
+  function triggerVoiceCheckInFromToday() {
+    pendingVoiceCheckInRef.current = true;
+    setTab("coach");
   }
 
   async function analyzeInCoach(activity: ActivityRecord) {
@@ -2733,7 +2857,7 @@ export default function App() {
                   )}
                   <span className="muted">{r ? r.date : "Not computed yet"}</span>
                 </div>
-                <div className={`readiness-actions ${latestRun ? "" : "two-cols"}`}>
+                <div className="readiness-actions">
                   {latestRun && (
                     <button
                       type="button"
@@ -2745,6 +2869,16 @@ export default function App() {
                       <span>{layoutTier === "compact" ? "Analyze Run" : "Analyze Latest Run"}</span>
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className="secondary readiness-action-btn"
+                    title="Voice Check-In"
+                    disabled={busy || voiceRecording || voiceProcessing}
+                    onClick={triggerVoiceCheckInFromToday}
+                  >
+                    <Mic size={14} />
+                    <span>{layoutTier === "compact" ? "Voice" : "Voice Check-In"}</span>
+                  </button>
                   <button
                     type="button"
                     className="secondary readiness-action-btn"
@@ -4927,8 +5061,40 @@ export default function App() {
                 </div>
               )}
 
-              {layoutTier === "expanded" ? (
-                <div style={{ display: "flex", gap: 10, marginTop: 14 }}>
+              {voiceRecording ? (
+                <div className={layoutTier === "expanded" ? "voice-rec-bar expanded" : "coach-composer"}>
+                  <div className="voice-rec-bar-inner">
+                    <span className="voice-rec-dot" aria-hidden="true" />
+                    <span className="voice-rec-timer">
+                      {formatVoiceTimer(voiceElapsedSec)} / {formatVoiceTimer(MAX_VOICE_DURATION_SEC)}
+                    </span>
+                    <span className="muted" style={{ fontSize: 12.5, flex: 1 }}>
+                      {voiceProcessing ? "Encoding voice check-in…" : "Recording check-in…"}
+                    </span>
+                    <button
+                      type="button"
+                      className="secondary coach-attach-btn"
+                      aria-label="Cancel voice recording"
+                      title="Cancel recording"
+                      disabled={voiceProcessing}
+                      onClick={cancelVoiceCheckIn}
+                    >
+                      <X size={16} />
+                    </button>
+                    <button
+                      type="button"
+                      className="primary coach-send-btn"
+                      aria-label="Send voice check-in"
+                      title="Send voice check-in"
+                      disabled={voiceProcessing}
+                      onClick={() => void finishAndSendVoiceCheckIn()}
+                    >
+                      <ArrowUp size={18} />
+                    </button>
+                  </div>
+                </div>
+              ) : layoutTier === "expanded" ? (
+                <div style={{ display: "flex", gap: 10, marginTop: 14, alignItems: "center" }}>
                   <input
                     ref={chatInputRef}
                     placeholder="Ask your coach…"
@@ -4938,6 +5104,16 @@ export default function App() {
                       if (e.key === "Enter") void handleSendCoach();
                     }}
                   />
+                  <button
+                    type="button"
+                    className="secondary coach-mic-btn"
+                    aria-label="Record voice check-in"
+                    title="Voice Check-In (up to 90s)"
+                    disabled={busy || voiceProcessing}
+                    onClick={() => void startVoiceCheckIn()}
+                  >
+                    <Mic size={17} />
+                  </button>
                   <button className="primary" disabled={busy} onClick={handleSendCoach}>
                     Send
                   </button>
@@ -4965,6 +5141,18 @@ export default function App() {
                         if (e.key === "Enter" && !busy && chatInput.trim()) void handleSendCoach();
                       }}
                     />
+                    {!busy && (
+                      <button
+                        type="button"
+                        className="secondary coach-mic-btn"
+                        aria-label="Record voice check-in"
+                        title="Voice Check-In (up to 90s)"
+                        disabled={voiceProcessing}
+                        onClick={() => void startVoiceCheckIn()}
+                      >
+                        <Mic size={17} />
+                      </button>
+                    )}
                     {busy ? (
                       <button
                         type="button"

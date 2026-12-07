@@ -12,7 +12,8 @@ use splits_win_lib::coach::{
     slice_fit_track_by_km, starter_coach_profile_markdown, starter_plan_file,
     starter_training_plan_markdown, without_dashes, CoachPacketBuilder,
     build_activity_take_facts, build_take_system_instruction, contemporaneous_activity_peers,
-    is_historical_activity,
+    is_historical_activity, normalize_and_validate_audio_attachment,
+    MAX_INLINE_AUDIO_BASE64_CHARS, VOICE_CHECKIN_DEFAULT_DIRECTIVE,
 };
 use splits_win_lib::storage::StorageError;
 use splits_win_lib::reconcile_scale_weights_and_config;
@@ -8095,6 +8096,136 @@ fn morning_notification_sqlite_settings_roundtrip() {
     assert!(!loaded.enabled);
     assert_eq!(loaded.time_hhmm, "07:30");
     assert_eq!(loaded.last_sent_date.as_deref(), Some("2026-04-06"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn voice_checkin_audio_mime_normalization_and_validation() {
+    let opus = InlineAudioAttachment {
+        mime_type: "audio/webm;codecs=opus".to_string(),
+        data_base64: "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQRChYECGFOAZwH".to_string(),
+        duration_sec: Some(14),
+    };
+    let part = normalize_and_validate_audio_attachment(&opus).unwrap();
+    assert_eq!(part["inlineData"]["mimeType"].as_str(), Some("audio/webm"));
+    assert_eq!(
+        part["inlineData"]["data"].as_str(),
+        Some(opus.data_base64.as_str())
+    );
+
+    let mp4 = InlineAudioAttachment {
+        mime_type: " AUDIO/MP4;codecs=mp4a.40.2 ".to_string(),
+        data_base64: "AAAAIGZ0eXBpc29t".to_string(),
+        duration_sec: Some(5),
+    };
+    let mp4_part = normalize_and_validate_audio_attachment(&mp4).unwrap();
+    assert_eq!(mp4_part["inlineData"]["mimeType"].as_str(), Some("audio/mp4"));
+
+    let unsupported = InlineAudioAttachment {
+        mime_type: "video/mp4".to_string(),
+        data_base64: "AAAA".to_string(),
+        duration_sec: None,
+    };
+    assert!(normalize_and_validate_audio_attachment(&unsupported).is_err());
+
+    let empty = InlineAudioAttachment {
+        mime_type: "audio/webm".to_string(),
+        data_base64: "   ".to_string(),
+        duration_sec: None,
+    };
+    assert!(normalize_and_validate_audio_attachment(&empty).is_err());
+
+    let oversized = InlineAudioAttachment {
+        mime_type: "audio/ogg;codecs=opus".to_string(),
+        data_base64: "A".repeat(MAX_INLINE_AUDIO_BASE64_CHARS + 1),
+        duration_sec: Some(90),
+    };
+    assert!(normalize_and_validate_audio_attachment(&oversized).is_err());
+}
+
+#[test]
+fn voice_checkin_inline_data_stays_volatile_and_out_of_history() {
+    let dir = make_temp_dir("voice-checkin-volatile");
+    let store = SharedStore::new(Some(dir.clone())).unwrap();
+    let cfg = AthleteConfig::default();
+
+    let static_before = build_static_system_instruction(&store, &cfg, None);
+
+    let audio = InlineAudioAttachment {
+        mime_type: "audio/webm;codecs=opus".to_string(),
+        data_base64: "UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=".to_string(),
+        duration_sec: Some(14),
+    };
+    let audio_part = normalize_and_validate_audio_attachment(&audio).unwrap();
+
+    let history = vec![
+        CoachChatTurn {
+            role: "user".to_string(),
+            text: "[Voice check-in (14s)]".to_string(),
+            display_text: Some("🎤 Voice check-in (14s)".to_string()),
+        },
+        CoachChatTurn {
+            role: "assistant".to_string(),
+            text: "Logged RPE 6 and 500 ml fluid intake.".to_string(),
+            display_text: None,
+        },
+    ];
+
+    let contents = build_gemini_contents_with_volatile_prefix(
+        &history,
+        VOICE_CHECKIN_DEFAULT_DIRECTIVE,
+        Some("=== ATHLETE VOLATILE CONTEXT ==="),
+        vec![audio_part],
+    );
+
+    assert_eq!(contents.len(), 3);
+    // Prior turns in history remain text-only with zero inlineData
+    for turn_idx in 0..2 {
+        let parts = contents[turn_idx]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].get("inlineData").is_none());
+        assert!(parts[0].get("text").is_some());
+    }
+
+    // Current volatile turn carries volatile context, directive text, and inlineData audio
+    let current_parts = contents[2]["parts"].as_array().unwrap();
+    assert_eq!(current_parts.len(), 3);
+    assert!(current_parts[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("ATHLETE VOLATILE CONTEXT"));
+    assert_eq!(
+        current_parts[1]["text"].as_str(),
+        Some(VOICE_CHECKIN_DEFAULT_DIRECTIVE)
+    );
+    assert_eq!(
+        current_parts[2]["inlineData"]["mimeType"].as_str(),
+        Some("audio/webm")
+    );
+    assert_eq!(
+        current_parts[2]["inlineData"]["data"].as_str(),
+        Some(audio.data_base64.as_str())
+    );
+
+    // Static system instruction remains byte-identical and free of audio/voice directive
+    let static_after = build_static_system_instruction(&store, &cfg, None);
+    assert_eq!(static_before, static_after);
+    assert!(!static_after.contains(&audio.data_base64));
+
+    // SQLite chat persistence holds compact marker only, never base64 audio
+    let db = Database::open(&dir.join("splits.sqlite")).unwrap();
+    db.replace_chat_messages(&[StoredChatMessage {
+        role: "user".to_string(),
+        text: "[Voice check-in (14s)]".to_string(),
+        display_text: Some("🎤 Voice check-in (14s)".to_string()),
+        ..Default::default()
+    }])
+    .unwrap();
+    let loaded = db.list_chat_messages().unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].text, "[Voice check-in (14s)]");
+    assert!(!loaded[0].text.contains(&audio.data_base64));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

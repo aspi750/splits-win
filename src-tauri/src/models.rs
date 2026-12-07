@@ -2054,6 +2054,14 @@ pub struct CoachChatTurn {
     pub display_text: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineAudioAttachment {
+    pub mime_type: String,
+    pub data_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_sec: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredChatMessage {
@@ -2081,6 +2089,8 @@ pub struct CoachTurnResult {
     pub proposals: Vec<CoachUpdateProposal>,
     #[serde(default)]
     pub calendar_action_proposals: Vec<CalendarActionProposal>,
+    #[serde(default)]
+    pub post_run_context_updated: bool,
     pub last_turn_prompt_tokens: i32,
     pub last_turn_cached_tokens: i32,
 }

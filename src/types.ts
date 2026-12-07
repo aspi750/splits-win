@@ -1342,6 +1342,12 @@ export interface MorningNotificationPayload {
   reason: string;
 }
 
+export interface InlineAudioAttachment {
+  mime_type: string;
+  data_base64: string;
+  duration_sec?: number;
+}
+
 export function isHyroxDisciplineEnabled(
   profile: UserProfile | null | undefined,
   config: AthleteConfig | null | undefined

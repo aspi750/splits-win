@@ -1209,6 +1209,7 @@ async fn send_coach_message(
     history: Option<Vec<CoachChatTurn>>,
     planning_mode: Option<bool>,
     prior_thread_prompt_tokens: Option<i32>,
+    audio_attachment: Option<InlineAudioAttachment>,
 ) -> Result<serde_json::Value, String> {
     let store = state.load_store()?;
     let db = state.open_db()?;
@@ -1264,6 +1265,7 @@ async fn send_coach_message(
             &days,
             &model_settings,
             intake_slice,
+            audio_attachment.as_ref(),
         )
         .await?;
         let thread_total =
@@ -1273,6 +1275,7 @@ async fn send_coach_message(
             "text": turn_result.text,
             "proposals": turn_result.proposals,
             "calendar_action_proposals": turn_result.calendar_action_proposals,
+            "post_run_context_updated": turn_result.post_run_context_updated,
             "last_turn_prompt_tokens": turn_result.last_turn_prompt_tokens,
             "last_turn_cached_tokens": turn_result.last_turn_cached_tokens,
             "thread_prompt_tokens": thread_total,
@@ -1280,6 +1283,11 @@ async fn send_coach_message(
     } else {
         let gear: Option<GearInventoryFile> = store.read_json("gear_inventory.json").map_err(|e| e.to_string())?;
         let readiness: Option<ReadinessState> = store.read_json("readiness_state.json").map_err(|e| e.to_string())?;
+        let packet_prompt = if prompt.trim().is_empty() && audio_attachment.is_some() {
+            "[Voice check-in attached — configure a Gemini API key in Settings for live audio analysis]".to_string()
+        } else {
+            prompt.clone()
+        };
         let packet = coach::CoachPacketBuilder::build_markdown_with_weights(
             &config,
             &activities,
@@ -1287,7 +1295,7 @@ async fn send_coach_message(
             &weights,
             gear.as_ref(),
             readiness.as_ref(),
-            &prompt,
+            &packet_prompt,
             Utc::now(),
         );
         let packet = attach_latest_forensic(packet, &db, &config, &activities);
@@ -1296,6 +1304,7 @@ async fn send_coach_message(
             "packet": packet,
             "proposals": [],
             "calendar_action_proposals": [],
+            "post_run_context_updated": false,
         }))
     }
 }

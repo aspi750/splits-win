@@ -844,6 +844,48 @@ pub fn build_gemini_contents_with_volatile_prefix(
     contents
 }
 
+pub const MAX_INLINE_AUDIO_BASE64_CHARS: usize = 6_000_000;
+pub const VOICE_CHECKIN_DEFAULT_DIRECTIVE: &str = "Listen to this athlete voice check-in. Extract any subjective soreness/pain (calf, sesamoid, Achilles, legs), RPE (1-10), session feel, intra-run fluid intake (ml), Tempe confirmation, or schedule change requests. If post-run data was reported, immediately call update_post_run_context (activity_id: \"latest\"). If a schedule adjustment is warranted or requested, emit propose_calendar_action. Briefly confirm what you heard and logged.";
+
+pub fn normalize_and_validate_audio_attachment(
+    att: &InlineAudioAttachment,
+) -> Result<Value, String> {
+    let clean_mime = att
+        .mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let allowed = matches!(
+        clean_mime.as_str(),
+        "audio/webm"
+            | "audio/mp4"
+            | "audio/m4a"
+            | "audio/aac"
+            | "audio/ogg"
+            | "audio/mpeg"
+            | "audio/wav"
+            | "audio/flac"
+    );
+    if !allowed {
+        return Err(format!("Unsupported audio MIME type '{clean_mime}'."));
+    }
+    let trimmed_data = att.data_base64.trim();
+    if trimmed_data.is_empty() {
+        return Err("Audio attachment payload is empty.".to_string());
+    }
+    if trimmed_data.len() > MAX_INLINE_AUDIO_BASE64_CHARS {
+        return Err("Audio attachment exceeds maximum inline size limit.".to_string());
+    }
+    Ok(json!({
+        "inlineData": {
+            "mimeType": clean_mime,
+            "data": trimmed_data
+        }
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_gemini_coach_turn(
     app: Option<&AppHandle>,
@@ -858,6 +900,7 @@ pub async fn run_gemini_coach_turn(
     days: &[DayRecord],
     model_settings: &ModelSettings,
     intake_files: &[IntakeQueuedFile],
+    audio_attachment: Option<&InlineAudioAttachment>,
 ) -> Result<CoachTurnResult, String> {
     let resolved = resolve_model(ModelScope::Coach, model_settings);
     let client = Client::new();
@@ -917,14 +960,27 @@ pub async fn run_gemini_coach_turn(
         }
     }
 
+    let effective_prompt = if let Some(att) = audio_attachment {
+        intake_parts.push(normalize_and_validate_audio_attachment(att)?);
+        let trimmed = user_prompt.trim();
+        if trimmed.is_empty() {
+            VOICE_CHECKIN_DEFAULT_DIRECTIVE.to_string()
+        } else {
+            format!("{trimmed}\n\n{VOICE_CHECKIN_DEFAULT_DIRECTIVE}")
+        }
+    } else {
+        user_prompt.to_string()
+    };
+
     let mut contents = build_gemini_contents_with_volatile_prefix(
         history,
-        user_prompt,
+        &effective_prompt,
         volatile_turn_context,
         intake_parts,
     );
     let mut proposals = Vec::new();
     let mut calendar_proposals = Vec::new();
+    let mut post_run_context_updated = false;
     let mut final_text = String::new();
     let mut last_prompt_tokens = 0_i32;
     let mut last_cached_tokens = 0_i32;
@@ -1068,6 +1124,9 @@ pub async fn run_gemini_coach_turn(
                 &mut proposals,
                 &mut calendar_proposals,
             );
+            if name == "update_post_run_context" && tool_resp.get("error").is_none() {
+                post_run_context_updated = true;
+            }
             if let Some(app_handle) = app {
                 let _ = app_handle.emit(
                     "coach:tool_status",
@@ -1091,6 +1150,7 @@ pub async fn run_gemini_coach_turn(
         text: final_text,
         proposals: consolidated,
         calendar_action_proposals: calendar_proposals,
+        post_run_context_updated,
         last_turn_prompt_tokens: last_prompt_tokens,
         last_turn_cached_tokens: last_cached_tokens,
     })
