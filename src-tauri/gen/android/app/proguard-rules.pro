@@ -31,3 +31,8 @@
 -keepclassmembers class com.aspi.splits_coach.MainActivity$AndroidNotificationBridge {
     @android.webkit.JavascriptInterface <methods>;
 }
+# Keep WorkManager Room DB, Workers, and App Startup Initializers under R8 full mode
+-keep class * extends androidx.room.RoomDatabase { public <init>(); }
+-keep class androidx.work.impl.WorkDatabase_Impl { *; }
+-keep class * extends androidx.work.ListenableWorker { public <init>(android.content.Context, androidx.work.WorkerParameters); }
+-keep class * implements androidx.startup.Initializer { public <init>(); }
