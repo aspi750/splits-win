@@ -1224,38 +1224,7 @@ export interface FitnessAndEfficiencyTrends {
 }
 
 export type MileageBand = "fresh" | "mid" | "retire_soon" | "overdue";
-export type ForensicsStatus = "building_baseline" | "ready";
-export type WearAlert = "nominal" | "watch" | "degrading";
 export type GearShoeStatus = "eligible" | "gated" | "retired";
-
-export interface BiomechanicsWindowSummary {
-  session_count: number;
-  gct_ms?: number | null;
-  left_stance_balance_pct?: number | null;
-  left_stance_over_52_8_pct?: number | null;
-  vertical_oscillation_mm?: number | null;
-}
-
-export interface ShoeWearPoint {
-  activity_id: number;
-  date: string;
-  date_string: string;
-  cumulative_km: number;
-  gct_ms?: number | null;
-  left_stance_balance_pct?: number | null;
-  left_stance_over_52_8_pct?: number | null;
-  vertical_oscillation_mm?: number | null;
-}
-
-export interface ShoeBiomechanicsForensics {
-  forensics_status: ForensicsStatus;
-  wear_alert: WearAlert;
-  alert_reasons: string[];
-  session_count: number;
-  early_baseline?: BiomechanicsWindowSummary | null;
-  recent_window?: BiomechanicsWindowSummary | null;
-  series: ShoeWearPoint[];
-}
 
 export interface GearShoeForensicsCard {
   id: string;
@@ -1275,7 +1244,6 @@ export interface GearShoeForensicsCard {
   matched_run_count: number;
   includes_garmin_baseline: boolean;
   gate_reason?: string | null;
-  biomechanics: ShoeBiomechanicsForensics;
 }
 
 export interface GearForensicsSnapshot {

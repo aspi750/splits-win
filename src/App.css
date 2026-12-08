@@ -3235,26 +3235,6 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bord
   color: var(--amber);
 }
 
-.gear-alert-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  font-size: 12.5px;
-  background: var(--amber-soft-bg);
-}
-
-.gear-alert-list.degrading {
-  background: var(--red-soft-bg);
-}
-
-.gear-alert-reason {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
 .gear-inline-editor {
   border-top: 1px solid var(--border);
   padding-top: 12px;
@@ -3282,89 +3262,6 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bord
   display: flex;
   justify-content: flex-end;
   gap: 8px;
-}
-
-.gear-forensics-toggle-row {
-  border-top: 1px solid var(--border);
-  padding-top: 8px;
-}
-
-.gear-forensics-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  background: transparent;
-  border: none;
-  color: var(--text);
-  font-weight: 600;
-  font-size: 13px;
-  padding: 2px 0;
-  cursor: pointer;
-}
-
-.gear-forensics-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding-top: 4px;
-}
-
-.gear-delta-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.gear-delta-box {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--card-subtle);
-  border: 1px solid var(--border);
-  font-size: 12.5px;
-  font-variant-numeric: tabular-nums;
-}
-
-.gear-delta-label {
-  font-size: 11.5px;
-  color: var(--muted);
-}
-
-.gear-forensics-svg {
-  width: 100%;
-  height: auto;
-  display: block;
-}
-
-.gear-chart-legend {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  flex-wrap: wrap;
-  font-size: 12px;
-  color: var(--muted);
-}
-
-.gear-legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.gear-legend-swatch {
-  width: 10px;
-  height: 10px;
-  border-radius: 2px;
-  display: inline-block;
-}
-
-.gear-legend-dash {
-  width: 16px;
-  height: 0;
-  border-top: 2px dashed var(--red);
-  display: inline-block;
 }
 
 .gear-retired-toggle {
@@ -3446,8 +3343,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bord
   .gear-title-full,
   .gear-subtitle,
   .gear-kpi-label-full,
-  .gear-odometer-pill,
-  .gear-meta-forensics-full {
+  .gear-odometer-pill {
     display: none;
   }
 
@@ -3545,8 +3441,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bord
     flex-shrink: 0;
   }
 
-  .gear-editor-grid,
-  .gear-delta-grid {
+  .gear-editor-grid {
     grid-template-columns: 1fr;
   }
 

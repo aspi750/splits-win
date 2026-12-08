@@ -8761,12 +8761,16 @@ fn test_fit_message_526_gear_discovery_pending_naming_and_static_prompt_stabilit
     assert_eq!(card.total_km, 23.5);
     assert_eq!(card.retirement_threshold_km, 450.0);
     assert_eq!(card.gate_reason.as_deref(), Some("Race day only"));
+    assert_eq!(card.mileage_band, splits_win_lib::gear::MileageBand::Fresh);
+    assert_eq!(resolved_snap.active_alert_count, 0);
 
     let static_after = build_static_system_instruction(&store, &cfg, None);
     assert_eq!(static_before, static_after);
     let volatile_after =
         build_volatile_turn_context(&store, &cfg, &acts, &[], &[], None, None, false, now);
     assert!(!volatile_after.contains("Pending unnamed gear"));
+    assert!(!volatile_after.contains("DEGRADING"));
+    assert!(!volatile_after.contains("WEAR ALERT"));
     assert!(volatile_after.contains("Nike Alphafly 3"));
 
     let _ = std::fs::remove_dir_all(&dir);

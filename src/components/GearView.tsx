@@ -1,4 +1,4 @@
-import { useMemo, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useMemo, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -17,9 +17,7 @@ import {
   type GearShoeForensicsCard,
   type GearShoeStatus,
   type MileageBand,
-  type WearAlert,
 } from "../types";
-import { ExpandableChart } from "./ExpandableChart";
 
 interface GearViewProps {
   snapshot: GearForensicsSnapshot | null;
@@ -71,410 +69,9 @@ function mileageBandTone(band: MileageBand): string {
   }
 }
 
-function wearAlertLabel(alert: WearAlert): string {
-  switch (alert) {
-    case "nominal":
-      return "Nominal";
-    case "watch":
-      return "Watch";
-    case "degrading":
-      return "Degrading";
-  }
-}
-
-function wearAlertTone(alert: WearAlert): string {
-  switch (alert) {
-    case "nominal":
-      return "green";
-    case "watch":
-      return "amber";
-    case "degrading":
-      return "red";
-  }
-}
-
 function formatDateShort(iso?: string | null): string {
   if (!iso) return "–";
   return iso.slice(0, 10);
-}
-
-function formatDelta(
-  earlyVal: number | null | undefined,
-  recentVal: number | null | undefined,
-  decimals: number,
-  unit: string
-): string | null {
-  if (earlyVal == null || recentVal == null) return null;
-  const diff = recentVal - earlyVal;
-  const sign = diff > 0 ? "+" : "";
-  return `${sign}${diff.toFixed(decimals)} ${unit}`;
-}
-
-function ShoeWearForensicsChart({ card }: { card: GearShoeForensicsCard }) {
-  const series = card.biomechanics.series;
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-
-  const chartModel = useMemo(() => {
-    const W = 760;
-    const H = 220;
-    const padL = 48;
-    const padR = 48;
-    const padT = 18;
-    const padB = 28;
-    const plotW = W - padL - padR;
-    const plotH = H - padT - padB;
-
-    const minKm = series.length > 0 ? Math.min(...series.map((p) => p.cumulative_km)) : 0;
-    const maxKmRaw = series.length > 0 ? Math.max(...series.map((p) => p.cumulative_km)) : 100;
-    const maxKm = maxKmRaw > minKm ? maxKmRaw : minKm + 10;
-
-    const gctVals = series.map((p) => p.gct_ms).filter((v): v is number => v != null);
-    const gctMin = gctVals.length > 0 ? Math.floor(Math.min(...gctVals) - 6) : 200;
-    const gctMaxRaw = gctVals.length > 0 ? Math.ceil(Math.max(...gctVals) + 6) : 280;
-    const gctMax = gctMaxRaw > gctMin ? gctMaxRaw : gctMin + 20;
-
-    const stanceVals = series
-      .map((p) => p.left_stance_balance_pct)
-      .filter((v): v is number => v != null);
-    const stanceMin = stanceVals.length > 0 ? Math.min(48.0, Math.floor(Math.min(...stanceVals) - 1)) : 48.0;
-    const stanceMaxRaw = stanceVals.length > 0 ? Math.max(54.5, Math.ceil(Math.max(...stanceVals) + 1)) : 55.0;
-    const stanceMax = stanceMaxRaw > stanceMin ? stanceMaxRaw : stanceMin + 4;
-
-    const xForKm = (km: number, idx: number) => {
-      if (series.length <= 1) return padL + plotW / 2;
-      if (maxKm > minKm) {
-        return padL + ((km - minKm) / (maxKm - minKm)) * plotW;
-      }
-      return padL + (idx / (series.length - 1)) * plotW;
-    };
-    const yForGct = (ms: number) =>
-      padT + plotH - ((ms - gctMin) / (gctMax - gctMin)) * plotH;
-    const yForStance = (pct: number) =>
-      padT + plotH - ((pct - stanceMin) / (stanceMax - stanceMin)) * plotH;
-
-    const gctPoints = series
-      .map((p, idx) =>
-        p.gct_ms != null ? { x: xForKm(p.cumulative_km, idx), y: yForGct(p.gct_ms), idx, p } : null
-      )
-      .filter((v): v is NonNullable<typeof v> => v != null);
-    const stancePoints = series
-      .map((p, idx) =>
-        p.left_stance_balance_pct != null
-          ? {
-              x: xForKm(p.cumulative_km, idx),
-              y: yForStance(p.left_stance_balance_pct),
-              idx,
-              p,
-            }
-          : null
-      )
-      .filter((v): v is NonNullable<typeof v> => v != null);
-
-    const gctPath = gctPoints
-      .map((pt, i) => `${i === 0 ? "M" : "L"}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
-      .join(" ");
-    const stancePath = stancePoints
-      .map((pt, i) => `${i === 0 ? "M" : "L"}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
-      .join(" ");
-
-    const ref528Y = yForStance(52.8);
-    return {
-      W,
-      H,
-      padL,
-      padR,
-      padT,
-      padB,
-      plotW,
-      plotH,
-      minKm,
-      maxKm,
-      gctMin,
-      gctMax,
-      stanceMin,
-      stanceMax,
-      gctPoints,
-      stancePoints,
-      gctPath,
-      stancePath,
-      ref528Y,
-      xForKm,
-    };
-  }, [series]);
-
-  if (series.length === 0) {
-    return (
-      <div className="muted" style={{ fontSize: 12.5, padding: "8px 0" }}>
-        No 1Hz biomechanical points indexed for this shoe yet.
-      </div>
-    );
-  }
-
-  const handlePointer = (e: ReactPointerEvent<HTMLDivElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const relX = ((e.clientX - rect.left) / rect.width) * chartModel.W;
-    let bestIdx = 0;
-    let bestDist = Infinity;
-    series.forEach((pt, idx) => {
-      const px = chartModel.xForKm(pt.cumulative_km, idx);
-      const d = Math.abs(px - relX);
-      if (d < bestDist) {
-        bestDist = d;
-        bestIdx = idx;
-      }
-    });
-    setHoverIdx(bestIdx);
-  };
-
-  const activePoint = hoverIdx != null ? series[hoverIdx] : null;
-
-  return (
-    <div
-      className="svg-chart-wrap gear-chart-wrap"
-      style={{ touchAction: "pan-y" }}
-      onPointerDown={handlePointer}
-      onPointerMove={handlePointer}
-      onPointerLeave={() => setHoverIdx(null)}
-    >
-      <ExpandableChart
-        title={`${card.name} — Cushioning & Stance Forensics`}
-        subtitle={`${series.length} runs with 1Hz biomechanics`}
-        plotLeftFrac={chartModel.padL / chartModel.W}
-        plotRightFrac={(chartModel.W - chartModel.padR) / chartModel.W}
-        leftAxis={[0, 0.5, 1].map((frac) => {
-          const v = chartModel.gctMin + frac * (chartModel.gctMax - chartModel.gctMin);
-          return {
-            label: `${Math.round(v)} ms`,
-            yFrac: (chartModel.padT + (1 - frac) * chartModel.plotH) / chartModel.H,
-            color: "var(--chart-indigo)",
-          };
-        })}
-        rightAxis={[0, 0.5, 1].map((frac) => {
-          const v = chartModel.stanceMin + frac * (chartModel.stanceMax - chartModel.stanceMin);
-          return {
-            label: `${v.toFixed(1)}%`,
-            yFrac: (chartModel.padT + (1 - frac) * chartModel.plotH) / chartModel.H,
-            color: "var(--amber)",
-          };
-        })}
-        resolveScrub={(plotXNorm) => {
-          if (series.length === 0) return null;
-          const idx = Math.min(
-            series.length - 1,
-            Math.max(0, Math.round(plotXNorm * (series.length - 1)))
-          );
-          const pt = series[idx];
-          const xSvg = chartModel.xForKm(pt.cumulative_km, idx);
-          return {
-            xFrac: xSvg / chartModel.W,
-            primary: `${pt.date_string} · ${pt.cumulative_km.toFixed(1)} km`,
-            secondary: [
-              pt.gct_ms != null ? `GCT ${pt.gct_ms.toFixed(1)} ms` : null,
-              pt.left_stance_balance_pct != null
-                ? `L Stance ${pt.left_stance_balance_pct.toFixed(2)}%`
-                : null,
-              pt.vertical_oscillation_mm != null
-                ? `VO ${pt.vertical_oscillation_mm.toFixed(1)} mm`
-                : null,
-            ]
-              .filter(Boolean)
-              .join(" · "),
-          };
-        }}
-        legend={
-          <div className="gear-chart-legend">
-            <span className="gear-legend-item">
-              <span className="gear-legend-swatch" style={{ background: "var(--chart-indigo)" }} />
-              GCT (ms)
-            </span>
-            <span className="gear-legend-item">
-              <span className="gear-legend-swatch" style={{ background: "var(--amber)" }} />
-              Left Stance (%)
-            </span>
-            <span className="gear-legend-item">
-              <span className="gear-legend-dash" />
-              52.8% Imbalance Threshold
-            </span>
-          </div>
-        }
-      >
-        {({ compact }) => {
-          const axisFont = compact ? 10 : 11;
-          return (
-            <svg
-              viewBox={`0 0 ${chartModel.W} ${chartModel.H}`}
-              className="gear-forensics-svg"
-              role="img"
-              aria-label={`Wear forensics chart for ${card.name}`}
-            >
-              {[0, 0.5, 1].map((frac) => {
-                const y = chartModel.padT + (1 - frac) * chartModel.plotH;
-                const gctTick =
-                  chartModel.gctMin + frac * (chartModel.gctMax - chartModel.gctMin);
-                const stanceTick =
-                  chartModel.stanceMin + frac * (chartModel.stanceMax - chartModel.stanceMin);
-                return (
-                  <g key={frac}>
-                    <line
-                      x1={chartModel.padL}
-                      y1={y}
-                      x2={chartModel.W - chartModel.padR}
-                      y2={y}
-                      stroke="var(--border)"
-                      strokeWidth={1}
-                    />
-                    <text
-                      x={chartModel.padL - 6}
-                      y={y + 4}
-                      textAnchor="end"
-                      fontSize={axisFont}
-                      fill="var(--chart-indigo)"
-                    >
-                      {Math.round(gctTick)}
-                    </text>
-                    <text
-                      x={chartModel.W - chartModel.padR + 6}
-                      y={y + 4}
-                      textAnchor="start"
-                      fontSize={axisFont}
-                      fill="var(--amber)"
-                    >
-                      {stanceTick.toFixed(1)}%
-                    </text>
-                  </g>
-                );
-              })}
-
-              {chartModel.ref528Y >= chartModel.padT &&
-                chartModel.ref528Y <= chartModel.padT + chartModel.plotH && (
-                  <g>
-                    <line
-                      x1={chartModel.padL}
-                      y1={chartModel.ref528Y}
-                      x2={chartModel.W - chartModel.padR}
-                      y2={chartModel.ref528Y}
-                      stroke="var(--red)"
-                      strokeWidth={1.4}
-                      strokeDasharray="5 4"
-                    />
-                    <text
-                      x={chartModel.W - chartModel.padR - 4}
-                      y={chartModel.ref528Y - 4}
-                      textAnchor="end"
-                      fontSize={10}
-                      fill="var(--red)"
-                    >
-                      52.8% threshold
-                    </text>
-                  </g>
-                )}
-
-              {chartModel.gctPath && (
-                <path
-                  d={chartModel.gctPath}
-                  fill="none"
-                  stroke="var(--chart-indigo)"
-                  strokeWidth={2}
-                />
-              )}
-              {chartModel.stancePath && (
-                <path
-                  d={chartModel.stancePath}
-                  fill="none"
-                  stroke="var(--amber)"
-                  strokeWidth={2}
-                />
-              )}
-
-              {chartModel.gctPoints.map((pt) => (
-                <circle
-                  key={`gct-${pt.p.activity_id}`}
-                  cx={pt.x}
-                  cy={pt.y}
-                  r={hoverIdx === pt.idx ? 4.5 : 2.8}
-                  fill="var(--chart-indigo)"
-                />
-              ))}
-              {chartModel.stancePoints.map((pt) => (
-                <circle
-                  key={`st-${pt.p.activity_id}`}
-                  cx={pt.x}
-                  cy={pt.y}
-                  r={hoverIdx === pt.idx ? 4.5 : 2.8}
-                  fill="var(--amber)"
-                />
-              ))}
-
-              {hoverIdx != null && series[hoverIdx] && (
-                <line
-                  x1={chartModel.xForKm(series[hoverIdx].cumulative_km, hoverIdx)}
-                  y1={chartModel.padT}
-                  x2={chartModel.xForKm(series[hoverIdx].cumulative_km, hoverIdx)}
-                  y2={chartModel.padT + chartModel.plotH}
-                  stroke="var(--muted)"
-                  strokeWidth={1}
-                  strokeDasharray="3 3"
-                />
-              )}
-
-              <text
-                x={chartModel.padL}
-                y={chartModel.H - 6}
-                textAnchor="start"
-                fontSize={axisFont}
-                fill="var(--muted)"
-              >
-                {chartModel.minKm.toFixed(0)} km
-              </text>
-              <text
-                x={chartModel.W - chartModel.padR}
-                y={chartModel.H - 6}
-                textAnchor="end"
-                fontSize={axisFont}
-                fill="var(--muted)"
-              >
-                {chartModel.maxKm.toFixed(0)} km
-              </text>
-            </svg>
-          );
-        }}
-      </ExpandableChart>
-
-      <div className="gear-chart-legend" style={{ marginTop: 6 }}>
-        <span className="gear-legend-item">
-          <span className="gear-legend-swatch" style={{ background: "var(--chart-indigo)" }} />
-          GCT (ms)
-        </span>
-        <span className="gear-legend-item">
-          <span className="gear-legend-swatch" style={{ background: "var(--amber)" }} />
-          Left Stance (%)
-        </span>
-        <span className="gear-legend-item">
-          <span className="gear-legend-dash" />
-          52.8% threshold
-        </span>
-      </div>
-
-      {activePoint && (
-        <div className="chart-tooltip" style={{ top: 8, right: 42 }}>
-          <strong>
-            {activePoint.date_string} · {activePoint.cumulative_km.toFixed(1)} km
-          </strong>
-          <div>
-            {activePoint.gct_ms != null ? `GCT ${activePoint.gct_ms.toFixed(1)} ms` : "GCT –"}
-            {" · "}
-            {activePoint.left_stance_balance_pct != null
-              ? `L Stance ${activePoint.left_stance_balance_pct.toFixed(2)}%`
-              : "L Stance –"}
-            {activePoint.vertical_oscillation_mm != null
-              ? ` · VO ${activePoint.vertical_oscillation_mm.toFixed(1)} mm`
-              : ""}
-          </div>
-        </div>
-      )}
-    </div>
-  );
 }
 
 export function GearView({
@@ -487,7 +84,6 @@ export function GearView({
   onOpenRecords,
 }: GearViewProps) {
   const [retiredOpen, setRetiredOpen] = useState(false);
-  const [expandedForensics, setExpandedForensics] = useState<Record<string, boolean>>({});
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [editInitialKm, setEditInitialKm] = useState("0");
@@ -610,23 +206,7 @@ export function GearView({
 
   const renderShoeCard = (card: GearShoeForensicsCard) => {
     const isEditing = editingId === card.id;
-    const isForensicsOpen = Boolean(expandedForensics[card.id]);
     const progressPct = Math.min(100, Math.max(0, card.wear_pct));
-    const early = card.biomechanics.early_baseline;
-    const recent = card.biomechanics.recent_window;
-    const gctDelta = formatDelta(early?.gct_ms, recent?.gct_ms, 1, "ms");
-    const voDelta = formatDelta(
-      early?.vertical_oscillation_mm,
-      recent?.vertical_oscillation_mm,
-      1,
-      "mm"
-    );
-    const stanceDelta = formatDelta(
-      early?.left_stance_over_52_8_pct,
-      recent?.left_stance_over_52_8_pct,
-      1,
-      "pp"
-    );
 
     return (
       <div key={card.id} className="card gear-shoe-card">
@@ -637,22 +217,13 @@ export function GearView({
               <span className={`pill ${mileageBandTone(card.mileage_band)}`}>
                 {mileageBandLabel(card.mileage_band)}
               </span>
-              {card.biomechanics.forensics_status === "ready" && (
-                <span className={`pill ${wearAlertTone(card.biomechanics.wear_alert)}`}>
-                  {wearAlertLabel(card.biomechanics.wear_alert)}
-                </span>
-              )}
               {card.includes_garmin_baseline && (
                 <span className="pill neutral gear-odometer-pill">Garmin odometer</span>
               )}
             </div>
             <div className="muted gear-card-meta">
               <span>
-                {card.run_count} runs
-                <span className="gear-meta-forensics-full">
-                  {" "}
-                  ({card.biomechanics.session_count} with 1Hz forensics)
-                </span>
+                {card.run_count} {card.run_count === 1 ? "run" : "runs"}
               </span>
               {card.includes_garmin_baseline && (
                 <span className="gear-odometer-meta">· Garmin odometer</span>
@@ -711,17 +282,6 @@ export function GearView({
           <div className="gear-gate-note">
             <ShieldAlert size={13} />
             <span>{card.gate_reason}</span>
-          </div>
-        )}
-
-        {card.biomechanics.alert_reasons.length > 0 && (
-          <div className={`gear-alert-list ${card.biomechanics.wear_alert}`}>
-            {card.biomechanics.alert_reasons.map((reason, i) => (
-              <div key={i} className="gear-alert-reason">
-                <AlertTriangle size={13} />
-                <span>{reason}</span>
-              </div>
-            ))}
           </div>
         )}
 
@@ -785,73 +345,6 @@ export function GearView({
             </div>
           </div>
         )}
-
-        <div className="gear-forensics-toggle-row">
-          <button
-            type="button"
-            className="gear-forensics-toggle"
-            onClick={() =>
-              setExpandedForensics((prev) => ({ ...prev, [card.id]: !prev[card.id] }))
-            }
-          >
-            {isForensicsOpen ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
-            <span>Wear Forensics</span>
-            <span className="muted" style={{ fontWeight: 400 }}>
-              {card.biomechanics.forensics_status === "building_baseline"
-                ? `Building baseline (${card.biomechanics.session_count}/4)`
-                : `${card.biomechanics.session_count} 1Hz runs · ${wearAlertLabel(card.biomechanics.wear_alert)}`}
-            </span>
-          </button>
-        </div>
-
-        {isForensicsOpen && (
-          <div className="gear-forensics-panel">
-            {card.biomechanics.forensics_status === "building_baseline" ? (
-              <div className="muted" style={{ fontSize: 12.5, marginBottom: 8 }}>
-                Building baseline: at least 4 runs with 1Hz running dynamics are required to score
-                cushioning degradation (currently {card.biomechanics.session_count}/4).
-              </div>
-            ) : (
-              <div className="gear-delta-grid">
-                <div className="gear-delta-box">
-                  <span className="gear-delta-label">Early vs Recent GCT</span>
-                  <strong>
-                    {early?.gct_ms != null ? `${early.gct_ms.toFixed(1)}` : "–"} →{" "}
-                    {recent?.gct_ms != null ? `${recent.gct_ms.toFixed(1)} ms` : "–"}
-                  </strong>
-                  {gctDelta && <span className="muted">Δ {gctDelta}</span>}
-                </div>
-                <div className="gear-delta-box">
-                  <span className="gear-delta-label">Left Stance &gt; 52.8%</span>
-                  <strong>
-                    {early?.left_stance_over_52_8_pct != null
-                      ? `${early.left_stance_over_52_8_pct.toFixed(1)}%`
-                      : "–"}{" "}
-                    →{" "}
-                    {recent?.left_stance_over_52_8_pct != null
-                      ? `${recent.left_stance_over_52_8_pct.toFixed(1)}%`
-                      : "–"}
-                  </strong>
-                  {stanceDelta && <span className="muted">Δ {stanceDelta}</span>}
-                </div>
-                <div className="gear-delta-box">
-                  <span className="gear-delta-label">Vertical Oscillation</span>
-                  <strong>
-                    {early?.vertical_oscillation_mm != null
-                      ? `${early.vertical_oscillation_mm.toFixed(1)}`
-                      : "–"}{" "}
-                    →{" "}
-                    {recent?.vertical_oscillation_mm != null
-                      ? `${recent.vertical_oscillation_mm.toFixed(1)} mm`
-                      : "–"}
-                  </strong>
-                  {voDelta && <span className="muted">Δ {voDelta}</span>}
-                </div>
-              </div>
-            )}
-            <ShoeWearForensicsChart card={card} />
-          </div>
-        )}
       </div>
     );
   };
@@ -860,11 +353,10 @@ export function GearView({
     <div className="gear-view">
       <div className="gear-header">
         <div>
-          <h2 className="gear-title-full">Gear &amp; Shoe Wear Forensics</h2>
-          <h2 className="gear-title-compact">Gear &amp; Shoe Wear</h2>
+          <h2 className="gear-title-full">Gear &amp; Shoe Rotation</h2>
+          <h2 className="gear-title-compact">Gear</h2>
           <p className="muted gear-subtitle" style={{ margin: "4px 0 0", fontSize: 13 }}>
-            Rotation eligibility, post-baseline mileage tracking &amp; offline 1Hz cushioning
-            degradation alerts.
+            Rotation eligibility, post-baseline mileage tracking &amp; retirement alerts.
           </p>
         </div>
       </div>
@@ -931,7 +423,7 @@ export function GearView({
 
       {loading && !snapshot && (
         <div className="card" style={{ padding: 20 }}>
-          <span className="muted">Loading shoe rotation &amp; wear forensics…</span>
+          <span className="muted">Loading shoe rotation &amp; mileage…</span>
         </div>
       )}
 

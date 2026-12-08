@@ -618,7 +618,7 @@ pub fn gemini_tool_declarations() -> Value {
         },
         {
             "name": "get_gear_forensics",
-            "description": "Return running shoe rotation mileage, retirement thresholds, mileage bands (fresh/mid/retire_soon/overdue), and offline 1Hz biomechanical cushioning degradation forensics (GCT, Left Stance > 52.8%, Vertical Oscillation drift).",
+            "description": "Return running shoe rotation mileage, retirement thresholds, mileage bands (fresh/mid/retire_soon/overdue), Readiness eligibility, and pending unnamed Garmin gear UUIDs.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
@@ -799,7 +799,7 @@ fn tool_status_label(name: &str) -> &'static str {
         "get_readiness_and_plan" => "Checking readiness gatekeeper & plan…",
         "get_lifetime_and_yearly_history" => "Auditing lifetime & 365-day training history…",
         "get_crosstraining_block_impact" => "Analyzing cross-training block impact…",
-        "get_gear_forensics" => "Inspecting shoe rotation & wear forensics…",
+        "get_gear_forensics" => "Inspecting shoe rotation & mileage…",
         "propose_coach_update" => "Drafting profile/plan update…",
         "propose_calendar_action" => "Drafting calendar action proposal…",
         "query_run_slice" => "Inspecting run kilometer slice…",
@@ -6664,6 +6664,8 @@ mod tests {
         assert!(volatile.contains("=== GEAR & SHOE WEAR ==="));
         assert!(volatile.contains("Superblast 3"));
         assert!(volatile.contains("RETIRE_SOON"));
+        assert!(!volatile.contains("DEGRADING"));
+        assert!(!volatile.contains("WEAR ALERT"));
         assert!(volatile.contains("Pending unnamed gear: 1"));
         assert!(volatile.contains("99999999"));
         assert!(!volatile.contains("Retired Pair"));
@@ -6682,6 +6684,7 @@ mod tests {
         );
         assert_eq!(tool_active["shoes"].as_array().map(|a| a.len()), Some(1));
         assert_eq!(tool_active["shoes"][0]["name"], "Superblast 3");
+        assert!(tool_active["shoes"][0].get("biomechanics").is_none());
 
         let tool_all = execute_tool(
             "get_gear_forensics",

@@ -7491,7 +7491,7 @@ export default function App() {
                       </span>
                     ) : null}
                   </span>
-                  <span className="utility-sheet-sub">Shoes, mileage &amp; wear alerts</span>
+                  <span className="utility-sheet-sub">Shoes, mileage &amp; retirement alerts</span>
                 </span>
                 <ChevronRight size={16} className="utility-sheet-chevron" />
               </button>

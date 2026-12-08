@@ -13,19 +13,6 @@ use std::path::{Path, PathBuf};
 pub const GEAR_FIT_INDEX_FILENAME: &str = "gear_fit_index.json";
 pub const GEAR_FIT_INDEX_VERSION: u32 = 1;
 
-pub const MINIMUM_BIOMECHANICAL_SESSIONS: usize = 4;
-pub const LEFT_STANCE_IMBALANCE_THRESHOLD_PCT: f64 = 52.8;
-
-pub const DEGRADING_GCT_DELTA_MS: f64 = 6.0;
-pub const DEGRADING_VO_DELTA_MM: f64 = 4.0;
-pub const DEGRADING_VO_DELTA_PCT: f64 = 5.0;
-pub const DEGRADING_STANCE_OVER_52_8_DELTA_PP: f64 = 5.0;
-
-pub const WATCH_GCT_DELTA_MS: f64 = 3.6;
-pub const WATCH_VO_DELTA_MM: f64 = 2.4;
-pub const WATCH_VO_DELTA_PCT: f64 = 3.0;
-pub const WATCH_STANCE_OVER_52_8_DELTA_PP: f64 = 3.0;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MileageBand {
@@ -58,43 +45,10 @@ impl MileageBand {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ForensicsStatus {
-    BuildingBaseline,
-    Ready,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WearAlert {
-    Nominal,
-    Watch,
-    Degrading,
-}
-
-impl WearAlert {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Nominal => "nominal",
-            Self::Watch => "watch",
-            Self::Degrading => "degrading",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GearFitIndexEntry {
     #[serde(default)]
     pub gear_uuids: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gct_ms: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub left_stance_balance_pct: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub left_stance_over_52_8_pct: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vertical_oscillation_mm: Option<f64>,
     #[serde(default)]
     pub parser_version: u32,
 }
@@ -114,17 +68,8 @@ impl GearFitIndexEntry {
                 uuids.push(formatted);
             }
         }
-        let bio = track.forensic_telemetry.as_ref();
         Self {
             gear_uuids: uuids,
-            gct_ms: bio.and_then(|b| b.gct_ms.as_ref()).map(|m| m.mean),
-            left_stance_balance_pct: bio
-                .and_then(|b| b.stance_balance_l_pct.as_ref())
-                .map(|m| m.mean),
-            left_stance_over_52_8_pct: bio.and_then(|b| b.left_stance_over_52_8_pct),
-            vertical_oscillation_mm: bio
-                .and_then(|b| b.vertical_oscillation_mm.as_ref())
-                .map(|m| m.mean),
             parser_version: track.parser_version,
         }
     }
@@ -152,48 +97,6 @@ impl Default for GearFitIndexFile {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BiomechanicsWindowSummary {
-    pub session_count: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gct_ms: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub left_stance_balance_pct: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub left_stance_over_52_8_pct: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vertical_oscillation_mm: Option<f64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ShoeWearPoint {
-    pub activity_id: i64,
-    pub date: String,
-    pub date_string: String,
-    pub cumulative_km: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gct_ms: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub left_stance_balance_pct: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub left_stance_over_52_8_pct: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vertical_oscillation_mm: Option<f64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ShoeBiomechanicsForensics {
-    pub forensics_status: ForensicsStatus,
-    pub wear_alert: WearAlert,
-    pub alert_reasons: Vec<String>,
-    pub session_count: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub early_baseline: Option<BiomechanicsWindowSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recent_window: Option<BiomechanicsWindowSummary>,
-    pub series: Vec<ShoeWearPoint>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GearShoeForensicsCard {
     pub id: String,
     pub uuid: String,
@@ -215,7 +118,6 @@ pub struct GearShoeForensicsCard {
     pub includes_garmin_baseline: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_reason: Option<String>,
-    pub biomechanics: ShoeBiomechanicsForensics,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -987,31 +889,6 @@ pub fn compute_gear_forensics(
             }
         });
 
-        let mut cumulative_km = initial_km;
-        let mut series = Vec::new();
-        for (run, dt) in matched_runs {
-            cumulative_km += run.distance_km().max(0.0);
-            if let Some(bio) = fit_index.entries.get(&run.garmin_id) {
-                if bio.gct_ms.is_some()
-                    || bio.left_stance_balance_pct.is_some()
-                    || bio.left_stance_over_52_8_pct.is_some()
-                    || bio.vertical_oscillation_mm.is_some()
-                {
-                    series.push(ShoeWearPoint {
-                        activity_id: run.garmin_id,
-                        date: dt.to_rfc3339(),
-                        date_string: dt.format("%Y-%m-%d").to_string(),
-                        cumulative_km: round2(cumulative_km),
-                        gct_ms: bio.gct_ms.map(round1),
-                        left_stance_balance_pct: bio.left_stance_balance_pct.map(round2),
-                        left_stance_over_52_8_pct: bio.left_stance_over_52_8_pct.map(round1),
-                        vertical_oscillation_mm: bio.vertical_oscillation_mm.map(round1),
-                    });
-                }
-            }
-        }
-
-        let biomechanics = evaluate_biomechanics(series);
         cards.push(GearShoeForensicsCard {
             id: key.clone(),
             uuid: key,
@@ -1030,7 +907,6 @@ pub fn compute_gear_forensics(
             matched_run_count: matched_runs.len(),
             includes_garmin_baseline,
             gate_reason: item.resolved_gate_reason(),
-            biomechanics,
         });
     }
 
@@ -1058,10 +934,7 @@ pub fn compute_gear_forensics(
     let total_logged_km = round2(cards.iter().map(|s| s.logged_km).sum());
     let active_alert_count = active_shoes
         .iter()
-        .filter(|s| {
-            s.biomechanics.wear_alert != WearAlert::Nominal
-                || matches!(s.mileage_band, MileageBand::RetireSoon | MileageBand::Overdue)
-        })
+        .filter(|s| matches!(s.mileage_band, MileageBand::RetireSoon | MileageBand::Overdue))
         .count();
 
     GearForensicsSnapshot {
@@ -1077,135 +950,11 @@ pub fn compute_gear_forensics(
     }
 }
 
-pub fn evaluate_biomechanics(series: Vec<ShoeWearPoint>) -> ShoeBiomechanicsForensics {
-    if series.len() < MINIMUM_BIOMECHANICAL_SESSIONS {
-        return ShoeBiomechanicsForensics {
-            forensics_status: ForensicsStatus::BuildingBaseline,
-            wear_alert: WearAlert::Nominal,
-            alert_reasons: Vec::new(),
-            session_count: series.len(),
-            early_baseline: None,
-            recent_window: None,
-            series,
-        };
-    }
-
-    let early_count = ((series.len() as f64) * 0.30).floor().max(2.0) as usize;
-    let early_slice = &series[..early_count.min(series.len())];
-    let recent_start = series.len().saturating_sub(3);
-    let recent_slice = &series[recent_start..];
-
-    let early_summary = summarize_window(early_slice);
-    let recent_summary = summarize_window(recent_slice);
-
-    let mut degrading_reasons = Vec::new();
-    let mut watch_reasons = Vec::new();
-
-    if let (Some(e_gct), Some(r_gct)) = (early_summary.gct_ms, recent_summary.gct_ms) {
-        let delta = round1(r_gct - e_gct);
-        if delta >= DEGRADING_GCT_DELTA_MS {
-            degrading_reasons.push(format!("GCT drifted +{delta:.1} ms ({e_gct:.1} → {r_gct:.1} ms)"));
-        } else if delta >= WATCH_GCT_DELTA_MS {
-            watch_reasons.push(format!("GCT trending up +{delta:.1} ms ({e_gct:.1} → {r_gct:.1} ms)"));
-        }
-    }
-
-    if let (Some(e_vo), Some(r_vo)) = (
-        early_summary.vertical_oscillation_mm,
-        recent_summary.vertical_oscillation_mm,
-    ) {
-        let delta_mm = round1(r_vo - e_vo);
-        let delta_pct = if e_vo > 0.0 {
-            round1(((r_vo - e_vo) / e_vo) * 100.0)
-        } else {
-            0.0
-        };
-        if delta_mm >= DEGRADING_VO_DELTA_MM || delta_pct >= DEGRADING_VO_DELTA_PCT {
-            degrading_reasons.push(format!("Vert Osc drifted +{delta_mm:.1} mm (+{delta_pct:.1}%)"));
-        } else if delta_mm >= WATCH_VO_DELTA_MM || delta_pct >= WATCH_VO_DELTA_PCT {
-            watch_reasons.push(format!("Vert Osc trending up +{delta_mm:.1} mm (+{delta_pct:.1}%)"));
-        }
-    }
-
-    let mut stance_degrading = false;
-    if let (Some(e_over), Some(r_over)) = (
-        early_summary.left_stance_over_52_8_pct,
-        recent_summary.left_stance_over_52_8_pct,
-    ) {
-        let delta_pp = round1(r_over - e_over);
-        if delta_pp >= DEGRADING_STANCE_OVER_52_8_DELTA_PP {
-            stance_degrading = true;
-            degrading_reasons.push(format!(
-                "Left Stance > 52.8% rose +{delta_pp:.1} pp ({e_over:.1}% → {r_over:.1}%)"
-            ));
-        } else if delta_pp >= WATCH_STANCE_OVER_52_8_DELTA_PP {
-            watch_reasons.push(format!(
-                "Left Stance > 52.8% rose +{delta_pp:.1} pp ({e_over:.1}% → {r_over:.1}%)"
-            ));
-        }
-    }
-    if !stance_degrading {
-        if let (Some(e_mean), Some(r_mean)) = (
-            early_summary.left_stance_balance_pct,
-            recent_summary.left_stance_balance_pct,
-        ) {
-            if e_mean <= LEFT_STANCE_IMBALANCE_THRESHOLD_PCT
-                && r_mean > LEFT_STANCE_IMBALANCE_THRESHOLD_PCT
-            {
-                degrading_reasons.push(format!(
-                    "Mean Left Stance crossed 52.8% ({e_mean:.2}% → {r_mean:.2}%)"
-                ));
-            }
-        }
-    }
-
-    let (wear_alert, alert_reasons) = if !degrading_reasons.is_empty() {
-        degrading_reasons.extend(watch_reasons);
-        (WearAlert::Degrading, degrading_reasons)
-    } else if !watch_reasons.is_empty() {
-        (WearAlert::Watch, watch_reasons)
-    } else {
-        (WearAlert::Nominal, Vec::new())
-    };
-
-    ShoeBiomechanicsForensics {
-        forensics_status: ForensicsStatus::Ready,
-        wear_alert,
-        alert_reasons,
-        session_count: series.len(),
-        early_baseline: Some(early_summary),
-        recent_window: Some(recent_summary),
-        series,
-    }
-}
-
-fn summarize_window(points: &[ShoeWearPoint]) -> BiomechanicsWindowSummary {
-    let gcts: Vec<f64> = points.iter().filter_map(|p| p.gct_ms).collect();
-    let stances: Vec<f64> = points.iter().filter_map(|p| p.left_stance_balance_pct).collect();
-    let overs: Vec<f64> = points.iter().filter_map(|p| p.left_stance_over_52_8_pct).collect();
-    let vos: Vec<f64> = points.iter().filter_map(|p| p.vertical_oscillation_mm).collect();
-    BiomechanicsWindowSummary {
-        session_count: points.len(),
-        gct_ms: mean(&gcts).map(round1),
-        left_stance_balance_pct: mean(&stances).map(round2),
-        left_stance_over_52_8_pct: mean(&overs).map(round1),
-        vertical_oscillation_mm: mean(&vos).map(round1),
-    }
-}
-
 fn status_sort_rank(status: &str) -> u8 {
     match status {
         "eligible" => 0,
         "gated" => 1,
         _ => 2,
-    }
-}
-
-fn mean(values: &[f64]) -> Option<f64> {
-    if values.is_empty() {
-        None
-    } else {
-        Some(values.iter().sum::<f64>() / values.len() as f64)
     }
 }
 
@@ -1260,18 +1009,7 @@ pub fn compact_coach_summary(snapshot: &GearForensicsSnapshot) -> Option<String>
             shoe.wear_pct,
             shoe.mileage_band.as_str()
         );
-        if shoe.biomechanics.wear_alert != WearAlert::Nominal {
-            let reason_suffix = shoe
-                .biomechanics
-                .alert_reasons
-                .first()
-                .map(|r| format!(" — {r}"))
-                .unwrap_or_default();
-            line.push_str(&format!(
-                " | WEAR ALERT: {}{reason_suffix}",
-                shoe.biomechanics.wear_alert.as_str().to_uppercase()
-            ));
-        } else if matches!(shoe.mileage_band, MileageBand::RetireSoon | MileageBand::Overdue) {
+        if matches!(shoe.mileage_band, MileageBand::RetireSoon | MileageBand::Overdue) {
             line.push_str(&format!(
                 " | MILEAGE ALERT: {}",
                 shoe.mileage_band.as_str().to_uppercase()
@@ -1315,19 +1053,6 @@ pub fn tool_payload_json(snapshot: &GearForensicsSnapshot, include_retired: bool
     let shoe_rows: Vec<Value> = selected
         .into_iter()
         .map(|shoe| {
-            let mut bio = json!({
-                "forensics_status": shoe.biomechanics.forensics_status,
-                "wear_alert": shoe.biomechanics.wear_alert,
-                "session_count": shoe.biomechanics.session_count,
-                "alert_reasons": shoe.biomechanics.alert_reasons,
-            });
-            if let Some(ref early) = shoe.biomechanics.early_baseline {
-                bio["early_baseline"] = serde_json::to_value(early).unwrap_or(Value::Null);
-            }
-            if let Some(ref recent) = shoe.biomechanics.recent_window {
-                bio["recent_window"] = serde_json::to_value(recent).unwrap_or(Value::Null);
-            }
-
             let mut row = json!({
                 "id": shoe.id,
                 "uuid": shoe.uuid,
@@ -1343,7 +1068,6 @@ pub fn tool_payload_json(snapshot: &GearForensicsSnapshot, include_retired: bool
                 "run_count": shoe.run_count,
                 "matched_run_count": shoe.matched_run_count,
                 "includes_garmin_baseline": shoe.includes_garmin_baseline,
-                "biomechanics": bio,
             });
             if let Some(ref last_used) = shoe.last_used_date {
                 row["last_used_date"] = json!(last_used);
@@ -1372,7 +1096,6 @@ pub fn tool_payload_json(snapshot: &GearForensicsSnapshot, include_retired: bool
         "shoes": shoe_rows,
     })
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1592,7 +1315,6 @@ mod tests {
         let loaded = load_gear_fit_index(store.root());
         let entry = loaded.entries.get(&501).expect("index entry persisted");
         assert_eq!(entry.gear_uuids, vec![unknown_uuid.to_string()]);
-        assert_eq!(entry.gct_ms, Some(232.0));
 
         // Add one retired shoe in gear_inventory.json to verify Readiness excludes retired
         let retired_uuid = "00000000-1111-2222-3333-444444444444";
@@ -1681,75 +1403,69 @@ mod tests {
     }
 
     #[test]
-    fn biomechanics_forensics_building_baseline_watch_and_degrading() {
-        let mk_pts = |rows: Vec<(f64, f64, f64, f64)>| -> Vec<ShoeWearPoint> {
-            rows.into_iter()
-                .enumerate()
-                .map(|(i, (gct, stance, over528, vo))| ShoeWearPoint {
-                    activity_id: (i + 1) as i64,
-                    date: format!("2026-11-{:02}T07:00:00Z", i + 1),
-                    date_string: format!("2026-11-{:02}", i + 1),
-                    cumulative_km: ((i + 1) * 10) as f64,
-                    gct_ms: Some(gct),
-                    left_stance_balance_pct: Some(stance),
-                    left_stance_over_52_8_pct: Some(over528),
-                    vertical_oscillation_mm: Some(vo),
-                })
-                .collect()
+    fn active_alert_count_and_coach_summary_report_only_mileage_alerts() {
+        let now = parse_iso8601_utc(Some("2026-12-04T12:00:00Z")).unwrap();
+        let mut items = HashMap::new();
+        items.insert(
+            "shoe-fresh".to_string(),
+            GearItem {
+                garmin: None,
+                alias: Some("Fresh Daily".to_string()),
+                notes: None,
+                eligibility: Some(GearEligibility::Simple("eligible".to_string())),
+                pending_naming: None,
+                retirement_threshold_km: Some(600.0),
+                initial_km: Some(120.0),
+                gate_reason: None,
+            },
+        );
+        items.insert(
+            "shoe-soon".to_string(),
+            GearItem {
+                garmin: None,
+                alias: Some("Retire Soon Pair".to_string()),
+                notes: None,
+                eligibility: Some(GearEligibility::Simple("eligible".to_string())),
+                pending_naming: None,
+                retirement_threshold_km: Some(500.0),
+                initial_km: Some(460.0),
+                gate_reason: None,
+            },
+        );
+        items.insert(
+            "shoe-overdue".to_string(),
+            GearItem {
+                garmin: None,
+                alias: Some("Overdue Pair".to_string()),
+                notes: None,
+                eligibility: Some(GearEligibility::Simple("gated".to_string())),
+                pending_naming: None,
+                retirement_threshold_km: Some(600.0),
+                initial_km: Some(620.0),
+                gate_reason: Some("Treadmill only".to_string()),
+            },
+        );
+        let inv = GearInventoryFile {
+            version: 1,
+            revision: 1,
+            updated_at: "2026-12-04T10:00:00Z".to_string(),
+            updated_by: "test".to_string(),
+            items,
+            pending: Vec::new(),
         };
 
-        // 1) < 4 sessions => building_baseline
-        let few = evaluate_biomechanics(mk_pts(vec![
-            (230.0, 50.0, 1.0, 80.0),
-            (231.0, 50.0, 1.0, 80.0),
-            (232.0, 50.0, 1.0, 80.0),
-        ]));
-        assert_eq!(few.forensics_status, ForensicsStatus::BuildingBaseline);
-        assert_eq!(few.wear_alert, WearAlert::Nominal);
+        let snap = compute_gear_forensics(Some(&inv), &[], &GearFitIndexFile::default(), None, now);
+        assert_eq!(snap.active_alert_count, 2);
+        let summary = compact_coach_summary(&snap).unwrap();
+        assert!(summary.contains("MILEAGE ALERT: RETIRE_SOON"));
+        assert!(summary.contains("MILEAGE ALERT: OVERDUE"));
+        assert!(!summary.contains("WEAR ALERT"));
+        assert!(!summary.contains("DEGRADING"));
 
-        // 2) Watch (+3.8 ms GCT)
-        let watch = evaluate_biomechanics(mk_pts(vec![
-            (230.0, 50.2, 1.0, 80.0),
-            (230.0, 50.2, 1.0, 80.0),
-            (231.0, 50.2, 1.0, 80.0),
-            (233.8, 50.4, 2.0, 80.5),
-            (233.8, 50.4, 2.0, 80.5),
-            (233.8, 50.4, 2.0, 80.5),
-        ]));
-        assert_eq!(watch.forensics_status, ForensicsStatus::Ready);
-        assert_eq!(watch.wear_alert, WearAlert::Watch);
-
-        // 3) Degrading (+6.2 ms GCT)
-        let deg_gct = evaluate_biomechanics(mk_pts(vec![
-            (230.0, 50.2, 1.0, 80.0),
-            (230.0, 50.2, 1.0, 80.0),
-            (231.0, 50.2, 1.0, 80.0),
-            (236.2, 50.5, 2.0, 80.0),
-            (236.2, 50.5, 2.0, 80.0),
-            (236.2, 50.5, 2.0, 80.0),
-        ]));
-        assert_eq!(deg_gct.wear_alert, WearAlert::Degrading);
-
-        // 4) Degrading (+4.5 mm VO)
-        let deg_vo = evaluate_biomechanics(mk_pts(vec![
-            (230.0, 50.2, 1.0, 80.0),
-            (230.0, 50.2, 1.0, 80.0),
-            (231.0, 50.2, 1.0, 80.0),
-            (230.5, 50.2, 1.0, 84.5),
-            (230.5, 50.2, 1.0, 84.5),
-            (230.5, 50.2, 1.0, 84.5),
-        ]));
-        assert_eq!(deg_vo.wear_alert, WearAlert::Degrading);
-
-        // 5) Degrading (Left Stance > 52.8% delta >= +5.0 pp)
-        let deg_stance = evaluate_biomechanics(mk_pts(vec![
-            (230.0, 50.5, 2.0, 80.0),
-            (230.0, 50.5, 2.0, 80.0),
-            (230.0, 50.5, 2.0, 80.0),
-            (230.5, 53.0, 8.0, 80.0),
-            (230.5, 53.0, 8.0, 80.0),
-            (230.5, 53.0, 8.0, 80.0),
-        ]));
-        assert_eq!(deg_stance.wear_alert, WearAlert::Degrading);
+        let payload = tool_payload_json(&snap, false);
+        assert_eq!(payload["active_summary"]["active_alert_count"], 2);
+        for row in payload["shoes"].as_array().unwrap() {
+            assert!(row.get("biomechanics").is_none());
+        }
     }
 }

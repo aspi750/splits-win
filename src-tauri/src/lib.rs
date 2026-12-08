@@ -479,7 +479,7 @@ async fn perform_full_garmin_sync(
     let all_activities_for_gear = db.list_activities(20_000).map_err(|e| e.to_string())?;
     let mut fit_index = gear::backfill_index_from_db_fit_tracks(store.root(), &db);
 
-    // Piggyback lightweight .FIT gear/biomechanics indexing on incremental sync
+    // Piggyback lightweight .FIT gear UUID indexing on incremental sync
     // (capped to 5 newly synced unindexed non-HYROX running activities so sync stays fast).
     if !needs_lifetime && !synced_activities.is_empty() && CredentialStore::read_garmin_key().is_some()
     {
