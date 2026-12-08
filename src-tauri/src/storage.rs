@@ -1123,6 +1123,8 @@ pub struct CredentialsFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uiserver_auth_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intervals_icu_api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub google_drive_client_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub google_drive_client_secret: Option<String>,
@@ -1150,6 +1152,7 @@ enum CredentialField {
     Garmin,
     Gemini,
     UIServer,
+    IntervalsIcu,
 }
 
 impl CredentialField {
@@ -1158,6 +1161,7 @@ impl CredentialField {
             GARMIN_ACCOUNT => CredentialField::Garmin,
             GEMINI_ACCOUNT => CredentialField::Gemini,
             UISERVER_ACCOUNT => CredentialField::UIServer,
+            INTERVALS_ICU_ACCOUNT => CredentialField::IntervalsIcu,
             _ => CredentialField::Gemini,
         }
     }
@@ -1283,6 +1287,7 @@ impl CredentialStore {
             CredentialField::Garmin => creds.garmin_personal_api_key = opt,
             CredentialField::Gemini => creds.gemini_api_key = opt,
             CredentialField::UIServer => creds.uiserver_auth_token = opt,
+            CredentialField::IntervalsIcu => creds.intervals_icu_api_key = opt,
         }
         if bump_api_keys_ts {
             creds.api_keys_updated_at = Some(chrono::Utc::now().to_rfc3339());
@@ -1297,6 +1302,7 @@ impl CredentialStore {
             CredentialField::Garmin => creds.garmin_personal_api_key,
             CredentialField::Gemini => creds.gemini_api_key,
             CredentialField::UIServer => creds.uiserver_auth_token,
+            CredentialField::IntervalsIcu => creds.intervals_icu_api_key,
         };
         val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
     }
@@ -1311,6 +1317,7 @@ impl CredentialStore {
             CredentialField::Garmin => creds.garmin_personal_api_key = None,
             CredentialField::Gemini => creds.gemini_api_key = None,
             CredentialField::UIServer => creds.uiserver_auth_token = None,
+            CredentialField::IntervalsIcu => creds.intervals_icu_api_key = None,
         }
         Self::write_file_unlocked(path, &creds)
     }
@@ -1365,6 +1372,18 @@ impl CredentialStore {
 
     pub fn delete_uiserver_token_at(path: &Path) -> Result<(), StorageError> {
         Self::delete_field_at(path, CredentialField::UIServer)
+    }
+
+    pub fn save_intervals_key_at(path: &Path, value: &str) -> Result<(), StorageError> {
+        Self::save_field_at(path, CredentialField::IntervalsIcu, value)
+    }
+
+    pub fn read_intervals_key_at(path: &Path) -> Option<String> {
+        Self::read_field_at(path, CredentialField::IntervalsIcu)
+    }
+
+    pub fn delete_intervals_key_at(path: &Path) -> Result<(), StorageError> {
+        Self::delete_field_at(path, CredentialField::IntervalsIcu)
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1472,11 +1491,27 @@ impl CredentialStore {
         Ok(())
     }
 
+    pub fn save_intervals_key(value: &str) -> Result<(), StorageError> {
+        let path = Self::default_credentials_path();
+        Self::save_intervals_key_at(&path, value)
+    }
+
+    pub fn read_intervals_key() -> Option<String> {
+        let path = Self::default_credentials_path();
+        Self::read_intervals_key_at(&path)
+    }
+
+    pub fn delete_intervals_key() -> Result<(), StorageError> {
+        let path = Self::default_credentials_path();
+        Self::delete_intervals_key_at(&path)
+    }
+
     pub fn save_secret(_service: &str, account: &str, value: &str) -> Result<(), StorageError> {
         match CredentialField::from_account(account) {
             CredentialField::Garmin => Self::save_garmin_key(value),
             CredentialField::Gemini => Self::save_gemini_key(value),
             CredentialField::UIServer => Self::save_uiserver_token(value),
+            CredentialField::IntervalsIcu => Self::save_intervals_key(value),
         }
     }
 
@@ -1485,6 +1520,7 @@ impl CredentialStore {
             CredentialField::Garmin => Self::read_garmin_key(),
             CredentialField::Gemini => Self::read_gemini_key(),
             CredentialField::UIServer => Self::read_uiserver_token(),
+            CredentialField::IntervalsIcu => Self::read_intervals_key(),
         }
     }
 
@@ -1493,6 +1529,7 @@ impl CredentialStore {
             CredentialField::Garmin => Self::delete_garmin_key(),
             CredentialField::Gemini => Self::delete_gemini_key(),
             CredentialField::UIServer => Self::delete_uiserver_token(),
+            CredentialField::IntervalsIcu => Self::delete_intervals_key(),
         }
     }
 

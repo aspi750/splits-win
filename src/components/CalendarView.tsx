@@ -16,6 +16,7 @@ import {
   Ruler,
   ShieldAlert,
   Sparkles,
+  Watch,
   X,
 } from "lucide-react";
 import {
@@ -24,6 +25,7 @@ import {
   type CalendarDataPayload,
   type CalendarOutcomeEntry,
   type DailyLoadPoint,
+  type IntervalsPushResult,
   type PlanSession,
   type WorkoutExportPayload,
 } from "../types";
@@ -65,6 +67,8 @@ interface CalendarViewProps {
   data: CalendarDataPayload | null;
   loading: boolean;
   error: string | null;
+  hasIntervalsKey: boolean;
+  onOpenSettings: () => void;
   onRefresh: () => Promise<void>;
   onOpenActivity: (garminId: number) => void;
   onAnalyzeActivity: (activity: ActivityRecord) => void;
@@ -347,6 +351,8 @@ export function CalendarView({
   data,
   loading,
   error,
+  hasIntervalsKey,
+  onOpenSettings,
   onRefresh,
   onOpenActivity,
   onAnalyzeActivity,
@@ -363,8 +369,14 @@ export function CalendarView({
   const [anchorDate, setAnchorDate] = useState<Date>(() => new Date());
   const todayKey = useMemo(() => toIsoDateLocal(new Date()), []);
   const anchorKey = useMemo(() => toIsoDateLocal(anchorDate), [anchorDate]);
-  const [banner, setBanner] = useState<{ text: string; isError: boolean } | null>(null);
+  const [banner, setBanner] = useState<{ text: string; isError: boolean; showSettings?: boolean } | null>(null);
   const [busyAction, setBusyAction] = useState(false);
+  const [pushingGarmin, setPushingGarmin] = useState(false);
+  const [popoutPushFeedback, setPopoutPushFeedback] = useState<{
+    text: string;
+    isError: boolean;
+    showSettings?: boolean;
+  } | null>(null);
 
   // Event Pop-Out states
   const [popoutSession, setPopoutSession] = useState<PlanSession | null>(null);
@@ -654,6 +666,58 @@ export function CalendarView({
     }
   }
 
+  async function handlePushSessionToGarmin(session: PlanSession) {
+    if (!hasIntervalsKey) {
+      const msg = "Intervals.icu API key not set. Add it in Settings to push workouts wirelessly.";
+      setPopoutPushFeedback({ text: msg, isError: true, showSettings: true });
+      setBanner({ text: msg, isError: true, showSettings: true });
+      return;
+    }
+    setPushingGarmin(true);
+    setPopoutPushFeedback(null);
+    setBanner(null);
+    try {
+      await invoke<IntervalsPushResult>("push_session_to_intervals", { sessionId: session.id });
+      const msg = "Pushed to Intervals.icu → syncs to Garmin watch";
+      setPopoutPushFeedback({ text: msg, isError: false });
+      setBanner({ text: `${msg} (${resolvedSessionTitle(session)}).`, isError: false });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const missingKey = msg.toLowerCase().includes("api key not configured");
+      setPopoutPushFeedback({ text: msg, isError: true, showSettings: missingKey });
+      setBanner({ text: msg, isError: true, showSettings: missingKey });
+    } finally {
+      setPushingGarmin(false);
+    }
+  }
+
+  async function handlePushNext7DaysToGarmin() {
+    if (!hasIntervalsKey) {
+      setBanner({
+        text: "Intervals.icu API key not set. Add it in Settings to push workouts wirelessly.",
+        isError: true,
+        showSettings: true,
+      });
+      return;
+    }
+    setPushingGarmin(true);
+    setBanner(null);
+    try {
+      const res = await invoke<IntervalsPushResult>("push_next_7d_to_intervals");
+      const label = res.pushed_count === 1 ? "1 workout" : `${res.pushed_count} workouts`;
+      setBanner({
+        text: `Pushed ${label} to Intervals.icu → syncs to Garmin watch.`,
+        isError: false,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const missingKey = msg.toLowerCase().includes("api key not configured");
+      setBanner({ text: msg, isError: true, showSettings: missingKey });
+    } finally {
+      setPushingGarmin(false);
+    }
+  }
+
   function computeWeekStats(weekDates: Date[]) {
     const keys = weekDates.map(toIsoDateLocal);
     const weekActs = keys.flatMap((k) => activitiesByDay.get(k) ?? []);
@@ -753,6 +817,7 @@ export function CalendarView({
         }}
         onClick={(e) => {
           e.stopPropagation();
+          setPopoutPushFeedback(null);
           setPopoutSession(s);
         }}
         title={`${resolvedSessionTitle(s)} (${status})`}
@@ -849,6 +914,23 @@ export function CalendarView({
           <button
             type="button"
             className="secondary cal-export-plan-btn"
+            disabled={!plan || plan.sessions.length === 0 || pushingGarmin}
+            onClick={() => void handlePushNext7DaysToGarmin()}
+            title="Push planned workouts in the next 7 days to Intervals.icu for Garmin watch sync"
+          >
+            <Watch size={14} />
+            <span>
+              {pushingGarmin
+                ? "Pushing…"
+                : isFoldedPhone
+                ? "Push 7d"
+                : "Push Next 7 Days"}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="secondary cal-export-plan-btn"
             disabled={!plan || plan.sessions.length === 0}
             onClick={() => void handleExportPlanICS()}
             title="Export active plan.json as .ics"
@@ -880,9 +962,24 @@ export function CalendarView({
       {banner && (
         <div className={`cal-banner ${banner.isError ? "error" : "success"}`}>
           <span>{banner.text}</span>
-          <button type="button" className="cal-banner-close" onClick={() => setBanner(null)}>
-            <X size={14} />
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {banner.showSettings && (
+              <button
+                type="button"
+                className="secondary"
+                style={{ padding: "3px 8px", fontSize: 12 }}
+                onClick={() => {
+                  setBanner(null);
+                  onOpenSettings();
+                }}
+              >
+                Open Settings
+              </button>
+            )}
+            <button type="button" className="cal-banner-close" onClick={() => setBanner(null)}>
+              <X size={14} />
+            </button>
+          </div>
         </div>
       )}
 
@@ -923,7 +1020,10 @@ export function CalendarView({
                         type="button"
                         className="card cal-day-event-card"
                         style={{ borderColor: clr.border }}
-                        onClick={() => setPopoutSession(session)}
+                        onClick={() => {
+                          setPopoutPushFeedback(null);
+                          setPopoutSession(session);
+                        }}
                       >
                         <div className="cal-session-top">
                           <div style={{ textAlign: "left" }}>
@@ -1286,7 +1386,15 @@ export function CalendarView({
                   <MessageSquare size={13} /> Ask Coach to Swap
                 </button>
 
-                <div className="cal-action-row">
+                <div className="cal-action-row-3">
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={pushingGarmin}
+                    onClick={() => void handlePushSessionToGarmin(popoutSession)}
+                  >
+                    <Watch size={13} /> {pushingGarmin ? "Pushing…" : "Push to Garmin"}
+                  </button>
                   <button
                     type="button"
                     className="secondary"
@@ -1302,6 +1410,27 @@ export function CalendarView({
                     <Download size={13} /> Export .FIT (USB)
                   </button>
                 </div>
+                {popoutPushFeedback && (
+                  <div
+                    className={`cal-banner ${popoutPushFeedback.isError ? "error" : "success"}`}
+                    style={{ marginTop: 2 }}
+                  >
+                    <span>{popoutPushFeedback.text}</span>
+                    {popoutPushFeedback.showSettings && (
+                      <button
+                        type="button"
+                        className="secondary"
+                        style={{ padding: "3px 8px", fontSize: 12, flexShrink: 0 }}
+                        onClick={() => {
+                          setPopoutSession(null);
+                          onOpenSettings();
+                        }}
+                      >
+                        Open Settings
+                      </button>
+                    )}
+                  </div>
+                )}
                 <div className="cal-fit-note">{FIT_USB_HELPER_NOTE}</div>
               </div>
             </div>

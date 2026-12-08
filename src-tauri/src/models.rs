@@ -7,6 +7,7 @@ pub const GARMIN_KEYRING_SERVICE: &str = "splits-coach-garmin-api-key";
 pub const GARMIN_ACCOUNT: &str = "garmin-personal-api-key";
 pub const GEMINI_ACCOUNT: &str = "gemini_api_key";
 pub const UISERVER_ACCOUNT: &str = "uiserver-auth-token";
+pub const INTERVALS_ICU_ACCOUNT: &str = "intervals_icu_api_key";
 pub const DEFAULT_GEMINI_MODEL_ID: &str = "gemini-4-hydrogen";
 pub const DEFAULT_GEMINI_THINKING_LEVEL: &str = "MEDIUM";
 

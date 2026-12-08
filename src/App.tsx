@@ -500,6 +500,10 @@ export default function App() {
   const [showSettingsGeminiKey, setShowSettingsGeminiKey] = useState(false);
   const [geminiVerifyBusy, setGeminiVerifyBusy] = useState(false);
   const [geminiVerifyStatus, setGeminiVerifyStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [intervalsKeyInput, setIntervalsKeyInput] = useState("");
+  const [showSettingsIntervalsKey, setShowSettingsIntervalsKey] = useState(false);
+  const [intervalsTestBusy, setIntervalsTestBusy] = useState(false);
+  const [intervalsStatus, setIntervalsStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [confirmCleanSlate, setConfirmCleanSlate] = useState(false);
   const [cleanSlateBusy, setCleanSlateBusy] = useState(false);
 
@@ -3804,6 +3808,8 @@ export default function App() {
               data={calendarData}
               loading={calendarLoading}
               error={calendarError}
+              hasIntervalsKey={Boolean(state.has_intervals_api_key)}
+              onOpenSettings={() => setTab("settings")}
               onRefresh={refreshCalendarData}
               onOpenActivity={(id) => void openActivityById(id, "calendar")}
               onAnalyzeActivity={(act) => void analyzeInCoach(act)}
@@ -6058,6 +6064,130 @@ export default function App() {
               )}
             </div>
 
+            <div className="card">
+              <h3>Intervals.icu (Wireless Garmin Push)</h3>
+              <p className="muted" style={{ marginTop: 0, marginBottom: 10 }}>
+                Status:{" "}
+                <strong>
+                  {state.has_intervals_api_key ? "Saved locally (credentials.json)" : "Not set"}
+                </strong>
+              </p>
+              <div className="key-input-group">
+                <input
+                  type={showSettingsIntervalsKey ? "text" : "password"}
+                  placeholder={
+                    state.has_intervals_api_key
+                      ? "Saved (paste new API key to replace)"
+                      : "Intervals.icu API Key"
+                  }
+                  value={intervalsKeyInput}
+                  onChange={(e) => {
+                    setIntervalsKeyInput(e.target.value);
+                    setIntervalsStatus(null);
+                  }}
+                />
+                <button
+                  type="button"
+                  className="secondary"
+                  aria-label={
+                    showSettingsIntervalsKey
+                      ? "Hide Intervals.icu API key"
+                      : "Show Intervals.icu API key"
+                  }
+                  onClick={() => setShowSettingsIntervalsKey((v) => !v)}
+                >
+                  {showSettingsIntervalsKey ? <EyeOff size={15} /> : <Eye size={15} />}
+                </button>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={!intervalsKeyInput.trim() || intervalsTestBusy}
+                  onClick={async () => {
+                    setIntervalsStatus(null);
+                    try {
+                      await invoke("save_intervals_api_key", { key: intervalsKeyInput.trim() });
+                      setIntervalsKeyInput("");
+                      setIntervalsStatus({
+                        ok: true,
+                        text: "Intervals.icu API key saved locally (credentials.json).",
+                      });
+                      await reload();
+                    } catch (err) {
+                      setIntervalsStatus({
+                        ok: false,
+                        text: err instanceof Error ? err.message : String(err),
+                      });
+                    }
+                  }}
+                >
+                  Save
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={
+                    intervalsTestBusy ||
+                    (!intervalsKeyInput.trim() && !state.has_intervals_api_key)
+                  }
+                  onClick={async () => {
+                    setIntervalsTestBusy(true);
+                    setIntervalsStatus(null);
+                    try {
+                      const candidate = intervalsKeyInput.trim();
+                      const info = await invoke<{ id: string; name: string }>(
+                        "test_intervals_connection",
+                        { key: candidate ? candidate : null }
+                      );
+                      setIntervalsStatus({
+                        ok: true,
+                        text: `Connected as ${info.name}`,
+                      });
+                      if (candidate) {
+                        setIntervalsKeyInput("");
+                        await reload();
+                      }
+                    } catch (err) {
+                      setIntervalsStatus({
+                        ok: false,
+                        text: err instanceof Error ? err.message : String(err),
+                      });
+                    } finally {
+                      setIntervalsTestBusy(false);
+                    }
+                  }}
+                >
+                  {intervalsTestBusy ? "Testing…" : "Test Connection"}
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={
+                    intervalsTestBusy ||
+                    (!state.has_intervals_api_key && !intervalsKeyInput)
+                  }
+                  onClick={async () => {
+                    await invoke("clear_intervals_api_key");
+                    setIntervalsKeyInput("");
+                    setIntervalsStatus({ ok: true, text: "Intervals.icu API key cleared." });
+                    await reload();
+                  }}
+                >
+                  Clear
+                </button>
+              </div>
+              {intervalsStatus && (
+                <div
+                  className={intervalsStatus.ok ? "key-status-ok" : "key-status-err"}
+                  style={{ marginTop: 8 }}
+                >
+                  {intervalsStatus.text}
+                </div>
+              )}
+              <p className="muted" style={{ marginTop: 10, marginBottom: 0, fontSize: 12 }}>
+                In Intervals.icu: Settings → Connections → Garmin Connect → enable Upload planned workouts; copy API Key from Developer Settings.
+              </p>
+            </div>
+
             {(() => {
               const activeProfile: UserProfile = draftProfile ??
                 state.user_profile ?? {
@@ -7363,6 +7493,8 @@ export default function App() {
                         autoBackfillTriggeredRef.current = false;
                         setSleepTake(null);
                         setHrvTake(null);
+                        setIntervalsKeyInput("");
+                        setIntervalsStatus(null);
                         briefingAttemptedRef.current = null;
                         bbRefreshAttemptedRef.current = null;
                         applyThemeMode("system");

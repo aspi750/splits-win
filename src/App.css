@@ -3974,7 +3974,14 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bord
   gap: 8px;
 }
 
+.cal-action-row-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
 .cal-action-row button,
+.cal-action-row-3 button,
 .cal-swap-btn {
   display: inline-flex;
   align-items: center;
@@ -4344,6 +4351,14 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bord
 
   .cal-action-row {
     grid-template-columns: 1fr 1fr;
+  }
+
+  .cal-action-row-3 {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .cal-action-row-3 > :first-child {
+    grid-column: 1 / -1;
   }
 }
 

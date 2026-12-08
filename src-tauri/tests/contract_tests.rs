@@ -8776,4 +8776,297 @@ fn test_fit_message_526_gear_discovery_pending_naming_and_static_prompt_stabilit
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn v0_3_2_intervals_icu_speed_series_pace_only_and_multiset_flattening() {
+    use splits_win_lib::workout_export::*;
+
+    let mut cfg = AthleteConfig::default();
+    cfg.specs.display_name = "Elena".to_string();
+    cfg.specs.vt1_ceiling_bpm = Some(148);
+    cfg.medical.easy_hr_ceiling_bpm = Some(148);
+
+    let speed_session = PlanSession {
+        id: "2026-12-08-speed-6x800".to_string(),
+        date: "2026-12-08".to_string(),
+        session_type: RunTypology::SpeedIntervals,
+        target: PlanTargetRange {
+            duration_min: vec![45.0],
+            distance_km: vec![9.0],
+        },
+        hr_cap_bpm: 175,
+        shoe_constraints: vec!["Superblast 3".to_string()],
+        alternatives: Vec::new(),
+        modality: None,
+        purpose: Some("6x800m @ 4:55-5:10/km with 90s rest".to_string()),
+        rpe_cap: Some(8),
+        title: Some("Track 6x800m".to_string()),
+        notes: Some("Warmup 10m, 6x800m @ 4:55-5:10/km with 90s rest, Cooldown 10m".to_string()),
+    };
+
+    let event = build_intervals_workout_event(&speed_session, &cfg);
+    assert_eq!(event.category, "WORKOUT");
+    assert_eq!(event.start_date_local, "2026-12-08T00:00:00");
+    assert_eq!(event.sport_type, "Run");
+    assert_eq!(event.name, "Track 6x800m");
+    assert_eq!(event.external_id, "splits-coach-2026-12-08-speed-6x800");
+
+    assert!(event.description.contains("Warmup\n- 10m intensity=warmup"));
+    assert!(event.description.contains("Main Set 6x"));
+    assert!(event.description.contains("- 800mtr 4:55-5:10/km Pace"));
+    assert!(event.description.contains("- 90s intensity=rest"));
+    assert!(event.description.contains("Cooldown\n- 10m intensity=cooldown"));
+    assert!(!event.description.to_lowercase().contains("bpm"));
+    assert!(!event.description.contains(" HR"));
+    assert!(!event.description.contains("workout_doc"));
+    assert!(!event.description.trim_start().starts_with('{'));
+
+    // Multi-set flattening (no nested repeats)
+    let multiset = PlanSession {
+        id: "2026-12-10-multiset".to_string(),
+        date: "2026-12-10".to_string(),
+        session_type: RunTypology::SpeedIntervals,
+        target: PlanTargetRange {
+            duration_min: vec![45.0],
+            distance_km: vec![8.0],
+        },
+        hr_cap_bpm: 174,
+        shoe_constraints: Vec::new(),
+        alternatives: Vec::new(),
+        modality: None,
+        purpose: None,
+        rpe_cap: None,
+        title: Some("2 Sets 4x400m".to_string()),
+        notes: Some("2 sets of 4x400m @ 4:10-4:20/km with 60s rest".to_string()),
+    };
+    let multi_event = build_intervals_workout_event(&multiset, &cfg);
+    assert!(multi_event.description.contains("Main Set 1 4x"));
+    assert!(multi_event.description.contains("Main Set 2 4x"));
+    assert!(multi_event.description.contains("- 400mtr 4:10-4:20/km Pace"));
+    assert!(!multi_event.description.to_lowercase().contains("bpm"));
+}
+
+#[test]
+fn v0_3_2_intervals_icu_hr_governed_cross_training_and_sport_mapping() {
+    use splits_win_lib::workout_export::*;
+
+    let mut cfg = AthleteConfig::default();
+    cfg.specs.vt1_ceiling_bpm = Some(148);
+    cfg.medical.easy_hr_ceiling_bpm = Some(148);
+    cfg.availability.cross_training_profile = vec![CrossTrainingSlot {
+        modality: CrossTrainingModality::Swimming,
+        available_days: vec![3],
+        max_sessions_per_week: 1,
+        max_minutes_per_session: 45,
+        hr_offset_bpm: Some(-10),
+        impact_level: CrossTrainingImpactLevel::Zero,
+        equipment_notes: String::new(),
+    }];
+
+    let easy = PlanSession {
+        id: "2026-12-09-easy".to_string(),
+        date: "2026-12-09".to_string(),
+        session_type: RunTypology::EasyAerobic,
+        target: PlanTargetRange {
+            duration_min: vec![40.0],
+            distance_km: vec![6.0],
+        },
+        hr_cap_bpm: 133,
+        shoe_constraints: vec!["Superblast 3".to_string()],
+        alternatives: Vec::new(),
+        modality: None,
+        purpose: None,
+        rpe_cap: None,
+        title: Some("Easy Z2 Run".to_string()),
+        notes: None,
+    };
+    let easy_event = build_intervals_workout_event(&easy, &cfg);
+    assert_eq!(easy_event.sport_type, "Run");
+    assert!(easy_event.description.contains("118-133bpm HR"));
+    assert!(!easy_event.description.contains("Pace"));
+
+    // Cross-training swim applies hr_offset_bpm (-10 from 148 => 138 => 123-138bpm HR)
+    let swim = PlanSession {
+        id: "2026-12-10-swim".to_string(),
+        date: "2026-12-10".to_string(),
+        session_type: RunTypology::CrossTrainAerobic,
+        target: PlanTargetRange {
+            duration_min: vec![45.0],
+            distance_km: Vec::new(),
+        },
+        hr_cap_bpm: 0,
+        shoe_constraints: Vec::new(),
+        alternatives: Vec::new(),
+        modality: Some("swimming".to_string()),
+        purpose: None,
+        rpe_cap: None,
+        title: Some("Pool Aerobic Swim".to_string()),
+        notes: None,
+    };
+    let swim_event = build_intervals_workout_event(&swim, &cfg);
+    assert_eq!(swim_event.sport_type, "Swim");
+    assert!(swim_event.description.contains("123-138bpm HR"));
+
+    let cases = [
+        (RunTypology::TrailRun, None, "Mountain Trail", "TrailRun"),
+        (
+            RunTypology::CrossTrainAerobic,
+            Some("cycling_indoor"),
+            "Zwift Spin",
+            "VirtualRide",
+        ),
+        (
+            RunTypology::CrossTrainAerobic,
+            Some("cycling_outdoor"),
+            "Road Ride",
+            "Ride",
+        ),
+        (
+            RunTypology::CrossTrainAerobic,
+            Some("rowing"),
+            "Concept2 Erg",
+            "Rowing",
+        ),
+        (
+            RunTypology::CrossTrainAerobic,
+            Some("elliptical"),
+            "Elliptical",
+            "Elliptical",
+        ),
+        (
+            RunTypology::CrossTrainAerobic,
+            Some("walking"),
+            "Brisk Walk",
+            "Walk",
+        ),
+        (RunTypology::Strength, None, "Strength Core", "WeightTraining"),
+        (RunTypology::MobilityRecovery, None, "Morning Yoga", "Yoga"),
+    ];
+    for (typology, modality, title, expected) in cases {
+        let s = PlanSession {
+            id: format!("sport-{expected}"),
+            date: "2026-12-11".to_string(),
+            session_type: typology.clone(),
+            target: PlanTargetRange {
+                duration_min: vec![30.0],
+                distance_km: Vec::new(),
+            },
+            hr_cap_bpm: if matches!(
+                typology,
+                RunTypology::Strength | RunTypology::MobilityRecovery
+            ) {
+                0
+            } else {
+                135
+            },
+            shoe_constraints: Vec::new(),
+            alternatives: Vec::new(),
+            modality: modality.map(str::to_string),
+            purpose: None,
+            rpe_cap: None,
+            title: Some(title.to_string()),
+            notes: None,
+        };
+        assert_eq!(intervals_sport_type(&s), expected);
+    }
+}
+
+#[test]
+fn v0_3_2_intervals_icu_auth_credentials_7d_window_and_static_prompt_stability() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use splits_win_lib::workout_export::*;
+
+    // Basic Auth encoding
+    assert_eq!(
+        intervals_basic_auth_header("  secret-icu-key  "),
+        format!("Basic {}", STANDARD.encode(b"API_KEY:secret-icu-key"))
+    );
+
+    // Local credentials.json save/read/delete/wipe without touching api_keys_updated_at
+    let dir = make_temp_dir("intervals-creds");
+    let creds_path = dir.join("credentials.json");
+    assert!(CredentialStore::read_intervals_key_at(&creds_path).is_none());
+
+    CredentialStore::save_intervals_key_at(&creds_path, "icu_token_123").unwrap();
+    assert_eq!(
+        CredentialStore::read_intervals_key_at(&creds_path).as_deref(),
+        Some("icu_token_123")
+    );
+    let (_, _, updated_at) = CredentialStore::read_api_keys_bundle_at(&creds_path);
+    assert!(updated_at.is_none());
+
+    CredentialStore::delete_intervals_key_at(&creds_path).unwrap();
+    assert!(CredentialStore::read_intervals_key_at(&creds_path).is_none());
+
+    CredentialStore::save_intervals_key_at(&creds_path, "icu_token_456").unwrap();
+    CredentialStore::delete_credentials_file_at(&creds_path);
+    assert!(!creds_path.exists());
+
+    // 7-day bulk window filter [today, today + 7d]
+    let cfg = AthleteConfig::default();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+    let dates = ["2026-12-07", "2026-12-08", "2026-12-11", "2026-12-15", "2026-12-16"];
+    let sessions: Vec<PlanSession> = dates
+        .iter()
+        .map(|d| PlanSession {
+            id: format!("{d}-easy"),
+            date: (*d).to_string(),
+            session_type: RunTypology::EasyAerobic,
+            target: PlanTargetRange {
+                duration_min: vec![35.0],
+                distance_km: vec![5.5],
+            },
+            hr_cap_bpm: 140,
+            shoe_constraints: Vec::new(),
+            alternatives: Vec::new(),
+            modality: None,
+            purpose: None,
+            rpe_cap: None,
+            title: Some(format!("Run {d}")),
+            notes: None,
+        })
+        .collect();
+    let plan = PlanFile {
+        version: 1,
+        revision: 1,
+        updated_at: "2026-12-08T08:00:00Z".to_string(),
+        updated_by: "test".to_string(),
+        covers: PlanDateRange {
+            from: "2026-12-07".to_string(),
+            to: "2026-12-16".to_string(),
+        },
+        status: PlanStatus::Valid,
+        envelope: PlanEnvelope {
+            max_weekly_km: 30.0,
+            max_single_run_km: 12.0,
+            mesocycle_phase: "base_build".to_string(),
+            min_hours_between_runs: 24.0,
+            walk_hr_cap_bpm: None,
+        },
+        sessions,
+    };
+
+    let events = build_intervals_events_next_7_days(&plan, &cfg, today);
+    let start_dates: Vec<&str> = events.iter().map(|e| e.start_date_local.as_str()).collect();
+    assert_eq!(
+        start_dates,
+        vec![
+            "2026-12-08T00:00:00",
+            "2026-12-11T00:00:00",
+            "2026-12-15T00:00:00",
+        ]
+    );
+
+    // Static system instruction byte stability
+    let store_dir = dir.join("store");
+    let store = SharedStore::new(Some(store_dir)).unwrap();
+    let s1 = build_static_system_instruction(&store, &cfg, None);
+    let s2 = build_static_system_instruction(&store, &cfg, None);
+    assert_eq!(s1, s2);
+    assert!(!s1.to_lowercase().contains("intervals.icu"));
+    assert!(!s1.contains("intervals_icu_api_key"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 

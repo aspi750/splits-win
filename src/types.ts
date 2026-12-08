@@ -533,6 +533,7 @@ export interface PlanFile {
 export interface BootstrapState {
   has_garmin_key: boolean;
   has_gemini_key: boolean;
+  has_intervals_api_key?: boolean;
   engine_mode: CoachEngineMode;
   shared_dir: string;
   settings: {
@@ -1263,6 +1264,16 @@ export interface WorkoutExportPayload {
   mime_type: string;
   content_base64: string;
   saved_path?: string | null;
+}
+
+export interface IntervalsAthleteInfo {
+  id: string;
+  name: string;
+}
+
+export interface IntervalsPushResult {
+  pushed_count: number;
+  external_ids: string[];
 }
 
 export interface CalendarOutcomeEntry {

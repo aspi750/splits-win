@@ -55,6 +55,7 @@ pub fn build_bootstrap_state(
 ) -> Result<serde_json::Value, String> {
     let has_garmin_key = CredentialStore::read_garmin_key().is_some();
     let has_gemini_key = CredentialStore::read_gemini_key().is_some();
+    let has_intervals_api_key = CredentialStore::read_intervals_key().is_some();
     let stored_config = store.load_athlete_config().map_err(|e| e.to_string())?;
     let has_stored_config = stored_config.is_some();
     let config = stored_config.unwrap_or_default();
@@ -87,6 +88,7 @@ pub fn build_bootstrap_state(
     Ok(serde_json::json!({
         "has_garmin_key": has_garmin_key,
         "has_gemini_key": has_gemini_key,
+        "has_intervals_api_key": has_intervals_api_key,
         "engine_mode": coach::resolve_coach_engine_mode(),
         "shared_dir": store.root().display().to_string(),
         "settings": effective_settings,
@@ -1915,6 +1917,115 @@ fn export_session_fit(
 }
 
 #[tauri::command]
+fn save_intervals_api_key(key: String) -> Result<(), String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        CredentialStore::delete_intervals_key().map_err(|e| e.to_string())
+    } else {
+        CredentialStore::save_intervals_key(trimmed).map_err(|e| e.to_string())?;
+        if CredentialStore::read_intervals_key().as_deref() != Some(trimmed) {
+            return Err(
+                "Intervals.icu API key could not be verified on read-back from credentials.json."
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn clear_intervals_api_key() -> Result<(), String> {
+    CredentialStore::delete_intervals_key().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn has_intervals_api_key() -> Result<bool, String> {
+    Ok(CredentialStore::read_intervals_key().is_some())
+}
+
+#[tauri::command]
+async fn test_intervals_connection(
+    key: Option<String>,
+) -> Result<workout_export::IntervalsAthleteInfo, String> {
+    let entered = key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let candidate = match entered {
+        Some(k) => k.to_string(),
+        None => CredentialStore::read_intervals_key()
+            .ok_or_else(|| "Enter or save an Intervals.icu API key first.".to_string())?,
+    };
+    let info = workout_export::test_intervals_connection(&candidate).await?;
+    if entered.is_some() {
+        CredentialStore::save_intervals_key(&candidate).map_err(|e| e.to_string())?;
+    }
+    Ok(info)
+}
+
+#[tauri::command]
+async fn push_session_to_intervals(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<workout_export::IntervalsPushResult, String> {
+    let api_key = CredentialStore::read_intervals_key()
+        .ok_or_else(|| "Intervals.icu API key not configured. Add it in Settings.".to_string())?;
+    let event = {
+        let store = state.load_store()?;
+        let db = state.open_db()?;
+        let config = store
+            .load_athlete_config()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        let user_profile = db.get_user_profile().ok();
+        let plan = store
+            .read_json::<PlanFile>("plan.json")
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "No active plan.json found.".to_string())?;
+        let session = plan
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .ok_or_else(|| format!("Session '{session_id}' not found in plan.json."))?;
+        workout_export::build_intervals_workout_event_with_runner(
+            session,
+            &config,
+            user_profile.as_ref().map(|p| &p.runner_config),
+        )
+    };
+    workout_export::push_intervals_workouts(&[event], &api_key).await
+}
+
+#[tauri::command]
+async fn push_next_7d_to_intervals(
+    state: State<'_, AppState>,
+) -> Result<workout_export::IntervalsPushResult, String> {
+    let api_key = CredentialStore::read_intervals_key()
+        .ok_or_else(|| "Intervals.icu API key not configured. Add it in Settings.".to_string())?;
+    let events = {
+        let store = state.load_store()?;
+        let db = state.open_db()?;
+        let config = store
+            .load_athlete_config()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        let user_profile = db.get_user_profile().ok();
+        let plan = store
+            .read_json::<PlanFile>("plan.json")
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "No active plan.json found.".to_string())?;
+        let today = Local::now().date_naive();
+        workout_export::build_intervals_events_next_7_days_with_runner(
+            &plan,
+            &config,
+            user_profile.as_ref().map(|p| &p.runner_config),
+            today,
+        )
+    };
+    if events.is_empty() {
+        return Err("No planned sessions scheduled in the next 7 days.".to_string());
+    }
+    workout_export::push_intervals_workouts(&events, &api_key).await
+}
+
+#[tauri::command]
 async fn refresh_today_body_battery(state: State<'_, AppState>) -> Result<Option<DayRecord>, String> {
     if CredentialStore::read_garmin_key().is_none() {
         return Ok(None);
@@ -3225,6 +3336,12 @@ pub fn run() {
             export_session_ics,
             export_plan_ics,
             export_session_fit,
+            save_intervals_api_key,
+            clear_intervals_api_key,
+            has_intervals_api_key,
+            test_intervals_connection,
+            push_session_to_intervals,
+            push_next_7d_to_intervals,
             set_theme_mode,
             get_cloud_sync_status,
             save_google_drive_client_config,
