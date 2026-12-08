@@ -1967,6 +1967,8 @@ async fn get_or_generate_daily_briefing(
     let activities = db.list_activities(100).map_err(|e| e.to_string())?;
     let weights = db.list_weight_entries(200).unwrap_or_default();
     let readiness: Option<ReadinessState> = store.read_json("readiness_state.json").ok().flatten();
+    let today_target: Option<AuthoritativeTarget> =
+        store.read_json("today_adapted_target.json").ok().flatten();
     let model_settings = db.load_model_settings().unwrap_or_default();
 
     let briefing = coach::generate_daily_briefing_with_weights(
@@ -1977,6 +1979,7 @@ async fn get_or_generate_daily_briefing(
         &days,
         &weights,
         readiness.as_ref(),
+        today_target.as_ref(),
         &model_settings,
         today,
         Utc::now().timestamp(),
@@ -2171,18 +2174,6 @@ fn get_explorer_summary(
     ))
 }
 
-fn normalize_gear_status_str(raw: Option<&str>, fallback: &str) -> String {
-    match raw
-        .map(|s| s.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("eligible") => "eligible".to_string(),
-        Some("gated") => "gated".to_string(),
-        Some("retired") | Some("blocked") | Some("not_eligible") => "retired".to_string(),
-        _ => fallback.to_string(),
-    }
-}
-
 fn load_or_init_gear_inventory(store: &SharedStore) -> Result<GearInventoryFile, String> {
     if let Some(existing) = store
         .read_json::<GearInventoryFile>("gear_inventory.json")
@@ -2319,7 +2310,7 @@ fn update_gear_item(
         }
     }
     if let Some(ref raw_status) = status {
-        let canonical = normalize_gear_status_str(Some(raw_status), item.canonical_status());
+        let canonical = gear::normalize_gear_status_str(Some(raw_status), item.canonical_status());
         let existing_reason = item.resolved_gate_reason();
         item.eligibility = Some(GearEligibility::Detailed {
             status: canonical,
@@ -2369,65 +2360,6 @@ fn update_gear_item(
 }
 
 #[tauri::command]
-fn add_manual_gear_item(
-    state: State<'_, AppState>,
-    name: String,
-    status: Option<String>,
-    initial_km: Option<f64>,
-    retirement_threshold_km: Option<f64>,
-    gate_reason: Option<String>,
-) -> Result<gear::GearForensicsSnapshot, String> {
-    let trimmed_name = name.trim();
-    if trimmed_name.is_empty() {
-        return Err("Shoe name cannot be empty.".to_string());
-    }
-    let store = state.load_store()?;
-    let db = state.open_db()?;
-    let mut inventory = load_or_init_gear_inventory(&store)?;
-
-    let base_slug = format!("manual-{}", gear::slug_from_text(trimmed_name));
-    let mut key = base_slug.clone();
-    let mut suffix = 2usize;
-    while inventory.items.contains_key(&key) {
-        key = format!("{base_slug}-{suffix}");
-        suffix += 1;
-    }
-
-    let canonical_status = normalize_gear_status_str(status.as_deref(), "eligible");
-    let cleaned_reason = gate_reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let init_km = initial_km.filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0);
-    let threshold_km = retirement_threshold_km
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(600.0);
-
-    inventory.items.insert(
-        key,
-        GearItem {
-            garmin: None,
-            alias: Some(trimmed_name.to_string()),
-            notes: None,
-            eligibility: Some(GearEligibility::Detailed {
-                status: canonical_status,
-                decided_on: Some(Utc::now().format("%Y-%m-%d").to_string()),
-                decided_with: Some("splits-win".to_string()),
-                reason: cleaned_reason.clone(),
-            }),
-            pending_naming: None,
-            retirement_threshold_km: Some(threshold_km),
-            initial_km: Some(init_km),
-            gate_reason: cleaned_reason,
-        },
-    );
-
-    persist_gear_inventory_and_recompute(&store, &db, inventory)?;
-    build_gear_forensics_snapshot(&store, &db, true)
-}
-
-#[tauri::command]
 fn name_pending_gear_item(
     state: State<'_, AppState>,
     uuid: String,
@@ -2437,87 +2369,19 @@ fn name_pending_gear_item(
     retirement_threshold_km: Option<f64>,
     gate_reason: Option<String>,
 ) -> Result<gear::GearForensicsSnapshot, String> {
-    let trimmed_name = name.trim();
-    if trimmed_name.is_empty() {
-        return Err("Shoe name cannot be empty.".to_string());
-    }
     let store = state.load_store()?;
     let db = state.open_db()?;
     let mut inventory = load_or_init_gear_inventory(&store)?;
 
-    let formatted_uuid = garmin::format_gear_uuid(&uuid);
-    let norm_uuid = garmin::normalize_gear_uuid(&formatted_uuid);
-    if norm_uuid.is_empty() {
-        return Err("Invalid gear UUID.".to_string());
-    }
-
-    let key = inventory
-        .items
-        .keys()
-        .find(|k| garmin::normalize_gear_uuid(k) == norm_uuid)
-        .cloned()
-        .unwrap_or_else(|| formatted_uuid.clone());
-
-    let canonical_status = normalize_gear_status_str(Some(&status), "eligible");
-    let cleaned_reason = gate_reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let init_km = initial_km.filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0);
-    let threshold_km = retirement_threshold_km
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(600.0);
-
-    let entry = inventory.items.entry(key).or_insert_with(|| GearItem {
-        garmin: Some(GearGarminMeta {
-            name: Some(trimmed_name.to_string()),
-            brand: None,
-            model: None,
-            gear_type: Some("SHOES".to_string()),
-            status: Some(if canonical_status == "retired" {
-                "RETIRED".to_string()
-            } else {
-                "ACTIVE".to_string()
-            }),
-            distance_used_m: None,
-            activities_linked: None,
-            max_usage_distance_m: None,
-            first_use: None,
-            retrieved_at: None,
-        }),
-        alias: Some(trimmed_name.to_string()),
-        notes: None,
-        eligibility: None,
-        pending_naming: None,
-        retirement_threshold_km: Some(threshold_km),
-        initial_km: Some(init_km),
-        gate_reason: cleaned_reason.clone(),
-    });
-
-    entry.alias = Some(trimmed_name.to_string());
-    entry.pending_naming = None;
-    entry.initial_km = Some(init_km);
-    entry.retirement_threshold_km = Some(threshold_km);
-    entry.gate_reason = cleaned_reason.clone();
-    entry.eligibility = Some(GearEligibility::Detailed {
-        status: canonical_status.clone(),
-        decided_on: Some(Utc::now().format("%Y-%m-%d").to_string()),
-        decided_with: Some("splits-win".to_string()),
-        reason: cleaned_reason,
-    });
-    if let Some(ref mut g) = entry.garmin {
-        g.name = Some(trimmed_name.to_string());
-        if canonical_status == "retired" {
-            g.status = Some("RETIRED".to_string());
-        } else if g.status.as_deref() == Some("RETIRED") {
-            g.status = Some("ACTIVE".to_string());
-        }
-    }
-
-    inventory
-        .pending
-        .retain(|p| garmin::normalize_gear_uuid(&p.uuid) != norm_uuid);
+    gear::apply_name_pending_gear_item(
+        &mut inventory,
+        &uuid,
+        &name,
+        &status,
+        initial_km,
+        retirement_threshold_km,
+        gate_reason.as_deref(),
+    )?;
 
     persist_gear_inventory_and_recompute(&store, &db, inventory)?;
     build_gear_forensics_snapshot(&store, &db, true)
@@ -3344,7 +3208,6 @@ pub fn run() {
             get_explorer_summary,
             get_gear_forensics,
             update_gear_item,
-            add_manual_gear_item,
             name_pending_gear_item,
             get_cached_health_takes,
             get_or_generate_sleep_take,

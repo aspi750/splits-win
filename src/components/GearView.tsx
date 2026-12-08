@@ -6,7 +6,6 @@ import {
   ChevronRight,
   Edit3,
   Footprints,
-  Plus,
   ShieldAlert,
   Sparkles,
   X,
@@ -30,13 +29,6 @@ interface GearViewProps {
   onUpdateGear: (args: {
     id: string;
     name?: string | null;
-    status?: string | null;
-    initial_km?: number | null;
-    retirement_threshold_km?: number | null;
-    gate_reason?: string | null;
-  }) => Promise<void>;
-  onAddManualGear: (args: {
-    name: string;
     status?: string | null;
     initial_km?: number | null;
     retirement_threshold_km?: number | null;
@@ -491,7 +483,6 @@ export function GearView({
   loading,
   error,
   onUpdateGear,
-  onAddManualGear,
   onNamePendingGear,
   onOpenRecords,
 }: GearViewProps) {
@@ -504,13 +495,6 @@ export function GearView({
   const [editGateReason, setEditGateReason] = useState("");
   const [savingId, setSavingId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-
-  const [addModalOpen, setAddModalOpen] = useState(false);
-  const [newName, setNewName] = useState("");
-  const [newStatus, setNewStatus] = useState<GearShoeStatus>("eligible");
-  const [newInitialKm, setNewInitialKm] = useState("0");
-  const [newThresholdKm, setNewThresholdKm] = useState("600");
-  const [newGateReason, setNewGateReason] = useState("");
 
   const [namingCard, setNamingCard] = useState<GearShoeForensicsCard | null>(null);
   const [pendingName, setPendingName] = useState("");
@@ -588,38 +572,6 @@ export function GearView({
         gate_reason: editGateReason.trim(),
       });
       setEditingId(null);
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSavingId(null);
-    }
-  };
-
-  const handleAddSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = newName.trim();
-    if (!trimmed) {
-      setActionError("Shoe name cannot be empty.");
-      return;
-    }
-    const initKm = Number(newInitialKm);
-    const threshKm = Number(newThresholdKm);
-    setSavingId("__add__");
-    setActionError(null);
-    try {
-      await onAddManualGear({
-        name: trimmed,
-        status: newStatus,
-        initial_km: Number.isFinite(initKm) ? Math.max(0, initKm) : 0,
-        retirement_threshold_km: Number.isFinite(threshKm) && threshKm > 0 ? threshKm : 600,
-        gate_reason: newGateReason.trim() || null,
-      });
-      setAddModalOpen(false);
-      setNewName("");
-      setNewStatus("eligible");
-      setNewInitialKm("0");
-      setNewThresholdKm("600");
-      setNewGateReason("");
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -915,18 +867,6 @@ export function GearView({
             degradation alerts.
           </p>
         </div>
-        <button
-          type="button"
-          className="primary gear-add-btn"
-          onClick={() => {
-            setActionError(null);
-            setAddModalOpen(true);
-          }}
-        >
-          <Plus size={15} />
-          <span className="gear-add-label-full">Add Shoe</span>
-          <span className="gear-add-label-compact">Add</span>
-        </button>
       </div>
 
       {snapshot?.gear_sync_unavailable_reason && (
@@ -1037,13 +977,19 @@ export function GearView({
         {activeShoes.length === 0 ? (
           <div className="card gear-empty-state">
             <Footprints size={22} className="muted" />
-            <div>
+            <div style={{ flex: 1 }}>
               <strong>No active shoes in rotation</strong>
               <p className="muted" style={{ margin: "4px 0 0", fontSize: 13 }}>
-                Sync Garmin activities with `.FIT` gear data or add a shoe manually to start
-                tracking wear forensics.
+                {pendingShoes.length > 0
+                  ? "Name the detected Garmin shoe(s) above to add them to your active rotation. Shoes are detected automatically from Garmin .FIT files once assigned in Garmin Connect and synced."
+                  : "Shoes are detected automatically from Garmin .FIT files once you assign them to a run in Garmin Connect and sync, or when you index historical .FIT files via Records."}
               </p>
             </div>
+            {snapshot && snapshot.indexed_fit_count === 0 && (
+              <button type="button" className="primary" onClick={onOpenRecords}>
+                Open Records
+              </button>
+            )}
           </div>
         ) : (
           <div className="gear-cards-list">{activeShoes.map(renderShoeCard)}</div>
@@ -1066,90 +1012,6 @@ export function GearView({
             </div>
           )}
         </section>
-      )}
-
-      {addModalOpen && (
-        <div className="gear-modal-backdrop" onClick={() => setAddModalOpen(false)}>
-          <div className="card gear-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="gear-modal-header">
-              <h3>Add Shoe</h3>
-              <button
-                type="button"
-                className="secondary gear-icon-btn"
-                onClick={() => setAddModalOpen(false)}
-              >
-                <X size={15} />
-              </button>
-            </div>
-            <form onSubmit={(e) => void handleAddSubmit(e)} className="gear-modal-form">
-              <label>
-                <span>Shoe Name</span>
-                <input
-                  type="text"
-                  required
-                  placeholder="e.g. ASICS Superblast 3"
-                  value={newName}
-                  onChange={(e) => setNewName(e.target.value)}
-                />
-              </label>
-              <div className="gear-editor-grid">
-                <label>
-                  <span>Status</span>
-                  <select
-                    value={newStatus}
-                    onChange={(e) => setNewStatus(e.target.value as GearShoeStatus)}
-                  >
-                    <option value="eligible">Eligible</option>
-                    <option value="gated">Gated</option>
-                    <option value="retired">Retired</option>
-                  </select>
-                </label>
-                <label>
-                  <span>Initial km</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step="0.1"
-                    value={newInitialKm}
-                    onChange={(e) => setNewInitialKm(e.target.value)}
-                  />
-                </label>
-                <label>
-                  <span>Retirement Threshold (km)</span>
-                  <input
-                    type="number"
-                    min={50}
-                    step="10"
-                    value={newThresholdKm}
-                    onChange={(e) => setNewThresholdKm(e.target.value)}
-                  />
-                </label>
-                <label>
-                  <span>Gate / Rotation Note</span>
-                  <input
-                    type="text"
-                    placeholder="Optional"
-                    value={newGateReason}
-                    onChange={(e) => setNewGateReason(e.target.value)}
-                  />
-                </label>
-              </div>
-              <div className="gear-editor-actions">
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => setAddModalOpen(false)}
-                >
-                  Cancel
-                </button>
-                <button type="submit" className="primary" disabled={savingId === "__add__"}>
-                  <CheckCircle2 size={15} />
-                  <span>{savingId === "__add__" ? "Adding…" : "Add Shoe"}</span>
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
       )}
 
       {namingCard && (

@@ -3,17 +3,19 @@ use splits_win_lib::coach::{
     analyze_crosstraining_block_impact, analyze_training_history, append_forensic_section,
     append_training_ledger_entry, apply_coach_proposal, apply_post_run_context_tool_update,
     build_activity_detail_tool_payload, build_daily_briefing_facts,
-    build_daily_briefing_facts_with_weights, build_gemini_contents_with_volatile_prefix,
+    build_daily_briefing_facts_with_weights, build_daily_briefing_prompt,
+    build_gemini_contents_with_volatile_prefix,
     build_readiness_and_plan_tool_payload, build_static_system_instruction,
     build_volatile_turn_context, build_wellness_history_tool_payload, compact_history_markdown,
     compute_activity_compliance, fetch_1hz_window_from_track, format_user_profile_context,
     gemini_tool_declarations, hydrate_profile_from_proposal_with_weight_guard,
     parse_usage_metadata, propose_calendar_action_from_args, replacing_section,
-    slice_fit_track_by_km, starter_coach_profile_markdown, starter_plan_file,
-    starter_training_plan_markdown, without_dashes, CoachPacketBuilder,
-    build_activity_take_facts, build_take_system_instruction, contemporaneous_activity_peers,
-    is_historical_activity, normalize_and_validate_audio_attachment,
-    MAX_INLINE_AUDIO_BASE64_CHARS, VOICE_CHECKIN_DEFAULT_DIRECTIVE,
+    resolve_briefing_verdict_tier, slice_fit_track_by_km, starter_coach_profile_markdown,
+    starter_plan_file, starter_training_plan_markdown, without_dashes, BriefingVerdictTier,
+    CoachPacketBuilder, build_activity_take_facts, build_take_system_instruction,
+    contemporaneous_activity_peers, is_historical_activity,
+    normalize_and_validate_audio_attachment, MAX_INLINE_AUDIO_BASE64_CHARS,
+    VOICE_CHECKIN_DEFAULT_DIRECTIVE,
 };
 use splits_win_lib::storage::StorageError;
 use splits_win_lib::reconcile_scale_weights_and_config;
@@ -8457,6 +8459,315 @@ fn clean_slate_files_requires_store_marker_or_known_file() {
     assert!(!dir.join("plan.json").exists());
     assert!(dir.join(".1hz-store").exists());
     assert!(!unrelated.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_daily_briefing_verdict_lock_guardrails_and_no_phantom_pace_floor() {
+    let dir = make_temp_dir("briefing_verdict_lock");
+    let store = SharedStore::new(Some(dir.clone())).unwrap();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+    let now_epoch = Utc.with_ymd_and_hms(2026, 12, 8, 9, 45, 0).unwrap().timestamp();
+
+    let mut config = AthleteConfig::default();
+    config.specs.display_name = "ASPI".to_string();
+    config.medical.conditions_and_notes =
+        "Sesamoiditis run-walk return phase: run while HR <= 133 bpm, walk until HR <= 120 bpm. No cobblestones."
+            .to_string();
+    config.medical.enforce_easy_hr_ceiling = true;
+    config.medical.easy_hr_ceiling_bpm = Some(133);
+    config.medical.enforce_pace_floor = false;
+    config.medical.min_pace_sec_per_km = None;
+
+    let days = vec![DayRecord {
+        date: "2026-12-08".to_string(),
+        sleep_seconds: Some(21168),
+        sleep_score: Some(83),
+        hrv_last_night: Some(35),
+        hrv_baseline_low: Some(30),
+        hrv_baseline_high: Some(45),
+        hrv_status: Some("BALANCED".to_string()),
+        resting_hr: Some(59),
+        body_battery_high: Some(74),
+        body_battery_latest: Some(74),
+        ..Default::default()
+    }];
+
+    let mut amber_readiness =
+        make_test_readiness_state("ADAPTED_RUN", true, vec![], 2.5, 30, "Asics Superblast 3", 133);
+    amber_readiness.date = "2026-12-08".to_string();
+    amber_readiness.gatekeeper.caution_flags =
+        vec!["HIGH_SYSTEMIC_XT_LOAD: 7d systemic load 68 vs 28d avg 17.".to_string()];
+    amber_readiness.gatekeeper.rolling_7d_xt_mins = Some(55.73);
+    amber_readiness.gatekeeper.rolling_7d_systemic_load = Some(67.88);
+
+    let mut target = make_test_target(
+        "ADAPTED_RUN",
+        Some("Adapted Easy Aerobic"),
+        Some(2.5),
+        Some(30),
+        Some(133),
+        Some("Asics Superblast 3"),
+    );
+    target.evaluation_date = Some("2026-12-08".to_string());
+    if let Some(ref mut rx) = target.prescription {
+        rx.biomechanical_guardrails_checklist = Some(vec![
+            "Maintain HR <= 133 bpm and cadence >= 170 spm.".to_string(),
+            "Respect pace floor >= 6:30/km.".to_string(),
+            "Wear Asics Superblast 3 on flat paved surfaces; no cobblestones.".to_string(),
+        ]);
+    }
+
+    assert_eq!(
+        resolve_briefing_verdict_tier(&amber_readiness),
+        BriefingVerdictTier::AmberAdaptedCaution
+    );
+
+    let (sys_instr, facts) = build_daily_briefing_prompt(
+        &store,
+        &config,
+        &[],
+        &days,
+        &[],
+        Some(&amber_readiness),
+        Some(&target),
+        today,
+        now_epoch,
+    );
+
+    // 1. Verdict lock & no-green-light rule
+    assert!(facts.starts_with("AUTHORITATIVE_VERDICT_TIER: AMBER · ADAPTED / CAUTION (🟡)"));
+    assert!(facts.contains("Recovery verdict: adapted / caution."));
+    assert!(!facts.contains("Recovery verdict: well recovered."));
+    assert!(sys_instr.contains("AUTHORITATIVE VERDICT LOCK: Today's tier is AMBER · ADAPTED / CAUTION (🟡)."));
+    assert!(sys_instr.contains("Never use \"green light\" or 🟢 when the verdict tier is AMBER, BLUE, or RED."));
+
+    // 2. Systemic XT load + active guardrails injected
+    assert!(facts.contains("HIGH_SYSTEMIC_XT_LOAD: 7d systemic load 68 vs 28d avg 17."));
+    assert!(facts.contains("Systemic cross-training load: 7d XT 56 min, 7d systemic load 68."));
+    assert!(facts.contains("Medical & injury notes: Sesamoiditis run-walk return phase"));
+    assert!(facts.contains("Easy HR ceiling: 133 bpm (enforce_easy_hr_ceiling: true)"));
+    assert!(facts.contains("Wear Asics Superblast 3 on flat paved surfaces; no cobblestones."));
+
+    // 3. No phantom pace floor when enforce_pace_floor=false & min_pace_sec_per_km=None
+    assert!(!sys_instr.to_ascii_lowercase().contains("pace floor"));
+    assert!(!facts.to_ascii_lowercase().contains("pace floor"));
+    assert!(!sys_instr.contains("6:30/km"));
+    assert!(!facts.contains("6:30/km"));
+
+    // 4. Other traffic-light tiers
+    let red = make_test_readiness_state(
+        "REST_DECOMPRESSION",
+        false,
+        vec!["ACUTE_SPIKE"],
+        0.0,
+        0,
+        "N/A - Rest",
+        105,
+    );
+    assert_eq!(resolve_briefing_verdict_tier(&red), BriefingVerdictTier::RedRestBlocked);
+
+    let blue = make_test_readiness_state(
+        "CROSS_TRAIN",
+        false,
+        vec!["MIN_REST_48H"],
+        0.0,
+        45,
+        "Cross-Training (Swimming)",
+        125,
+    );
+    assert_eq!(resolve_briefing_verdict_tier(&blue), BriefingVerdictTier::BlueCrossTrain);
+
+    let green =
+        make_test_readiness_state("RUN", true, vec![], 5.0, 32, "Asics Superblast 3", 133);
+    assert_eq!(resolve_briefing_verdict_tier(&green), BriefingVerdictTier::GreenRun);
+
+    // 5. Explicit pace floor IS injected when enabled with a concrete value
+    let mut paced_cfg = config.clone();
+    paced_cfg.medical.enforce_pace_floor = true;
+    paced_cfg.medical.min_pace_sec_per_km = Some(375);
+    let (_sys_paced, facts_paced) = build_daily_briefing_prompt(
+        &store,
+        &paced_cfg,
+        &[],
+        &days,
+        &[],
+        Some(&amber_readiness),
+        Some(&target),
+        today,
+        now_epoch,
+    );
+    assert!(facts_paced.contains("Enforced pace floor: 6:15/km"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_fit_message_526_gear_discovery_pending_naming_and_static_prompt_stability() {
+    use splits_win_lib::gear::{
+        apply_name_pending_gear_item, compute_gear_forensics, discover_unknown_gear_uuids_from_inputs,
+        load_gear_fit_index, record_track_in_index,
+    };
+
+    fn fit_crc(bytes: &[u8]) -> u16 {
+        const TABLE: [u16; 16] = [
+            0x0000, 0xCC01, 0xD801, 0x1400, 0xF001, 0x3C00, 0x2800, 0xE401, 0xA001, 0x6C00,
+            0x7800, 0xB401, 0x5000, 0x9C01, 0x8801, 0x4400,
+        ];
+        let mut crc: u16 = 0;
+        for &b in bytes {
+            let tmp = TABLE[(crc & 0xF) as usize];
+            crc = (crc >> 4) & 0x0FFF;
+            crc = crc ^ tmp ^ TABLE[(b & 0xF) as usize];
+            let tmp2 = TABLE[(crc & 0xF) as usize];
+            crc = (crc >> 4) & 0x0FFF;
+            crc = crc ^ tmp2 ^ TABLE[((b >> 4) & 0xF) as usize];
+        }
+        crc
+    }
+
+    let dir = make_temp_dir("fit_526_gear_discovery");
+    let store = SharedStore::new(Some(dir.clone())).unwrap();
+    let mut cfg = AthleteConfig::default();
+    cfg.specs.display_name = "Alex".to_string();
+    store.save_athlete_config(&cfg).unwrap();
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 4, 12, 0, 0).unwrap();
+    let static_before = build_static_system_instruction(&store, &cfg, None);
+
+    // Build synthetic FIT binary with Global Message 526 Field 0 (16-byte raw UUID)
+    let raw_uuid: [u8; 16] = [
+        0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB,
+        0xCC,
+    ];
+    let expected_uuid = "deadbeef-1122-3344-5566-778899aabbcc";
+    let mut data = Vec::new();
+    data.push(0x40);
+    data.push(0x00);
+    data.push(0x00);
+    data.extend_from_slice(&526u16.to_le_bytes());
+    data.push(1);
+    data.push(0);
+    data.push(raw_uuid.len() as u8);
+    data.push(0x0D);
+    data.push(0x00);
+    data.extend_from_slice(&raw_uuid);
+
+    let data_size = data.len() as u32;
+    let mut fit_bytes = Vec::with_capacity(14 + data.len() + 2);
+    fit_bytes.push(14);
+    fit_bytes.push(0x20);
+    fit_bytes.extend_from_slice(&2100u16.to_le_bytes());
+    fit_bytes.extend_from_slice(&data_size.to_le_bytes());
+    fit_bytes.extend_from_slice(b".FIT");
+    let h_crc = fit_crc(&fit_bytes);
+    fit_bytes.extend_from_slice(&h_crc.to_le_bytes());
+    let d_crc = fit_crc(&data);
+    fit_bytes.extend_from_slice(&data);
+    fit_bytes.extend_from_slice(&d_crc.to_le_bytes());
+
+    let track = parse_fit_track(7777, &fit_bytes, &cfg).expect("synthetic FIT 526 parses");
+    assert_eq!(track.gear_uuid.as_deref(), Some(expected_uuid));
+
+    let indexed = record_track_in_index(store.root(), 7777, &track);
+    assert_eq!(indexed.gear_uuids, vec![expected_uuid.to_string()]);
+    let fit_index = load_gear_fit_index(store.root());
+
+    let run = ActivityRecord {
+        garmin_id: 7777,
+        name: "FIT 526 Discovery Run".to_string(),
+        type_key: "running".to_string(),
+        start_iso: "2026-12-03T07:30:00Z".to_string(),
+        distance_m: 11_000.0,
+        duration_sec: 3300.0,
+        moving_duration_sec: 3300.0,
+        elevation_gain_m: 25.0,
+        average_hr: Some(144.0),
+        max_hr: Some(162.0),
+        cadence_spm: Some(178.0),
+        training_load: Some(80.0),
+        average_power_w: None,
+        shoe_name: None,
+        gear_uuid: None,
+        is_hyrox: None,
+        post_run_context: None,
+        fit_temp_source: None,
+        garmin_notes: None,
+        is_pr: None,
+        start_latitude: None,
+        start_longitude: None,
+    };
+    let acts = vec![run];
+
+    // Discovery registers unknown FIT UUID with pending_naming = true, gated, and pending[]
+    let changed = discover_unknown_gear_uuids_from_inputs(&store, &acts, &fit_index).unwrap();
+    assert!(changed);
+
+    let mut inv: GearInventoryFile = store.read_json("gear_inventory.json").unwrap().unwrap();
+    assert_eq!(inv.pending.len(), 1);
+    assert_eq!(inv.pending[0].uuid, expected_uuid);
+    assert_eq!(inv.items[expected_uuid].pending_naming, Some(true));
+    assert_eq!(inv.items[expected_uuid].canonical_status(), "gated");
+
+    let pending_snap = compute_gear_forensics(Some(&inv), &acts, &fit_index, None, now);
+    assert_eq!(
+        pending_snap.shoes.iter().filter(|s| s.is_pending_naming).count(),
+        1
+    );
+
+    let static_while_pending = build_static_system_instruction(&store, &cfg, None);
+    assert_eq!(static_before, static_while_pending);
+    let volatile_while_pending =
+        build_volatile_turn_context(&store, &cfg, &acts, &[], &[], None, None, false, now);
+    assert!(volatile_while_pending.contains("Pending unnamed gear: 1"));
+
+    // Resolve via name_pending_gear_item helper
+    apply_name_pending_gear_item(
+        &mut inv,
+        expected_uuid,
+        "Nike Alphafly 3",
+        "eligible",
+        Some(12.5),
+        Some(450.0),
+        Some("Race day only"),
+    )
+    .unwrap();
+    store.write_json_atomic("gear_inventory.json", &inv).unwrap();
+
+    let resolved_inv: GearInventoryFile = store.read_json("gear_inventory.json").unwrap().unwrap();
+    assert!(resolved_inv.pending.is_empty());
+    assert_eq!(resolved_inv.items[expected_uuid].pending_naming, None);
+    assert_eq!(
+        resolved_inv.items[expected_uuid].alias.as_deref(),
+        Some("Nike Alphafly 3")
+    );
+    assert_eq!(
+        resolved_inv.items[expected_uuid].canonical_status(),
+        "eligible"
+    );
+
+    let resolved_snap = compute_gear_forensics(Some(&resolved_inv), &acts, &fit_index, None, now);
+    assert_eq!(
+        resolved_snap.shoes.iter().filter(|s| s.is_pending_naming).count(),
+        0
+    );
+    let card = resolved_snap
+        .shoes
+        .iter()
+        .find(|s| s.uuid == expected_uuid)
+        .unwrap();
+    assert_eq!(card.name, "Nike Alphafly 3");
+    assert_eq!(card.total_km, 23.5);
+    assert_eq!(card.retirement_threshold_km, 450.0);
+    assert_eq!(card.gate_reason.as_deref(), Some("Race day only"));
+
+    let static_after = build_static_system_instruction(&store, &cfg, None);
+    assert_eq!(static_before, static_after);
+    let volatile_after =
+        build_volatile_turn_context(&store, &cfg, &acts, &[], &[], None, None, false, now);
+    assert!(!volatile_after.contains("Pending unnamed gear"));
+    assert!(volatile_after.contains("Nike Alphafly 3"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

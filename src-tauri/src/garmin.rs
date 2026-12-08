@@ -881,12 +881,12 @@ impl GarminClient {
             match err {
                 GarminError::Http(code, msg) => {
                     if msg.starts_with("Garmin server temporarily unavailable") {
-                        format!("{msg} — add shoes manually with + Add Shoe or restore via Cloud Sync")
+                        format!("{msg} — shoes will still auto-detect from synced .FIT runs (or index historical .FIT files via Records)")
                     } else {
-                        format!("Garmin gear sync unavailable (HTTP {code}) — add shoes manually with + Add Shoe or restore via Cloud Sync")
+                        format!("Garmin gear sync unavailable (HTTP {code}) — shoes will still auto-detect from synced .FIT runs (or index historical .FIT files via Records)")
                     }
                 }
-                _ => "Garmin gear sync unavailable right now — add shoes manually with + Add Shoe or restore via Cloud Sync".to_string(),
+                _ => "Garmin gear sync unavailable right now — shoes will still auto-detect from synced .FIT runs (or index historical .FIT files via Records)".to_string(),
             }
         };
 
@@ -925,7 +925,7 @@ impl GarminClient {
 
         let Some(pk) = resolved_pk else {
             return Some(
-                "Garmin gear sync unavailable right now — add shoes manually with + Add Shoe or restore via Cloud Sync".to_string(),
+                "Garmin gear sync unavailable right now — shoes will still auto-detect from synced .FIT runs (or index historical .FIT files via Records)".to_string(),
             );
         };
 
@@ -1022,7 +1022,7 @@ impl GarminClient {
 
         if synced_items.is_empty() {
             return Some(
-                "No Garmin footwear returned — add shoes manually with + Add Shoe or restore via Cloud Sync".to_string(),
+                "No Garmin footwear returned — assign shoes to runs in Garmin Connect and sync, or index historical .FIT files via Records".to_string(),
             );
         }
 

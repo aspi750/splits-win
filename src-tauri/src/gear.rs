@@ -506,6 +506,109 @@ pub fn discover_unknown_gear_uuids_from_inputs(
     Ok(did_change)
 }
 
+pub fn normalize_gear_status_str(raw: Option<&str>, fallback: &str) -> String {
+    match raw
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("eligible") => "eligible".to_string(),
+        Some("gated") => "gated".to_string(),
+        Some("retired") | Some("blocked") | Some("not_eligible") => "retired".to_string(),
+        _ => fallback.to_string(),
+    }
+}
+
+/// Applies 1-tap naming resolution to a discovered `.FIT` gear UUID in `gear_inventory.json`.
+pub fn apply_name_pending_gear_item(
+    inventory: &mut GearInventoryFile,
+    uuid: &str,
+    name: &str,
+    status: &str,
+    initial_km: Option<f64>,
+    retirement_threshold_km: Option<f64>,
+    gate_reason: Option<&str>,
+) -> Result<(), String> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return Err("Shoe name cannot be empty.".to_string());
+    }
+
+    let formatted_uuid = format_gear_uuid(uuid);
+    let norm_uuid = normalize_gear_uuid(&formatted_uuid);
+    if norm_uuid.is_empty() {
+        return Err("Invalid gear UUID.".to_string());
+    }
+
+    let key = inventory
+        .items
+        .keys()
+        .find(|k| normalize_gear_uuid(k) == norm_uuid)
+        .cloned()
+        .unwrap_or_else(|| formatted_uuid.clone());
+
+    let canonical_status = normalize_gear_status_str(Some(status), "eligible");
+    let cleaned_reason = gate_reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let init_km = initial_km.filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0);
+    let threshold_km = retirement_threshold_km
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(600.0);
+
+    let entry = inventory.items.entry(key).or_insert_with(|| GearItem {
+        garmin: Some(GearGarminMeta {
+            name: Some(trimmed_name.to_string()),
+            brand: None,
+            model: None,
+            gear_type: Some("SHOES".to_string()),
+            status: Some(if canonical_status == "retired" {
+                "RETIRED".to_string()
+            } else {
+                "ACTIVE".to_string()
+            }),
+            distance_used_m: None,
+            activities_linked: None,
+            max_usage_distance_m: None,
+            first_use: None,
+            retrieved_at: None,
+        }),
+        alias: Some(trimmed_name.to_string()),
+        notes: None,
+        eligibility: None,
+        pending_naming: None,
+        retirement_threshold_km: Some(threshold_km),
+        initial_km: Some(init_km),
+        gate_reason: cleaned_reason.clone(),
+    });
+
+    entry.alias = Some(trimmed_name.to_string());
+    entry.pending_naming = None;
+    entry.initial_km = Some(init_km);
+    entry.retirement_threshold_km = Some(threshold_km);
+    entry.gate_reason = cleaned_reason.clone();
+    entry.eligibility = Some(GearEligibility::Detailed {
+        status: canonical_status.clone(),
+        decided_on: Some(Utc::now().format("%Y-%m-%d").to_string()),
+        decided_with: Some("splits-win".to_string()),
+        reason: cleaned_reason,
+    });
+    if let Some(ref mut g) = entry.garmin {
+        g.name = Some(trimmed_name.to_string());
+        if canonical_status == "retired" {
+            g.status = Some("RETIRED".to_string());
+        } else if g.status.as_deref() == Some("RETIRED") {
+            g.status = Some("ACTIVE".to_string());
+        }
+    }
+
+    inventory
+        .pending
+        .retain(|p| normalize_gear_uuid(&p.uuid) != norm_uuid);
+
+    Ok(())
+}
+
 // MARK: - Date Parsing & Forensics Engine
 
 pub fn parse_iso8601_utc(raw: Option<&str>) -> Option<DateTime<Utc>> {

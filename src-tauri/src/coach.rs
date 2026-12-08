@@ -4353,6 +4353,54 @@ fn format_hours_minutes_text(seconds: i32) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BriefingVerdictTier {
+    GreenRun,
+    AmberAdaptedCaution,
+    BlueCrossTrain,
+    RedRestBlocked,
+}
+
+impl BriefingVerdictTier {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::GreenRun => "GREEN · RUN",
+            Self::AmberAdaptedCaution => "AMBER · ADAPTED / CAUTION",
+            Self::BlueCrossTrain => "BLUE · CROSS-TRAIN",
+            Self::RedRestBlocked => "RED · REST / BLOCKED",
+        }
+    }
+
+    pub fn emoji(&self) -> &'static str {
+        match self {
+            Self::GreenRun => "🟢",
+            Self::AmberAdaptedCaution => "🟡",
+            Self::BlueCrossTrain => "🔵",
+            Self::RedRestBlocked => "🔴",
+        }
+    }
+}
+
+pub fn resolve_briefing_verdict_tier(readiness: &ReadinessState) -> BriefingVerdictTier {
+    let decision = readiness
+        .prescription_summary
+        .decision
+        .trim()
+        .to_ascii_uppercase();
+    if decision == "CROSS_TRAIN" {
+        BriefingVerdictTier::BlueCrossTrain
+    } else if decision == "REST_DECOMPRESSION"
+        || !readiness.gatekeeper.run_permitted
+        || !readiness.gatekeeper.hard_blocks.is_empty()
+    {
+        BriefingVerdictTier::RedRestBlocked
+    } else if decision == "ADAPTED_RUN" || !readiness.gatekeeper.caution_flags.is_empty() {
+        BriefingVerdictTier::AmberAdaptedCaution
+    } else {
+        BriefingVerdictTier::GreenRun
+    }
+}
+
 pub fn build_daily_briefing_facts(
     config: &AthleteConfig,
     activities: &[ActivityRecord],
@@ -4360,12 +4408,13 @@ pub fn build_daily_briefing_facts(
     readiness: Option<&ReadinessState>,
     today_date: NaiveDate,
 ) -> String {
-    build_daily_briefing_facts_with_weights(
+    build_daily_briefing_facts_with_context(
         config,
         activities,
         days,
         &[],
         readiness,
+        None,
         today_date,
         Utc::now().timestamp(),
     )
@@ -4377,6 +4426,29 @@ pub fn build_daily_briefing_facts_with_weights(
     days: &[DayRecord],
     weights: &[WeightEntry],
     readiness: Option<&ReadinessState>,
+    today_date: NaiveDate,
+    now_epoch: i64,
+) -> String {
+    build_daily_briefing_facts_with_context(
+        config,
+        activities,
+        days,
+        weights,
+        readiness,
+        None,
+        today_date,
+        now_epoch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_daily_briefing_facts_with_context(
+    config: &AthleteConfig,
+    activities: &[ActivityRecord],
+    days: &[DayRecord],
+    weights: &[WeightEntry],
+    readiness: Option<&ReadinessState>,
+    today_target: Option<&AuthoritativeTarget>,
     today_date: NaiveDate,
     now_epoch: i64,
 ) -> String {
@@ -4610,25 +4682,78 @@ pub fn build_daily_briefing_facts_with_weights(
     let last_night_in = today_day
         .map(|d| d.sleep_seconds.or(d.sleep_duration_sec).is_some() || d.hrv_last_night.is_some())
         .unwrap_or(false);
-    let (verdict, plan_line) = if !last_night_in {
+    let (verdict, plan_line): (String, String) = if let Some(r) = readiness {
+        let tier = resolve_briefing_verdict_tier(r);
+        lines.insert(
+            0,
+            format!("AUTHORITATIVE_VERDICT_TIER: {} ({})", tier.label(), tier.emoji()),
+        );
+        match tier {
+            BriefingVerdictTier::RedRestBlocked => (
+                "rest & decompression (hard block)".to_string(),
+                "Take a rest day today due to active gatekeeper hard block(s).".to_string(),
+            ),
+            BriefingVerdictTier::BlueCrossTrain => (
+                "cross-train substitution (running paused)".to_string(),
+                format!(
+                    "Low-impact cross-training only: {} min within HR <= {} bpm ({}).",
+                    r.prescription_summary.duration_mins,
+                    r.prescription_summary.hr_ceiling_bpm,
+                    r.prescription_summary.shoe_platform
+                ),
+            ),
+            BriefingVerdictTier::AmberAdaptedCaution => {
+                let only_missing_morning = r.gatekeeper.caution_flags.len() == 1
+                    && r.gatekeeper.caution_flags[0].starts_with("MISSING_MORNING_TELEMETRY");
+                if only_missing_morning && !last_night_in {
+                    (
+                        "unknown, last night's data hasn't synced from their watch yet".to_string(),
+                        "No call on recovery yet; go by feel until the watch syncs.".to_string(),
+                    )
+                } else {
+                    (
+                        "adapted / caution".to_string(),
+                        format!(
+                            "{:.1} km easy aerobic ({} min) within HR <= {} bpm ({}).",
+                            r.prescription_summary.distance_km,
+                            r.prescription_summary.duration_mins,
+                            r.prescription_summary.hr_ceiling_bpm,
+                            r.prescription_summary.shoe_platform
+                        ),
+                    )
+                }
+            }
+            BriefingVerdictTier::GreenRun => (
+                "cleared to train".to_string(),
+                format!(
+                    "{:.1} km aerobic session ({} min) within HR <= {} bpm ({}).",
+                    r.prescription_summary.distance_km,
+                    r.prescription_summary.duration_mins,
+                    r.prescription_summary.hr_ceiling_bpm,
+                    r.prescription_summary.shoe_platform
+                ),
+            ),
+        }
+    } else if !last_night_in {
         (
-            "unknown, last night's data hasn't synced from their watch yet",
-            "No call on recovery yet; go by feel until the watch syncs.",
+            "unknown, last night's data hasn't synced from their watch yet".to_string(),
+            "No call on recovery yet; go by feel until the watch syncs.".to_string(),
         )
     } else if tired.is_empty() {
         (
-            "well recovered",
-            "Cleared within your configured training envelope and heart rate ceiling.",
+            "well recovered".to_string(),
+            "Cleared within your configured training envelope and heart rate ceiling.".to_string(),
         )
     } else if tired.len() <= 2 {
         (
-            "partly recovered",
-            "Keep it easy today: stay within your easy aerobic ceiling, or rest if legs feel flat.",
+            "partly recovered".to_string(),
+            "Keep it easy today: stay within your easy aerobic ceiling, or rest if legs feel flat."
+                .to_string(),
         )
     } else {
         (
-            "not well recovered",
-            "Take a rest day today, or something very light like a gentle walk.",
+            "not well recovered".to_string(),
+            "Take a rest day today, or something very light like a gentle walk.".to_string(),
         )
     };
     let mut verdict_line = format!("Recovery verdict: {verdict}.");
@@ -4657,12 +4782,89 @@ pub fn build_daily_briefing_facts_with_weights(
             r.gatekeeper.remaining_weekly_budget_km,
             r.gatekeeper.effective_today_max_km
         ));
+        let mut xt_parts: Vec<String> = Vec::new();
+        if let Some(xt_mins) = r.gatekeeper.rolling_7d_xt_mins.filter(|&v| v > 0.0) {
+            xt_parts.push(format!("7d XT {xt_mins:.0} min"));
+        }
+        if let Some(sys_load) = r.gatekeeper.rolling_7d_systemic_load.filter(|&v| v > 0.0) {
+            xt_parts.push(format!("7d systemic load {sys_load:.0}"));
+        }
+        if let Some(heavy_hrs) = r.gatekeeper.hours_since_last_heavy_xt {
+            xt_parts.push(format!("hours since last heavy XT {heavy_hrs:.1}h"));
+        }
+        if !xt_parts.is_empty() {
+            lines.push(format!("Systemic cross-training load: {}.", xt_parts.join(", ")));
+        }
         if !r.gatekeeper.hard_blocks.is_empty() {
             lines.push(format!("Hard blocks: {}", r.gatekeeper.hard_blocks.join("; ")));
         }
         if !r.gatekeeper.caution_flags.is_empty() {
             lines.push(format!("Caution flags: {}", r.gatekeeper.caution_flags.join("; ")));
         }
+    }
+
+    let pace_floor_active = config.medical.enforce_pace_floor
+        && config
+            .medical
+            .min_pace_sec_per_km
+            .filter(|&v| v > 0)
+            .is_some();
+    let mut guardrail_lines: Vec<String> = Vec::new();
+    let medical_notes = config.medical.conditions_and_notes.trim();
+    if !medical_notes.is_empty() {
+        guardrail_lines.push(format!("- Medical & injury notes: {medical_notes}"));
+    }
+    if let Some(easy_hr) = config.medical.easy_hr_ceiling_bpm.filter(|&v| v > 0) {
+        guardrail_lines.push(format!(
+            "- Easy HR ceiling: {easy_hr} bpm (enforce_easy_hr_ceiling: {})",
+            config.medical.enforce_easy_hr_ceiling
+        ));
+    }
+    if pace_floor_active {
+        if let Some(pace_sec) = config.medical.min_pace_sec_per_km.filter(|&v| v > 0) {
+            guardrail_lines.push(format!(
+                "- Enforced pace floor: {}/km",
+                AthleteConfig::format_pace(pace_sec)
+            ));
+        }
+    }
+    if let Some(target) = today_target {
+        let target_is_today = match target.evaluation_date.as_deref().map(str::trim) {
+            Some(d) if !d.is_empty() => d == today_str,
+            _ => target
+                .generated_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+                .map_or(true, |g| g.starts_with(&today_str)),
+        };
+        if target_is_today {
+            if let Some(checklist) = target
+                .prescription
+                .as_ref()
+                .and_then(|p| p.biomechanical_guardrails_checklist.as_ref())
+            {
+                let filtered: Vec<&str> = checklist
+                    .iter()
+                    .map(|item| item.trim())
+                    .filter(|item| {
+                        !item.is_empty()
+                            && (pace_floor_active
+                                || !item.to_ascii_lowercase().contains("pace floor"))
+                    })
+                    .collect();
+                if !filtered.is_empty() {
+                    guardrail_lines.push("- Biomechanical guardrails checklist:".to_string());
+                    for item in filtered {
+                        guardrail_lines.push(format!("  * {item}"));
+                    }
+                }
+            }
+        }
+    }
+    if !guardrail_lines.is_empty() {
+        lines.push("Active athlete guardrails:".to_string());
+        lines.extend(guardrail_lines);
     }
 
     let windows = scale_matcher::activity_windows(activities);
@@ -4682,53 +4884,27 @@ pub fn build_daily_briefing_facts_with_weights(
     lines.join("\n")
 }
 
-pub async fn generate_daily_briefing(
-    api_key: &str,
-    store: &SharedStore,
-    config: &AthleteConfig,
-    activities: &[ActivityRecord],
-    days: &[DayRecord],
-    readiness: Option<&ReadinessState>,
-    model_settings: &ModelSettings,
-    today_date: NaiveDate,
-) -> Result<DailyBriefingRecord, String> {
-    generate_daily_briefing_with_weights(
-        api_key,
-        store,
-        config,
-        activities,
-        days,
-        &[],
-        readiness,
-        model_settings,
-        today_date,
-        Utc::now().timestamp(),
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
-pub async fn generate_daily_briefing_with_weights(
-    api_key: &str,
+pub fn build_daily_briefing_prompt(
     store: &SharedStore,
     config: &AthleteConfig,
     activities: &[ActivityRecord],
     days: &[DayRecord],
     weights: &[WeightEntry],
     readiness: Option<&ReadinessState>,
-    model_settings: &ModelSettings,
+    today_target: Option<&AuthoritativeTarget>,
     today_date: NaiveDate,
     now_epoch: i64,
-) -> Result<DailyBriefingRecord, String> {
-    let resolved = resolve_model(ModelScope::Background, model_settings);
-    let today_str = today_date.format("%Y-%m-%d").to_string();
-    let today_day = days.iter().find(|d| d.date == today_str);
-    let had_sleep = today_day
-        .and_then(|d| d.sleep_seconds.or(d.sleep_duration_sec))
-        .map_or(false, |s| s > 0);
-
-    let facts = build_daily_briefing_facts_with_weights(
-        config, activities, days, weights, readiness, today_date, now_epoch,
+) -> (String, String) {
+    let facts = build_daily_briefing_facts_with_context(
+        config,
+        activities,
+        days,
+        weights,
+        readiness,
+        today_target,
+        today_date,
+        now_epoch,
     );
     let name = config.specs.display_name.trim();
     let greeting = if name.is_empty() {
@@ -4737,10 +4913,22 @@ pub async fn generate_daily_briefing_with_weights(
         format!("You are {name}'s witty, upbeat running buddy and coach writing their morning briefing inside 1Hz. Address them warmly.")
     };
 
+    let verdict_lock = if let Some(r) = readiness {
+        let tier = resolve_briefing_verdict_tier(r);
+        format!(
+            "AUTHORITATIVE VERDICT LOCK: Today's tier is {} ({}). Never use \"green light\" or 🟢 when the verdict tier is AMBER, BLUE, or RED. Match the headline tone and emoji strictly to the authoritative verdict tier. If the tier is AMBER due to caution flags (such as systemic cross-training load), clearly explain why today is AMBER even when sleep or HRV look solid.",
+            tier.label(),
+            tier.emoji()
+        )
+    } else {
+        "AUTHORITATIVE VERDICT LOCK: Never use \"green light\" or 🟢 when the verdict tier is AMBER, BLUE, or RED. Match the headline tone and emoji strictly to the authoritative verdict tier.".to_string()
+    };
+
     let mut sys_parts = vec![
         format!(
-            "{greeting}\nUse metric units (km, min/km, bpm, kg). Never override an authoritative gatekeeper hard block or running prohibition. Never invent numbers not present in the facts. Never use em dashes (—); use commas or full stops instead. Return valid JSON matching the schema: headline, body, action_cue."
+            "{greeting}\nUse metric units (km, min/km, bpm, kg). Never override an authoritative gatekeeper hard block or running prohibition. Never invent numbers or constraints not present in the facts or active guardrails. Never use em dashes (—); use commas or full stops instead. Return valid JSON matching the schema: headline, body, action_cue."
         ),
+        verdict_lock,
         format!("=== ATHLETE CONFIG ===\n{}", config.static_prompt_summary()),
     ];
     let windows = scale_matcher::activity_windows(activities);
@@ -4775,7 +4963,7 @@ pub async fn generate_daily_briefing_with_weights(
         }
     }
     sys_parts.push(
-        "Morning briefing format:\n- headline: one short punchy line (under 10 words, one relevant emoji) matching the recovery verdict.\n- body: 2-3 short paragraphs (1-2 sentences each, under 90 words total, plain text without markdown lists or bold).\n  1) Overnight recovery & biometrics against usual baseline with a light comparison.\n  2) Yesterday's training (or rest) and recent 7-day trend.\n  3) Today's clear call aligned with the gatekeeper decision.\n- action_cue: one crisp, concrete next step (respecting HR ceiling, distance cap, or rest rule)."
+        "Morning briefing format:\n- headline: one short punchy line (under 10 words, one relevant emoji) matching the authoritative verdict tier (never \"green light\" or 🟢 for AMBER, BLUE, or RED).\n- body: 2-3 short paragraphs (1-2 sentences each, under 90 words total, plain text without markdown lists or bold).\n  1) Overnight recovery & biometrics against usual baseline with a light comparison.\n  2) Yesterday's training (or rest), recent 7-day / systemic cross-training load trend, and any active caution flags or hard blocks explaining today's tier.\n  3) Today's clear call aligned strictly with the authoritative gatekeeper decision and verdict tier.\n- action_cue: one crisp, concrete next step strictly consistent with the authoritative HR ceiling, distance/duration cap, recommended shoe, and active injury/surface stop rules from the athlete's medical & injury notes (only cite rules explicitly present in the supplied guardrails and gatekeeper facts)."
             .to_string(),
     );
     #[cfg(feature = "beta-coach")]
@@ -4784,7 +4972,67 @@ pub async fn generate_daily_briefing_with_weights(
             .to_string(),
     );
 
-    let system_instruction = sys_parts.join("\n\n");
+    (sys_parts.join("\n\n"), facts)
+}
+
+pub async fn generate_daily_briefing(
+    api_key: &str,
+    store: &SharedStore,
+    config: &AthleteConfig,
+    activities: &[ActivityRecord],
+    days: &[DayRecord],
+    readiness: Option<&ReadinessState>,
+    model_settings: &ModelSettings,
+    today_date: NaiveDate,
+) -> Result<DailyBriefingRecord, String> {
+    generate_daily_briefing_with_weights(
+        api_key,
+        store,
+        config,
+        activities,
+        days,
+        &[],
+        readiness,
+        None,
+        model_settings,
+        today_date,
+        Utc::now().timestamp(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_daily_briefing_with_weights(
+    api_key: &str,
+    store: &SharedStore,
+    config: &AthleteConfig,
+    activities: &[ActivityRecord],
+    days: &[DayRecord],
+    weights: &[WeightEntry],
+    readiness: Option<&ReadinessState>,
+    today_target: Option<&AuthoritativeTarget>,
+    model_settings: &ModelSettings,
+    today_date: NaiveDate,
+    now_epoch: i64,
+) -> Result<DailyBriefingRecord, String> {
+    let resolved = resolve_model(ModelScope::Background, model_settings);
+    let today_str = today_date.format("%Y-%m-%d").to_string();
+    let today_day = days.iter().find(|d| d.date == today_str);
+    let had_sleep = today_day
+        .and_then(|d| d.sleep_seconds.or(d.sleep_duration_sec))
+        .map_or(false, |s| s > 0);
+
+    let (system_instruction, facts) = build_daily_briefing_prompt(
+        store,
+        config,
+        activities,
+        days,
+        weights,
+        readiness,
+        today_target,
+        today_date,
+        now_epoch,
+    );
     let safe_model_id = validate_gemini_model_id(&resolved.model_id)?;
     let endpoint = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{safe_model_id}:generateContent"

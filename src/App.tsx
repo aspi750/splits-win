@@ -360,6 +360,62 @@ function formatDuration(sec: number): string {
     : `${m}:${String(s).padStart(2, "0")}`;
 }
 
+type BriefingVerdictTone = "green" | "amber" | "blue" | "red";
+
+function deriveBriefingVerdictStrip(r: ReadinessState): {
+  tone: BriefingVerdictTone;
+  pillLabel: string;
+  rxText: string;
+  primaryFlag: string | null;
+} {
+  const decision = r.prescription_summary.decision.trim().toUpperCase();
+  const hardBlocks = r.gatekeeper.hard_blocks;
+  const cautionFlags = r.gatekeeper.caution_flags;
+
+  let tone: BriefingVerdictTone;
+  let pillLabel: string;
+  if (decision === "CROSS_TRAIN") {
+    tone = "blue";
+    pillLabel = "🔵 BLUE · CROSS-TRAIN";
+  } else if (
+    decision === "REST_DECOMPRESSION" ||
+    !r.gatekeeper.run_permitted ||
+    hardBlocks.length > 0
+  ) {
+    tone = "red";
+    pillLabel = "🔴 RED · REST";
+  } else if (decision === "ADAPTED_RUN" || cautionFlags.length > 0) {
+    tone = "amber";
+    pillLabel = "🟡 AMBER · ADAPTED / CAUTION";
+  } else {
+    tone = "green";
+    pillLabel = "🟢 GREEN · RUN";
+  }
+
+  const hrCap = r.prescription_summary.hr_ceiling_bpm;
+  const distKm = r.prescription_summary.distance_km;
+  const durMin = r.prescription_summary.duration_mins;
+  let rxText = "";
+  if (tone === "red") {
+    rxText = hrCap > 0 ? `Walk HR ≤ ${hrCap} bpm · Rest` : "Rest & decompression";
+  } else if (tone === "blue") {
+    const parts: string[] = [];
+    if (hrCap > 0) parts.push(`HR ≤ ${hrCap} bpm`);
+    if (durMin > 0) parts.push(`${durMin} min`);
+    rxText = parts.length > 0 ? parts.join(" · ") : "Low-impact cross-train";
+  } else {
+    const parts: string[] = [];
+    if (hrCap > 0) parts.push(`HR ≤ ${hrCap} bpm`);
+    if (distKm > 0) parts.push(`${distKm.toFixed(1)} km`);
+    rxText = parts.join(" · ");
+  }
+
+  const rawFlag = hardBlocks[0] ?? cautionFlags[0] ?? null;
+  const primaryFlag = rawFlag && rawFlag.trim().length > 0 ? rawFlag.trim() : null;
+
+  return { tone, pillLabel, rxText, primaryFlag };
+}
+
 export default function App() {
   const [state, setState] = useState<BootstrapState | null>(null);
   const [tab, setTab] = useState<NavTab>("today");
@@ -461,6 +517,8 @@ export default function App() {
   const [briefingBusy, setBriefingBusy] = useState(false);
   const [briefingError, setBriefingError] = useState<string | null>(null);
   const briefingAttemptedRef = useRef<string | null>(null);
+  const briefingReqIdRef = useRef(0);
+  const isMountedRef = useRef(true);
   const bbRefreshAttemptedRef = useRef<string | null>(null);
   const [envelopeModalOpen, setEnvelopeModalOpen] = useState(false);
   const [envelopeBusy, setEnvelopeBusy] = useState(false);
@@ -994,6 +1052,9 @@ export default function App() {
         const res = await invoke<RecordsPayload>("get_records_summary");
         if (recordsReqIdRef.current === reqId) {
           setRecordsData(res);
+          void invoke<GearForensicsSnapshot>("get_gear_forensics", { includeRetired: true })
+            .then((gear) => setGearData(gear))
+            .catch(() => {});
         }
       } catch (err) {
         if (recordsReqIdRef.current === reqId) {
@@ -1066,9 +1127,8 @@ export default function App() {
   useEffect(() => {
     if (!isOnboarded) return;
     const isGearTab = tab === "gear";
-    const needsCompactBadgeFetch =
-      layoutTier === "compact" && gearFetchEpochRef.current !== syncEpoch;
-    if (!isGearTab && !needsCompactBadgeFetch) return;
+    const needsBadgeFetch = gearFetchEpochRef.current !== syncEpoch;
+    if (!isGearTab && !needsBadgeFetch) return;
     let cancelled = false;
     if (isGearTab) {
       setGearLoading(true);
@@ -1095,7 +1155,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [isOnboarded, tab, syncEpoch, layoutTier]);
+  }, [isOnboarded, tab, syncEpoch]);
 
   async function handleFullHistoryBackfill() {
     if (backfillBusy) return;
@@ -1269,11 +1329,40 @@ export default function App() {
     (todayDayForEffects?.sleep_seconds ?? todayDayForEffects?.sleep_duration_sec ?? 0) > 0;
 
   useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const BRIEFING_IPC_TIMEOUT_MS = 35_000;
+
+  async function invokeDailyBriefingWithTimeout(
+    forceRefresh: boolean
+  ): Promise<DailyBriefingRecord> {
+    let timeoutId: number | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutId = window.setTimeout(() => {
+        reject(new Error("Daily briefing request timed out. Tap Regenerate to retry."));
+      }, BRIEFING_IPC_TIMEOUT_MS);
+    });
+    try {
+      return await Promise.race([
+        invoke<DailyBriefingRecord>("get_or_generate_daily_briefing", { forceRefresh }),
+        timeoutPromise,
+      ]);
+    } finally {
+      if (timeoutId !== undefined) {
+        window.clearTimeout(timeoutId);
+      }
+    }
+  }
+
+  useEffect(() => {
     if (
       !isOnboarded ||
-      !state ||
-      tab !== "today" ||
-      !state.has_gemini_key
+      !state?.has_gemini_key ||
+      tab !== "today"
     ) {
       return;
     }
@@ -1289,29 +1378,37 @@ export default function App() {
       return;
     }
     briefingAttemptedRef.current = attemptKey;
-    let cancelled = false;
+    const reqId = ++briefingReqIdRef.current;
     setBriefingBusy(true);
     setBriefingError(null);
-    void invoke<DailyBriefingRecord>("get_or_generate_daily_briefing", { forceRefresh: false })
+    void invokeDailyBriefingWithTimeout(false)
       .then((res) => {
-        if (!cancelled) {
+        if (isMountedRef.current && reqId === briefingReqIdRef.current) {
           setBriefing(res);
         }
       })
       .catch((err) => {
-        if (!cancelled) {
-          setBriefingError(err instanceof Error ? err.message : String(err));
+        if (reqId === briefingReqIdRef.current) {
+          briefingAttemptedRef.current = null;
+          if (isMountedRef.current) {
+            setBriefingError(err instanceof Error ? err.message : String(err));
+          }
         }
       })
       .finally(() => {
-        if (!cancelled) {
+        if (isMountedRef.current && reqId === briefingReqIdRef.current) {
           setBriefingBusy(false);
         }
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [state, tab, todayIsoForEffects, todayHasSleepForEffects, briefing]);
+  }, [
+    isOnboarded,
+    Boolean(state?.has_gemini_key),
+    tab,
+    todayIsoForEffects,
+    todayHasSleepForEffects,
+    briefing?.date,
+    briefing?.had_sleep,
+  ]);
 
   useEffect(() => {
     if (!isOnboarded || !state?.has_garmin_key || tab !== "today") {
@@ -1620,6 +1717,7 @@ export default function App() {
 
   const hyroxEnabled = isHyroxDisciplineEnabled(state.user_profile, state.athlete_config);
   const r = state.readiness_state;
+  const briefingVerdict = r ? deriveBriefingVerdictStrip(r) : null;
   const todayIso = toLocalIsoDate(new Date());
   const todayDay = state.days.find((d) => d.date === todayIso) ?? state.days[0];
   const latestRun = state.activities.find((a) => a.type_key.toLowerCase().includes("run")) ?? state.activities[0];
@@ -1668,17 +1766,22 @@ export default function App() {
       : null);
 
   async function handleRegenerateBriefing() {
+    const reqId = ++briefingReqIdRef.current;
     setBriefingBusy(true);
     setBriefingError(null);
     try {
-      const fresh = await invoke<DailyBriefingRecord>("get_or_generate_daily_briefing", {
-        forceRefresh: true,
-      });
-      setBriefing(fresh);
+      const fresh = await invokeDailyBriefingWithTimeout(true);
+      if (isMountedRef.current && reqId === briefingReqIdRef.current) {
+        setBriefing(fresh);
+      }
     } catch (err) {
-      setBriefingError(err instanceof Error ? err.message : String(err));
+      if (isMountedRef.current && reqId === briefingReqIdRef.current) {
+        setBriefingError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setBriefingBusy(false);
+      if (isMountedRef.current && reqId === briefingReqIdRef.current) {
+        setBriefingBusy(false);
+      }
     }
   }
 
@@ -2172,6 +2275,9 @@ export default function App() {
           `Updated · ${res.total_outdoor_runs} runs · ${res.scanned_fit_runs} with GPS FIT analysis${newSuffix}`
         );
         setRecordsWarning(res.prefetch_warning ?? null);
+        void invoke<GearForensicsSnapshot>("get_gear_forensics", { includeRetired: true })
+          .then((gear) => setGearData(gear))
+          .catch(() => {});
       }
     } catch (err) {
       if (recordsReqIdRef.current === reqId) {
@@ -2593,9 +2699,25 @@ export default function App() {
           <span className="nav-shortcut">Ctrl+9</span>
         </button>
         <button className={`nav-btn ${tab === "gear" ? "active" : ""}`} onClick={() => setTab("gear")}>
-          <Footprints size={16} />
+          <span className="nav-icon-wrap">
+            <Footprints size={16} />
+            {gearPendingNamingCount > 0 && (
+              <span className="nav-rail-badge" aria-hidden="true">
+                {gearPendingNamingCount}
+              </span>
+            )}
+          </span>
           <span>Gear</span>
-          <span className="nav-shortcut">Ctrl+0</span>
+          {gearPendingNamingCount > 0 ? (
+            <span
+              className="nav-pending-badge"
+              aria-label={`${gearPendingNamingCount} new gear detected`}
+            >
+              {gearPendingNamingCount}
+            </span>
+          ) : (
+            <span className="nav-shortcut">Ctrl+0</span>
+          )}
         </button>
         <div
           className="sidebar-footer"
@@ -2678,7 +2800,16 @@ export default function App() {
             onClick={() => setShowUtilityMenu((v) => !v)}
           >
             <Menu size={18} />
-            {hasGearBadge && <span className="utility-menu-dot" aria-hidden="true" />}
+            {gearPendingNamingCount > 0 ? (
+              <span
+                className="utility-menu-badge"
+                aria-label={`${gearPendingNamingCount} new gear detected`}
+              >
+                {gearPendingNamingCount}
+              </span>
+            ) : hasGearBadge ? (
+              <span className="utility-menu-dot" aria-hidden="true" />
+            ) : null}
           </button>
         </header>
       )}
@@ -2959,7 +3090,7 @@ export default function App() {
               )}
             </div>
 
-            <div className="card briefing-card">
+            <div className={`card briefing-card${briefingVerdict ? ` verdict-${briefingVerdict.tone}` : ""}`}>
               <div className="card-header" style={{ marginBottom: 8 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <strong>Your day</strong>
@@ -2981,6 +3112,23 @@ export default function App() {
                   </button>
                 )}
               </div>
+              {briefingVerdict && (
+                <div className={`briefing-verdict-strip ${briefingVerdict.tone}`}>
+                  <div className="briefing-verdict-top">
+                    <span className={`pill ${briefingVerdict.tone} briefing-verdict-pill`}>
+                      {briefingVerdict.pillLabel}
+                    </span>
+                    {briefingVerdict.rxText && (
+                      <span className="briefing-verdict-rx">{briefingVerdict.rxText}</span>
+                    )}
+                  </div>
+                  {briefingVerdict.primaryFlag && (
+                    <div className={`briefing-verdict-flag ${briefingVerdict.tone}`}>
+                      {briefingVerdict.primaryFlag}
+                    </div>
+                  )}
+                </div>
+              )}
               {!state.has_gemini_key ? (
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
                   <span className="muted">
@@ -3765,17 +3913,6 @@ export default function App() {
                 setGearData(updated);
                 await reload();
               }}
-              onAddManualGear={async (args) => {
-                const updated = await invoke<GearForensicsSnapshot>("add_manual_gear_item", {
-                  name: args.name,
-                  status: args.status ?? null,
-                  initialKm: args.initial_km ?? null,
-                  retirementThresholdKm: args.retirement_threshold_km ?? null,
-                  gateReason: args.gate_reason ?? null,
-                });
-                setGearData(updated);
-                await reload();
-              }}
               onNamePendingGear={async (args) => {
                 const updated = await invoke<GearForensicsSnapshot>("name_pending_gear_item", {
                   uuid: args.uuid,
@@ -4303,7 +4440,16 @@ export default function App() {
                         }}
                       >
                         <Menu size={17} />
-                        {hasGearBadge && <span className="utility-menu-dot" aria-hidden="true" />}
+                        {gearPendingNamingCount > 0 ? (
+                          <span
+                            className="utility-menu-badge"
+                            aria-label={`${gearPendingNamingCount} new gear detected`}
+                          >
+                            {gearPendingNamingCount}
+                          </span>
+                        ) : hasGearBadge ? (
+                          <span className="utility-menu-dot" aria-hidden="true" />
+                        ) : null}
                       </button>
                     )}
                   </div>
