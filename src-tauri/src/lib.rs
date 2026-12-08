@@ -261,7 +261,8 @@ fn clean_slate_reset(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 fn probe_fit_baseline(folder_path: String) -> Result<FitBaselineProbe, String> {
-    garmin::probe_fit_folder(std::path::Path::new(&folder_path))
+    let folder_pb = validate_user_path(&folder_path, None)?;
+    garmin::probe_fit_folder(&folder_pb)
 }
 
 #[tauri::command]
@@ -297,22 +298,35 @@ fn save_uiserver_token(token: String) -> Result<(), String> {
     }
 }
 
-fn validate_path_extension(path: &str, allowed: &[&str]) -> Result<std::path::PathBuf, String> {
+fn validate_user_path(path: &str, allowed: Option<&[&str]>) -> Result<std::path::PathBuf, String> {
     let trimmed = path.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("File path cannot be empty.".to_string());
     }
     let pb = std::path::PathBuf::from(trimmed);
-    let ext = pb
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if !allowed.iter().any(|a| *a == ext) {
-        return Err(format!(
-            "Unsupported file extension '.{ext}'. Allowed: {}",
-            allowed.join(", ")
-        ));
+    if pb
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Path traversal ('..') is not permitted.".to_string());
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&pb) {
+        if meta.file_type().is_symlink() {
+            return Err("Symlink paths are not permitted.".to_string());
+        }
+    }
+    if let Some(allowed_exts) = allowed {
+        let ext = pb
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !allowed_exts.iter().any(|a| *a == ext) {
+            return Err(format!(
+                "Unsupported file extension '.{ext}'. Allowed: {}",
+                allowed_exts.join(", ")
+            ));
+        }
     }
     Ok(pb)
 }
@@ -335,9 +349,18 @@ fn set_execution_mode(state: State<'_, AppState>, mode: ExecutionMode) -> Result
 
 #[tauri::command]
 fn set_custom_shared_dir(state: State<'_, AppState>, path: Option<String>) -> Result<String, String> {
+    let validated = match path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(raw) => Some(
+            storage::validate_custom_shared_dir(raw)
+                .map_err(|e| e.to_string())?
+                .display()
+                .to_string(),
+        ),
+        None => None,
+    };
     {
         let mut s = state.settings.lock().unwrap();
-        s.custom_shared_coach_directory_path = path.filter(|p| !p.trim().is_empty());
+        s.custom_shared_coach_directory_path = validated;
     }
     let store = state.load_store()?;
     Ok(store.root().display().to_string())
@@ -1048,7 +1071,7 @@ fn queue_intake_file(
     source_path: String,
 ) -> Result<FirstUseFlowState, String> {
     let store = state.load_store()?;
-    let src = std::path::Path::new(&source_path);
+    let src = validate_user_path(&source_path, Some(&["pdf", "fit", "md", "txt"]))?;
     if !src.exists() {
         return Err(format!("Selected file does not exist: {source_path}"));
     }
@@ -1073,14 +1096,14 @@ fn queue_intake_file(
             ))
         }
     };
-    let meta = std::fs::metadata(src).map_err(|e| format!("Failed to inspect file: {e}"))?;
-    if !meta.is_file() {
-        return Err("Selected intake path is not a regular file.".to_string());
+    let meta = std::fs::symlink_metadata(&src).map_err(|e| format!("Failed to inspect file: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("Selected intake path must be a regular non-symlink file.".to_string());
     }
     if meta.len() > 20 * 1024 * 1024 {
         return Err("Intake file exceeds 20 MB limit.".to_string());
     }
-    let bytes = std::fs::read(src).map_err(|e| format!("Failed to read file: {e}"))?;
+    let bytes = std::fs::read(&src).map_err(|e| format!("Failed to read file: {e}"))?;
     if bytes.len() > 20 * 1024 * 1024 {
         return Err("Intake file exceeds 20 MB limit.".to_string());
     }
@@ -1371,7 +1394,7 @@ async fn export_1hz_csv(
     activity_id: i64,
     target_path: String,
 ) -> Result<usize, String> {
-    let target_pb = validate_path_extension(&target_path, &["csv"])?;
+    let target_pb = validate_user_path(&target_path, Some(&["csv"]))?;
     let store = state.load_store()?;
     let db = state.open_db()?;
     let (track_opt, track_err) = load_or_fetch_fit_track(&store, &db, activity_id, false).await?;
@@ -1410,7 +1433,8 @@ async fn export_1hz_csv(
             opt_f64(p.impact_load, 2),
         ));
     }
-    std::fs::write(&target_pb, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
+    SharedStore::atomic_write_bytes(&target_pb, format!("{}\n", lines.join("\n")).as_bytes())
+        .map_err(|e| e.to_string())?;
     Ok(track.full_points.len())
 }
 
@@ -1772,7 +1796,7 @@ fn finalize_workout_export(
     allowed_ext: &[&str],
 ) -> Result<WorkoutExportPayload, String> {
     let saved_path = if let Some(raw_path) = target_path.filter(|p| !p.trim().is_empty()) {
-        let validated = validate_path_extension(&raw_path, allowed_ext)?;
+        let validated = validate_user_path(&raw_path, Some(allowed_ext))?;
         SharedStore::atomic_write_bytes(&validated, bytes).map_err(|e| e.to_string())?;
         Some(validated.display().to_string())
     } else {
@@ -2701,20 +2725,24 @@ async fn get_or_generate_activity_take(
 
 #[tauri::command]
 async fn get_night_hrv_readings(date: String) -> Result<NightHrvDetail, String> {
+    let valid_date = validate_iso_date(&date)?;
     if CredentialStore::read_garmin_key().is_none() {
         return Ok(NightHrvDetail {
-            date,
+            date: valid_date,
             ..Default::default()
         });
     }
     let client = garmin::GarminClient::new(None);
-    client.fetch_hrv_night(&date).await.map_err(|e| e.to_string())
+    client.fetch_hrv_night(&valid_date).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn import_training_ledger(state: State<'_, AppState>, source_path: String) -> Result<usize, String> {
-    let src_pb = validate_path_extension(&source_path, &["txt", "jsonl"])?;
-    let meta = std::fs::metadata(&src_pb).map_err(|e| e.to_string())?;
+    let src_pb = validate_user_path(&source_path, Some(&["txt", "jsonl"]))?;
+    let meta = std::fs::symlink_metadata(&src_pb).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("Selected ledger path must be a regular non-symlink file.".to_string());
+    }
     if meta.len() > 20 * 1024 * 1024 {
         return Err("Selected ledger file exceeds 20 MB limit.".to_string());
     }
@@ -2731,7 +2759,7 @@ fn import_training_ledger(state: State<'_, AppState>, source_path: String) -> Re
 
 #[tauri::command]
 fn export_training_ledger(state: State<'_, AppState>, target_path: String) -> Result<usize, String> {
-    let target_pb = validate_path_extension(&target_path, &["txt", "jsonl"])?;
+    let target_pb = validate_user_path(&target_path, Some(&["txt", "jsonl"]))?;
     let store = state.load_store()?;
     let raw = store
         .read_text("ASPI_Training_Log.txt")
@@ -2740,7 +2768,7 @@ fn export_training_ledger(state: State<'_, AppState>, target_path: String) -> Re
     if raw.trim().is_empty() {
         return Err("Training ledger (ASPI_Training_Log.txt) is currently empty.".to_string());
     }
-    std::fs::write(&target_pb, &raw).map_err(|e| e.to_string())?;
+    SharedStore::atomic_write_bytes(&target_pb, raw.as_bytes()).map_err(|e| e.to_string())?;
     Ok(raw.lines().count())
 }
 

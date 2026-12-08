@@ -6007,7 +6007,8 @@ fn oauth_log_redaction_strips_authorization_code() {
     let raw = "com.googleusercontent.apps.973226741772-je4f4t8eq7ietfc2m8dtq1e8spj76nub:/oauth2redirect?state=abc123&code=4/0AsecretCodeValue&scope=https://www.googleapis.com/auth/drive.appdata";
     let redacted = redact_oauth_url_for_log(raw);
     assert!(!redacted.contains("secretCodeValue"));
-    assert!(redacted.contains("state=abc123"));
+    assert!(!redacted.contains("abc123"));
+    assert!(redacted.contains("state="));
     assert!(redacted.contains("com.googleusercontent.apps.973226741772-je4f4t8eq7ietfc2m8dtq1e8spj76nub:/oauth2redirect"));
 }
 
@@ -7031,7 +7032,10 @@ fn test_swim_hr_zones_anchor_to_vt1_without_swim_offset_shift() {
 
 #[test]
 fn test_real_25267652009_pool_swim_fit_if_present() {
-    let path = std::path::Path::new("/Users/aspirina/Library/Application Support/Activities/25267652009.fit");
+    let Ok(raw_path) = std::env::var("SPLITS_LOCAL_FIT_FIXTURE") else {
+        return;
+    };
+    let path = std::path::Path::new(&raw_path);
     if !path.exists() {
         return;
     }
@@ -8229,4 +8233,232 @@ fn voice_checkin_inline_data_stays_volatile_and_out_of_history() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn oauth_loopback_rejects_mismatched_state_keeps_listening_and_escapes_html() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        // Case 1: mismatched state gets 400 + CSP + nosniff, listener stays alive for valid state
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            splits_win_lib::cloud_sync::wait_for_loopback_code(
+                &listener,
+                "expected_state_1",
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        });
+
+        let mut bad_client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        bad_client
+            .write_all(b"GET /oauth2/callback?state=wrong_state&code=evil HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut bad_resp = String::new();
+        bad_client.read_to_string(&mut bad_resp).await.unwrap();
+        assert!(bad_resp.starts_with("HTTP/1.1 400 Bad Request"));
+        assert!(bad_resp.contains("Content-Security-Policy: default-src 'none'"));
+        assert!(bad_resp.contains("X-Content-Type-Options: nosniff"));
+
+        let mut good_client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        good_client
+            .write_all(b"GET /oauth2/callback?state=expected_state_1&code=good_code_42 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut good_resp = String::new();
+        good_client.read_to_string(&mut good_resp).await.unwrap();
+        assert!(good_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(good_resp.contains("Content-Security-Policy: default-src 'none'"));
+        assert!(good_resp.contains("X-Content-Type-Options: nosniff"));
+
+        let code = server.await.unwrap().expect("matching callback should succeed");
+        assert_eq!(code, "good_code_42");
+
+        // Case 2: matching state with HTML/XSS in error_description is escaped
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            splits_win_lib::cloud_sync::wait_for_loopback_code(
+                &listener2,
+                "expected_state_2",
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        });
+
+        let mut err_client = tokio::net::TcpStream::connect(addr2).await.unwrap();
+        err_client
+            .write_all(
+                b"GET /oauth2/callback?state=expected_state_2&error=access_denied&error_description=%3Cscript%3Ealert(1)%3C/script%3E HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut err_resp = String::new();
+        err_client.read_to_string(&mut err_resp).await.unwrap();
+        assert!(err_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(err_resp.contains("Content-Security-Policy: default-src 'none'"));
+        assert!(err_resp.contains("X-Content-Type-Options: nosniff"));
+        assert!(!err_resp.contains("<script>"));
+        assert!(err_resp.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+        let err = server2.await.unwrap().unwrap_err();
+        assert!(err.contains("Google OAuth error:"));
+    });
+}
+
+#[test]
+fn mobile_oauth_redirect_ignores_spoofed_state_without_cancelling_waiter() {
+    use splits_win_lib::cloud_sync::{
+        clear_pending_mobile_oauth_for_test, handle_mobile_oauth_redirect,
+        register_pending_mobile_oauth_for_test,
+    };
+
+    clear_pending_mobile_oauth_for_test();
+    let mut rx = register_pending_mobile_oauth_for_test("valid_mobile_state");
+
+    let handled_bad = handle_mobile_oauth_redirect(
+        "com.googleusercontent.apps.test:/oauth2redirect?state=spoofed&code=bad_code",
+    );
+    assert!(!handled_bad);
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+
+    let handled_good = handle_mobile_oauth_redirect(
+        "com.googleusercontent.apps.test:/oauth2redirect?state=valid_mobile_state&code=good_mobile_code",
+    );
+    assert!(handled_good);
+    assert_eq!(rx.try_recv().unwrap().unwrap(), "good_mobile_code");
+    clear_pending_mobile_oauth_for_test();
+}
+
+#[test]
+fn shared_store_rejects_path_traversal_and_unsafe_custom_dirs() {
+    use splits_win_lib::storage::validate_custom_shared_dir;
+
+    let root = make_temp_dir("shared_store_path_traversal");
+    let store = SharedStore::new(Some(root.clone())).unwrap();
+
+    for bad_rel in ["../escape.txt", "sub/../../escape.txt", "/etc/passwd"] {
+        assert!(matches!(
+            store.read_text(bad_rel),
+            Err(StorageError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.write_text_atomic(bad_rel, "nope"),
+            Err(StorageError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.read_json::<serde_json::Value>(bad_rel),
+            Err(StorageError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.write_json_atomic(bad_rel, &serde_json::json!({"ok": false})),
+            Err(StorageError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.write_cloud_synced_bytes(bad_rel, b"nope"),
+            Err(StorageError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.read_bytes_with_mtime(bad_rel),
+            Err(StorageError::InvalidInput(_))
+        ));
+    }
+
+    assert!(validate_custom_shared_dir("/").is_err());
+    if let Some(home) = std::env::var_os("HOME") {
+        let home_str = home.to_string_lossy().to_string();
+        if !home_str.is_empty() {
+            assert!(validate_custom_shared_dir(&home_str).is_err());
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn validates_iso_dates_and_gemini_model_ids_at_persistence_and_network_boundaries() {
+    use splits_win_lib::garmin::GarminClient;
+
+    for bad_date in ["2026-12-01/../other", "2026-12-1", "2026-99-99"] {
+        assert!(validate_iso_date(bad_date).is_err());
+    }
+    assert_eq!(validate_iso_date("2026-12-08").unwrap(), "2026-12-08");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let client = GarminClient::new(None);
+    for bad_date in ["2026-12-01/../other", "2026-12-1", "2026-99-99"] {
+        let res = rt.block_on(client.fetch_hrv_night(bad_date));
+        assert!(res.is_err());
+    }
+
+    for bad_model in [
+        "../models/foo",
+        "gemini?key=leak",
+        "gemini/v2",
+        "bad model",
+    ] {
+        assert!(validate_gemini_model_id(bad_model).is_err());
+    }
+    assert_eq!(
+        validate_gemini_model_id("gemini-2.5-flash").unwrap(),
+        "gemini-2.5-flash"
+    );
+
+    let db_dir = make_temp_dir("model_validation_db");
+    let db = Database::open(&db_dir.join("splits.sqlite")).unwrap();
+    for bad_model in [
+        "../models/foo",
+        "gemini?key=leak",
+        "gemini/v2",
+        "bad model",
+    ] {
+        assert!(matches!(
+            db.save_global_model_settings(bad_model, ThinkingLevel::Low),
+            Err(StorageError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            db.save_coach_model_override(Some(bad_model), None),
+            Err(StorageError::InvalidInput(_))
+        ));
+    }
+
+    let _ = std::fs::remove_dir_all(&db_dir);
+}
+
+#[test]
+fn clean_slate_files_requires_store_marker_or_known_file() {
+    let dir = make_temp_dir("clean_slate_marker_guard");
+    let unrelated = dir.join("notes.txt");
+    std::fs::write(&unrelated, "do not delete me").unwrap();
+
+    let unmarked = SharedStore::open_without_marker_for_test(dir.clone());
+    assert!(matches!(
+        unmarked.clean_slate_files(),
+        Err(StorageError::InvalidInput(_))
+    ));
+    assert!(unrelated.exists());
+
+    std::fs::write(dir.join("plan.json"), "{}").unwrap();
+    unmarked.clean_slate_files().unwrap();
+    assert!(!dir.join("plan.json").exists());
+    assert!(dir.join(".1hz-store").exists());
+    assert!(!unrelated.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 

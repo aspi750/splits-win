@@ -140,15 +140,27 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  companion object {
+    private const val RELEASE_OAUTH_SCHEME =
+      "com.googleusercontent.apps.973226741772-5he1o4j3fbmanaqe2p1bkfl9qhcrocl0"
+    private const val DEBUG_OAUTH_SCHEME =
+      "com.googleusercontent.apps.973226741772-je4f4t8eq7ietfc2m8dtq1e8spj76nub"
+  }
+
   private fun forwardOAuthIntentIfPresent(intent: Intent?, source: String) {
     val data = intent?.data ?: return
     val scheme = data.scheme ?: ""
     val path = data.path ?: ""
-    if (!scheme.startsWith("com.googleusercontent.apps.") && path != "/oauth2redirect") {
+    val allowedSchemes = if (BuildConfig.DEBUG) {
+      setOf(RELEASE_OAUTH_SCHEME, DEBUG_OAUTH_SCHEME)
+    } else {
+      setOf(RELEASE_OAUTH_SCHEME)
+    }
+    if (scheme !in allowedSchemes || path != "/oauth2redirect") {
       return
     }
     val rawUrl = data.toString()
-    val redacted = rawUrl.replace(Regex("([?&]code=)[^&]*"), "$1<redacted>")
+    val redacted = rawUrl.replace(Regex("([?&](?:code|state)=)[^&]*"), "$1<redacted>")
     Log.i("SplitsOAuth", "$source received OAuth redirect: $redacted")
     try {
       val delivered = nativeHandleOAuthRedirect(rawUrl)

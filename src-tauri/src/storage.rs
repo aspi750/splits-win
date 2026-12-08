@@ -5,7 +5,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use thiserror::Error;
 
@@ -71,6 +71,116 @@ pub fn set_app_data_dir_override(path: PathBuf) {
     let _ = APP_DATA_DIR_OVERRIDE.set(path);
 }
 
+pub const STORE_MARKER_FILENAME: &str = ".1hz-store";
+
+pub fn validate_custom_shared_dir(raw: &str) -> Result<PathBuf, StorageError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(StorageError::InvalidInput(
+            "Custom shared directory path cannot be empty.".to_string(),
+        ));
+    }
+    let pb = PathBuf::from(trimmed);
+    if pb
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(StorageError::InvalidInput(
+            "Custom shared directory path cannot contain '..'.".to_string(),
+        ));
+    }
+    if pb.parent().is_none() {
+        return Err(StorageError::InvalidInput(
+            "Custom shared directory cannot be a filesystem root.".to_string(),
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&pb) {
+        if meta.file_type().is_symlink() {
+            return Err(StorageError::InvalidInput(
+                "Custom shared directory cannot be a symlink.".to_string(),
+            ));
+        }
+    }
+
+    let canon_candidate = fs::canonicalize(&pb).ok();
+    if let Some(home) = dirs::home_dir() {
+        let canon_home = fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+        if pb == home || canon_candidate.as_ref() == Some(&canon_home) {
+            return Err(StorageError::InvalidInput(
+                "Custom shared directory cannot be the user home root.".to_string(),
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let blocked = [
+            "/",
+            "/System",
+            "/Library",
+            "/Applications",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/etc",
+            "/var",
+            "/private",
+            "/private/etc",
+            "/private/var",
+            "/tmp",
+            "/Users",
+            "/Volumes",
+            "/dev",
+            "/proc",
+            "/sys",
+            "/opt",
+            "/root",
+        ];
+        let norm_str = pb.to_string_lossy().trim_end_matches('/').to_string();
+        let norm_cmp = if norm_str.is_empty() { "/" } else { norm_str.as_str() };
+        for sys_dir in blocked {
+            if norm_cmp == sys_dir {
+                return Err(StorageError::InvalidInput(format!(
+                    "Custom shared directory cannot be system directory '{sys_dir}'."
+                )));
+            }
+            if let (Some(ref c), Ok(cs)) = (&canon_candidate, fs::canonicalize(sys_dir)) {
+                if c == &cs {
+                    return Err(StorageError::InvalidInput(format!(
+                        "Custom shared directory cannot be system directory '{sys_dir}'."
+                    )));
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let norm = trimmed.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+        let blocked_win = [
+            "c:\\windows",
+            "c:\\program files",
+            "c:\\program files (x86)",
+            "c:\\programdata",
+            "c:\\users",
+        ];
+        if norm.len() == 2 && norm.ends_with(':') {
+            return Err(StorageError::InvalidInput(
+                "Custom shared directory cannot be a drive root.".to_string(),
+            ));
+        }
+        for sys_dir in blocked_win {
+            if norm == sys_dir {
+                return Err(StorageError::InvalidInput(format!(
+                    "Custom shared directory cannot be system directory '{sys_dir}'."
+                )));
+            }
+        }
+    }
+
+    Ok(pb)
+}
+
 pub struct SharedStore {
     root_dir: PathBuf,
 }
@@ -92,7 +202,92 @@ impl SharedStore {
     pub fn new(override_root: Option<PathBuf>) -> Result<Self, StorageError> {
         let root_dir = override_root.unwrap_or_else(Self::default_coach_dir);
         Self::ensure_subdirectories(&root_dir)?;
+        let marker = root_dir.join(STORE_MARKER_FILENAME);
+        if !marker.exists() {
+            fs::write(&marker, b"1hz-store-v1\n")?;
+        }
         Ok(Self { root_dir })
+    }
+
+    pub fn open_without_marker_for_test(root_dir: PathBuf) -> Self {
+        Self { root_dir }
+    }
+
+    fn resolve_safe_path(&self, rel: &str) -> Result<PathBuf, StorageError> {
+        let trimmed = rel.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(StorageError::InvalidInput(
+                "Store path cannot be empty.".to_string(),
+            ));
+        }
+        if trimmed.starts_with(['/', '\\']) {
+            return Err(StorageError::InvalidInput(format!(
+                "Absolute store path '{rel}' is not permitted."
+            )));
+        }
+        let rel_path = Path::new(trimmed);
+        let mut normal_components = Vec::new();
+        for comp in rel_path.components() {
+            match comp {
+                Component::Normal(c) => normal_components.push(c),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(StorageError::InvalidInput(format!(
+                        "Path traversal or rooted component not permitted in store path '{rel}'."
+                    )));
+                }
+            }
+        }
+        if normal_components.is_empty() {
+            return Err(StorageError::InvalidInput(
+                "Store path must reference a file inside the store.".to_string(),
+            ));
+        }
+
+        let canon_root = fs::canonicalize(&self.root_dir)?;
+        let mut cursor = self.root_dir.clone();
+        for comp in &normal_components {
+            cursor.push(comp);
+            if let Ok(meta) = fs::symlink_metadata(&cursor) {
+                if meta.file_type().is_symlink() {
+                    return Err(StorageError::InvalidInput(format!(
+                        "Symlink path '{rel}' is not permitted inside store."
+                    )));
+                }
+            }
+        }
+
+        if cursor.exists() {
+            let canon_target = fs::canonicalize(&cursor)?;
+            if !canon_target.starts_with(&canon_root) {
+                return Err(StorageError::InvalidInput(format!(
+                    "Resolved store path escapes store root: '{rel}'."
+                )));
+            }
+        } else {
+            let mut ancestor = cursor.parent();
+            let mut verified = false;
+            while let Some(anc) = ancestor {
+                if anc.exists() {
+                    let canon_anc = fs::canonicalize(anc)?;
+                    if !canon_anc.starts_with(&canon_root) {
+                        return Err(StorageError::InvalidInput(format!(
+                            "Store path parent escapes store root: '{rel}'."
+                        )));
+                    }
+                    verified = true;
+                    break;
+                }
+                ancestor = anc.parent();
+            }
+            if !verified {
+                return Err(StorageError::InvalidInput(format!(
+                    "Could not verify store root containment for '{rel}'."
+                )));
+            }
+        }
+
+        Ok(cursor)
     }
 
     pub fn root(&self) -> &Path {
@@ -108,7 +303,7 @@ impl SharedStore {
     }
 
     pub fn read_text(&self, filename: &str) -> Result<Option<String>, StorageError> {
-        let path = self.root_dir.join(filename);
+        let path = self.resolve_safe_path(filename)?;
         if !path.exists() {
             return Ok(None);
         }
@@ -116,13 +311,13 @@ impl SharedStore {
     }
 
     pub fn write_text_atomic(&self, filename: &str, content: &str) -> Result<(), StorageError> {
-        let target = self.root_dir.join(filename);
+        let target = self.resolve_safe_path(filename)?;
         self.backup_if_exists(&target)?;
         Self::atomic_write_bytes(&target, content.as_bytes())
     }
 
     pub fn read_json<T: DeserializeOwned>(&self, filename: &str) -> Result<Option<T>, StorageError> {
-        let path = self.root_dir.join(filename);
+        let path = self.resolve_safe_path(filename)?;
         if !path.exists() {
             return Ok(None);
         }
@@ -131,7 +326,7 @@ impl SharedStore {
     }
 
     pub fn write_json_atomic<T: Serialize>(&self, filename: &str, value: &T) -> Result<(), StorageError> {
-        let target = self.root_dir.join(filename);
+        let target = self.resolve_safe_path(filename)?;
         self.backup_if_exists(&target)?;
         let data = serde_json::to_vec_pretty(value)?;
         Self::atomic_write_bytes(&target, &data)
@@ -754,6 +949,17 @@ impl SharedStore {
     }
 
     pub fn clean_slate_files(&self) -> Result<(), StorageError> {
+        let has_marker = self.root_dir.join(STORE_MARKER_FILENAME).exists();
+        let has_known_file = ["athlete_config.json", "readiness_state.json", "plan.json"]
+            .iter()
+            .any(|f| self.root_dir.join(f).exists());
+        if !has_marker && !has_known_file {
+            return Err(StorageError::InvalidInput(
+                "Refusing to wipe directory: missing .1hz-store marker and known 1Hz store files."
+                    .to_string(),
+            ));
+        }
+
         for rel in [
             "athlete_config.json",
             "COACH_PROFILE.md",
@@ -819,6 +1025,10 @@ impl SharedStore {
             }
         }
         Self::ensure_subdirectories(&self.root_dir)?;
+        let marker = self.root_dir.join(STORE_MARKER_FILENAME);
+        if !marker.exists() {
+            let _ = fs::write(&marker, b"1hz-store-v1\n");
+        }
         Ok(())
     }
 
@@ -859,7 +1069,7 @@ impl SharedStore {
     }
 
     pub fn write_cloud_synced_bytes(&self, filename: &str, data: &[u8]) -> Result<(), StorageError> {
-        let target = self.root_dir.join(filename);
+        let target = self.resolve_safe_path(filename)?;
         self.copy_to_backups_if_exists(&target)?;
         Self::atomic_write_bytes(&target, data)
     }
@@ -868,7 +1078,7 @@ impl SharedStore {
         &self,
         filename: &str,
     ) -> Result<Option<(Vec<u8>, chrono::DateTime<chrono::Utc>)>, StorageError> {
-        let path = self.root_dir.join(filename);
+        let path = self.resolve_safe_path(filename)?;
         if !path.exists() {
             return Ok(None);
         }
@@ -970,16 +1180,35 @@ impl CredentialStore {
     fn write_file_unlocked(path: &Path, creds: &CredentialsFile) -> Result<(), StorageError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
         }
         let data = serde_json::to_vec_pretty(creds)?;
         let tmp_path = path.with_file_name(format!(
-            "{}.tmp",
+            ".{}.tmp.{}",
             path.file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or("credentials.json")
+                .unwrap_or("credentials.json"),
+            uuid::Uuid::new_v4()
         ));
         {
-            let mut file = fs::File::create(&tmp_path)?;
+            #[cfg(unix)]
+            let mut file = {
+                use std::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp_path)?
+            };
+            #[cfg(not(unix))]
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
             file.write_all(&data)?;
             file.sync_all()?;
         }
@@ -987,7 +1216,10 @@ impl CredentialStore {
             if path.exists() {
                 let _ = fs::remove_file(path);
             }
-            fs::rename(&tmp_path, path)?;
+            if let Err(err) = fs::rename(&tmp_path, path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
         }
 
         #[cfg(target_os = "windows")]
@@ -997,14 +1229,37 @@ impl CredentialStore {
             if let Ok(user) = std::env::var("USERNAME") {
                 let trimmed = user.trim();
                 if !trimmed.is_empty() {
-                    let grant = format!("{trimmed}:(R,W)");
-                    let _ = std::process::Command::new("icacls")
+                    let principal = match std::env::var("USERDOMAIN") {
+                        Ok(domain) if !domain.trim().is_empty() => {
+                            format!("{}\\{}", domain.trim(), trimmed)
+                        }
+                        _ => trimmed.to_string(),
+                    };
+                    let grant = format!("{principal}:(R,W)");
+                    let sys_root = std::env::var("SystemRoot")
+                        .unwrap_or_else(|_| r"C:\Windows".to_string());
+                    let icacls_exe = PathBuf::from(sys_root).join("System32").join("icacls.exe");
+                    match std::process::Command::new(icacls_exe)
                         .arg(path)
                         .arg("/inheritance:r")
                         .arg("/grant:r")
                         .arg(&grant)
                         .creation_flags(CREATE_NO_WINDOW)
-                        .output();
+                        .output()
+                    {
+                        Ok(out) if !out.status.success() => {
+                            eprintln!(
+                                "[credentials] warning: icacls failed to restrict credentials.json ACL (status: {})",
+                                out.status
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[credentials] warning: failed to invoke icacls for credentials.json: {err}"
+                            );
+                        }
+                        Ok(_) => {}
+                    }
                 }
             }
         }
@@ -2044,11 +2299,11 @@ impl Database {
     ) -> Result<ModelSettings, StorageError> {
         let trimmed = model_id.trim();
         let resolved_id = if trimmed.is_empty() {
-            DEFAULT_GEMINI_MODEL_ID
+            DEFAULT_GEMINI_MODEL_ID.to_string()
         } else {
-            trimmed
+            validate_gemini_model_id(trimmed).map_err(StorageError::InvalidInput)?
         };
-        self.set_setting("global_model_id", Some(resolved_id))?;
+        self.set_setting("global_model_id", Some(&resolved_id))?;
         self.set_setting("global_thinking_level", Some(thinking_level.as_str()))?;
         self.load_model_settings()
     }
@@ -2058,8 +2313,11 @@ impl Database {
         model_id: Option<&str>,
         thinking_level: Option<ThinkingLevel>,
     ) -> Result<ModelSettings, StorageError> {
-        let cleaned_id = model_id.map(str::trim).filter(|s| !s.is_empty());
-        self.set_setting("coach_model_override_id", cleaned_id)?;
+        let cleaned_id = match model_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(validate_gemini_model_id(raw).map_err(StorageError::InvalidInput)?),
+            None => None,
+        };
+        self.set_setting("coach_model_override_id", cleaned_id.as_deref())?;
         self.set_setting(
             "coach_thinking_override",
             thinking_level.map(|t| t.as_str()),

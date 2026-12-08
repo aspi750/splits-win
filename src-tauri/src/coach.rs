@@ -341,13 +341,34 @@ pub fn consolidate_proposals(proposals: Vec<CoachUpdateProposal>) -> Vec<CoachUp
     order.into_iter().filter_map(|k| grouped.remove(&k)).collect()
 }
 
+pub fn sanitize_gemini_error_body(status: u16, body: &str) -> String {
+    let trimmed = body.trim();
+    if let Some(detail) = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| {
+            v["error"]["message"]
+                .as_str()
+                .map(str::trim)
+                .map(str::to_string)
+        })
+        .filter(|s| !s.is_empty())
+    {
+        let collapsed: String = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+        return collapsed.chars().take(256).collect();
+    }
+    if trimmed.starts_with('<') {
+        return format!("Gemini service temporarily unavailable (HTTP {status})");
+    }
+    if trimmed.is_empty() {
+        return format!("HTTP {status}");
+    }
+    let collapsed: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(256).collect()
+}
+
 pub fn build_gemini_verify_url(api_key: &str, model_id: &str) -> String {
     let _trimmed = api_key.trim();
-    let model = if model_id.trim().is_empty() {
-        GEMINI_MODEL_ID
-    } else {
-        model_id.trim()
-    };
+    let model = validate_gemini_model_id(model_id).unwrap_or_else(|_| GEMINI_MODEL_ID.to_string());
     format!("https://generativelanguage.googleapis.com/v1beta/models/{model}")
 }
 
@@ -371,11 +392,16 @@ pub fn classify_gemini_verify_status(status: u16, body: &str) -> Result<String, 
         return Ok(format!("Connected ({label} verified · HTTP {status})"));
     }
 
-    let detail = serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|v| v["error"]["message"].as_str().map(str::trim).map(str::to_string))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_default();
+    let detail = if body.trim().is_empty() {
+        String::new()
+    } else {
+        let sanitized = sanitize_gemini_error_body(status, body);
+        if sanitized == format!("HTTP {status}") {
+            String::new()
+        } else {
+            sanitized
+        }
+    };
 
     if status == 400 || status == 403 {
         return Err(if detail.is_empty() {
@@ -903,60 +929,74 @@ pub async fn run_gemini_coach_turn(
     audio_attachment: Option<&InlineAudioAttachment>,
 ) -> Result<CoachTurnResult, String> {
     let resolved = resolve_model(ModelScope::Coach, model_settings);
+    let safe_model_id = validate_gemini_model_id(&resolved.model_id)?;
     let client = Client::new();
     let endpoint = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse",
-        resolved.model_id
+        "https://generativelanguage.googleapis.com/v1beta/models/{safe_model_id}:streamGenerateContent?alt=sse"
     );
 
-    let canon_root = std::fs::canonicalize(store.root()).ok();
+    let attachments_dir = store.root().join("attachments");
     let mut intake_parts: Vec<Value> = Vec::new();
-    for f in intake_files {
-        let rel = f.relative_path.trim().trim_start_matches(['/', '\\']);
-        if rel.is_empty() || rel.contains("..") {
-            continue;
-        }
-        let full_path = store.root().join(rel);
-        if !full_path.exists() {
-            continue;
-        }
-        if let Some(ref root) = canon_root {
+    if let Ok(canon_attachments) = std::fs::canonicalize(&attachments_dir) {
+        for f in intake_files {
+            let rel = f.relative_path.trim().trim_start_matches(['/', '\\']);
+            if rel.is_empty() || rel.contains("..") || rel.contains('\0') {
+                continue;
+            }
+            let rel_path = std::path::Path::new(rel);
+            if rel_path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            }) {
+                continue;
+            }
+            let full_path = store.root().join(rel_path);
+            let Ok(meta) = std::fs::symlink_metadata(&full_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
             let Ok(canon_file) = std::fs::canonicalize(&full_path) else {
                 continue;
             };
-            if !canon_file.starts_with(root) {
+            if !canon_file.starts_with(&canon_attachments) {
                 continue;
             }
-        }
-        let lower_name = f.file_name.to_lowercase();
-        if lower_name.ends_with(".pdf") || f.mime_type == "application/pdf" {
-            if let Ok(bytes) = std::fs::read(&full_path) {
-                if bytes.len() <= 15 * 1024 * 1024 {
-                    intake_parts.push(json!({
-                        "inlineData": {
-                            "mimeType": "application/pdf",
-                            "data": base64_encode(&bytes)
-                        }
-                    }));
-                } else {
-                    intake_parts.push(json!({
-                        "text": format!("Note: Uploaded PDF '{}' exceeds 15 MB inline limit.", f.file_name)
-                    }));
+            let lower_name = f.file_name.to_lowercase();
+            if lower_name.ends_with(".pdf") || f.mime_type == "application/pdf" {
+                if let Ok(bytes) = std::fs::read(&canon_file) {
+                    if bytes.len() <= 15 * 1024 * 1024 {
+                        intake_parts.push(json!({
+                            "inlineData": {
+                                "mimeType": "application/pdf",
+                                "data": base64_encode(&bytes)
+                            }
+                        }));
+                    } else {
+                        intake_parts.push(json!({
+                            "text": format!("Note: Uploaded PDF '{}' exceeds 15 MB inline limit.", f.file_name)
+                        }));
+                    }
                 }
+            } else if lower_name.ends_with(".fit") {
+                let summary = match crate::garmin::summarize_fit_file_for_intake(&canon_file) {
+                    Ok(s) => s,
+                    Err(e) => format!("Failed to parse {}: {e}", f.file_name),
+                };
+                intake_parts.push(json!({
+                    "text": format!("=== Uploaded Garmin FIT Intake ({}) ===\n{summary}", f.file_name)
+                }));
+            } else if let Ok(raw) = std::fs::read_to_string(&canon_file) {
+                let snippet: String = raw.chars().take(16_000).collect();
+                intake_parts.push(json!({
+                    "text": format!("=== Uploaded Intake Notes ({}) ===\n{snippet}", f.file_name)
+                }));
             }
-        } else if lower_name.ends_with(".fit") {
-            let summary = match crate::garmin::summarize_fit_file_for_intake(&full_path) {
-                Ok(s) => s,
-                Err(e) => format!("Failed to parse {}: {e}", f.file_name),
-            };
-            intake_parts.push(json!({
-                "text": format!("=== Uploaded Garmin FIT Intake ({}) ===\n{summary}", f.file_name)
-            }));
-        } else if let Ok(raw) = std::fs::read_to_string(&full_path) {
-            let snippet: String = raw.chars().take(16_000).collect();
-            intake_parts.push(json!({
-                "text": format!("=== Uploaded Intake Notes ({}) ===\n{snippet}", f.file_name)
-            }));
         }
     }
 
@@ -4745,9 +4785,9 @@ pub async fn generate_daily_briefing_with_weights(
     );
 
     let system_instruction = sys_parts.join("\n\n");
+    let safe_model_id = validate_gemini_model_id(&resolved.model_id)?;
     let endpoint = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
-        resolved.model_id
+        "https://generativelanguage.googleapis.com/v1beta/models/{safe_model_id}:generateContent"
     );
     let body = json!({
         "systemInstruction": { "parts": [{ "text": system_instruction }] },
@@ -4787,7 +4827,10 @@ pub async fn generate_daily_briefing_with_weights(
             return Err("Gemini rate limit reached (HTTP 429). Please wait a moment before trying again.".to_string());
         }
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("Gemini API error ({code}): {text}"));
+        return Err(format!(
+            "Gemini API error ({code}): {}",
+            sanitize_gemini_error_body(code.as_u16(), &text)
+        ));
     }
 
     let envelope: Value = resp
@@ -5416,9 +5459,9 @@ pub async fn generate_health_take(
             .to_string(),
     );
 
+    let safe_model_id = validate_gemini_model_id(&resolved.model_id)?;
     let endpoint = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
-        resolved.model_id
+        "https://generativelanguage.googleapis.com/v1beta/models/{safe_model_id}:generateContent"
     );
     let body = json!({
         "systemInstruction": { "parts": [{ "text": sys_parts.join("\n\n") }] },
@@ -5458,7 +5501,10 @@ pub async fn generate_health_take(
             return Err("Gemini rate limit reached (HTTP 429). Please wait a moment before trying again.".to_string());
         }
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("Gemini API error ({code}): {text}"));
+        return Err(format!(
+            "Gemini API error ({code}): {}",
+            sanitize_gemini_error_body(code.as_u16(), &text)
+        ));
     }
 
     let envelope: Value = resp
@@ -6064,9 +6110,9 @@ pub async fn generate_activity_take(
             .to_string(),
     );
 
+    let safe_model_id = validate_gemini_model_id(&resolved.model_id)?;
     let endpoint = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
-        resolved.model_id
+        "https://generativelanguage.googleapis.com/v1beta/models/{safe_model_id}:generateContent"
     );
     let body = json!({
         "systemInstruction": { "parts": [{ "text": sys_parts.join("\n\n") }] },
@@ -6106,7 +6152,10 @@ pub async fn generate_activity_take(
             return Err("Gemini rate limit reached (HTTP 429). Please wait a moment before trying again.".to_string());
         }
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("Gemini API error ({code}): {text}"));
+        return Err(format!(
+            "Gemini API error ({code}): {}",
+            sanitize_gemini_error_body(code.as_u16(), &text)
+        ));
     }
 
     let envelope: Value = resp

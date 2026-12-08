@@ -57,6 +57,7 @@ android {
             }
         }
         getByName("release") {
+            isDebuggable = false
             if (releaseStoreFilePath.isNotEmpty()) {
                 signingConfig = signingConfigs.getByName("release")
             }

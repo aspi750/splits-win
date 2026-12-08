@@ -71,6 +71,32 @@ pub struct ResolvedModel {
     pub is_override: bool,
 }
 
+pub fn validate_gemini_model_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed == "." || trimmed == ".." {
+        return Err("Invalid Gemini model ID.".to_string());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "Invalid Gemini model ID '{trimmed}': only [A-Za-z0-9._-] allowed."
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_iso_date(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 10 || NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").is_err() {
+        return Err(format!(
+            "Invalid date '{raw}' (expected YYYY-MM-DD)."
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 pub fn resolve_model(scope: ModelScope, settings: &ModelSettings) -> ResolvedModel {
     let global_id = {
         let trimmed = settings.global_model_id.trim();

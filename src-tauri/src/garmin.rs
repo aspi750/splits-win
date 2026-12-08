@@ -442,7 +442,8 @@ impl GarminClient {
         let archive_len = archive.len();
         for i in 0..archive_len {
             let file = archive.by_index(i).map_err(|e| GarminError::Zip(e.to_string()))?;
-            if file.name().to_lowercase().ends_with(".fit") || archive_len == 1 {
+            let entry_name = file.name().map_err(|e| GarminError::Zip(e.to_string()))?;
+            if entry_name.to_lowercase().ends_with(".fit") || archive_len == 1 {
                 if file.size() > MAX_FIT_UNCOMPRESSED_BYTES {
                     return Err(GarminError::Zip(format!(
                         "Activity FIT entry exceeds 50 MB uncompressed limit ({} bytes)",
@@ -751,10 +752,12 @@ impl GarminClient {
 
     /// Intraday 5-min overnight HRV readings for `date` (`GET /hrv-service/hrv/{date}`).
     pub async fn fetch_hrv_night(&self, date: &str) -> Result<NightHrvDetail, GarminError> {
+        let valid_date = crate::models::validate_iso_date(date)
+            .map_err(|e| GarminError::Http(400, e))?;
         let bytes = self
-            .get_bytes(&format!("/hrv-service/hrv/{date}"), &[], "application/json")
+            .get_bytes(&format!("/hrv-service/hrv/{valid_date}"), &[], "application/json")
             .await?;
-        Ok(parse_hrv_night_json(date, &bytes))
+        Ok(parse_hrv_night_json(&valid_date, &bytes))
     }
 
     /// Lightweight metadata-only fetch for a single activity (`/activity-service/activity/{activityId}`)
@@ -3140,6 +3143,8 @@ pub fn probe_fit_folder(folder_path: &std::path::Path) -> Result<FitBaselineProb
             p.extension()
                 .and_then(|s| s.to_str())
                 .map_or(false, |ext| ext.eq_ignore_ascii_case("fit"))
+                && std::fs::symlink_metadata(p)
+                    .map_or(false, |m| !m.file_type().is_symlink() && m.is_file())
         })
         .collect();
     fit_paths.sort();

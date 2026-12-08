@@ -205,8 +205,6 @@ function thinkingShortLabel(level: ThinkingLevel): string {
   }
 }
 
-const CHAT_HISTORY_STORAGE_KEY = "splits_chat_history";
-
 const GEMINI_MODEL_OPTIONS = [
   { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", short: "Hydrogen" },
   { id: "gemini-3.1-pro-preview", label: "Gemini 3.1 Pro", short: "3.1 Pro" },
@@ -900,18 +898,7 @@ export default function App() {
           return;
         }
       } catch {
-        // Fallback to localStorage below
-      }
-      try {
-        const raw = localStorage.getItem(CHAT_HISTORY_STORAGE_KEY);
-        if (active && raw) {
-          const parsed = JSON.parse(raw) as ChatMessage[];
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            setMessages(parsed);
-          }
-        }
-      } catch {
-        // Ignore malformed local chat cache
+        // Ignore unavailable chat history backend
       }
     })();
     return () => {
@@ -920,11 +907,6 @@ export default function App() {
   }, []);
 
   function persistChatHistory(nextMessages: ChatMessage[]) {
-    try {
-      localStorage.setItem(CHAT_HISTORY_STORAGE_KEY, JSON.stringify(nextMessages));
-    } catch {
-      // Ignore storage quota restrictions
-    }
     void invoke("save_chat_history", { messages: nextMessages }).catch(() => {
       // Best-effort SQLite persistence
     });
@@ -935,11 +917,6 @@ export default function App() {
     setLastTurnPromptTokens(0);
     setLastTurnCachedTokens(0);
     setThreadPromptTokens(0);
-    try {
-      localStorage.removeItem(CHAT_HISTORY_STORAGE_KEY);
-    } catch {
-      // Ignore storage errors
-    }
     void invoke("clear_chat_history").catch(() => {
       // Ignore backend errors
     });

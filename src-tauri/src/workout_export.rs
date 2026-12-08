@@ -1464,7 +1464,7 @@ fn resolved_timezone_id(config: Option<&AthleteConfig>) -> Option<String> {
     let id = config
         .map(|c| c.specs.timezone_identifier.trim())
         .filter(|s| !s.is_empty())
-        .unwrap_or("Europe/Madrid");
+        .unwrap_or("UTC");
     Some(id.to_string())
 }
 

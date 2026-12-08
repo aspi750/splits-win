@@ -357,6 +357,7 @@ pub async fn sign_in_desktop_at(
     open_auth_browser(auth_url.as_str())?;
 
     let code = wait_for_loopback_code(&listener, &expected_state, std::time::Duration::from_secs(180)).await?;
+    drop(listener);
 
     let client = reqwest::Client::new();
     let mut form_params: Vec<(&str, &str)> = vec![
@@ -446,6 +447,10 @@ pub fn parse_oauth_redirect_url(redirect_url: &str, expected_state: &str) -> Res
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
 
+    if params.get("state").map(String::as_str) != Some(expected_state) {
+        return Err("OAuth state mismatch in callback.".to_string());
+    }
+
     if let Some(err) = params.get("error").filter(|s| !s.is_empty()) {
         let desc = params
             .get("error_description")
@@ -455,15 +460,37 @@ pub fn parse_oauth_redirect_url(redirect_url: &str, expected_state: &str) -> Res
         return Err(format!("Google OAuth error: {desc}"));
     }
 
-    if params.get("state").map(String::as_str) != Some(expected_state) {
-        return Err("OAuth state mismatch in callback.".to_string());
-    }
-
     params
         .get("code")
         .filter(|s| !s.is_empty())
         .cloned()
         .ok_or_else(|| "OAuth callback did not include an authorization code.".to_string())
+}
+
+fn redact_query_param_fallback(raw: &str, key: &str) -> String {
+    let needle = format!("{key}=");
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(pos) = rest.find(&needle) {
+        let valid_boundary = pos == 0
+            || matches!(rest.as_bytes()[pos - 1], b'?' | b'&');
+        let prefix_end = pos + needle.len();
+        out.push_str(&rest[..prefix_end]);
+        let after = &rest[prefix_end..];
+        if valid_boundary {
+            out.push_str("<redacted>");
+            if let Some(amp) = after.find('&') {
+                rest = &after[amp..];
+            } else {
+                rest = "";
+                break;
+            }
+        } else {
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 pub fn redact_oauth_url_for_log(url_str: &str) -> String {
@@ -472,7 +499,7 @@ pub fn redact_oauth_url_for_log(url_str: &str) -> String {
         let pairs: Vec<(String, String)> = parsed
             .query_pairs()
             .map(|(k, v)| {
-                if k == "code" {
+                if k == "code" || k == "state" {
                     (k.into_owned(), "<redacted>".to_string())
                 } else {
                     (k.into_owned(), v.into_owned())
@@ -484,13 +511,8 @@ pub fn redact_oauth_url_for_log(url_str: &str) -> String {
         }
         return parsed.to_string();
     }
-    if let Some(pos) = trimmed.find("code=") {
-        let prefix = &trimmed[..pos + 5];
-        let rest = &trimmed[pos + 5..];
-        let suffix = rest.find('&').map(|idx| &rest[idx..]).unwrap_or("");
-        return format!("{prefix}<redacted>{suffix}");
-    }
-    trimmed.to_string()
+    let step1 = redact_query_param_fallback(trimmed, "code");
+    redact_query_param_fallback(&step1, "state")
 }
 
 pub fn handle_mobile_oauth_redirect(url_str: &str) -> bool {
@@ -506,12 +528,27 @@ pub fn handle_mobile_oauth_redirect(url_str: &str) -> bool {
     let redacted = redact_oauth_url_for_log(url_str);
     eprintln!("[SplitsOAuth] handle_mobile_oauth_redirect received: {redacted}");
 
-    let pending = pending_mobile_oauth_cell()
-        .lock()
-        .ok()
-        .and_then(|mut g| g.take());
-    let Some(waiter) = pending else {
-        eprintln!("[SplitsOAuth] handle_mobile_oauth_redirect: no pending waiter (already delivered or idle)");
+    let callback_state = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .map(|(_, v)| v.into_owned());
+
+    let waiter = {
+        let Ok(mut guard) = pending_mobile_oauth_cell().lock() else {
+            return false;
+        };
+        let Some(existing) = guard.as_ref() else {
+            eprintln!("[SplitsOAuth] handle_mobile_oauth_redirect: no pending waiter (already delivered or idle)");
+            return false;
+        };
+        if callback_state.as_deref() != Some(existing.expected_state.as_str()) {
+            eprintln!("[SplitsOAuth] handle_mobile_oauth_redirect: ignoring callback with mismatched state: {redacted}");
+            return false;
+        }
+        guard.take()
+    };
+
+    let Some(waiter) = waiter else {
         return false;
     };
 
@@ -522,6 +559,25 @@ pub fn handle_mobile_oauth_redirect(url_str: &str) -> bool {
     }
     let _ = waiter.sender.send(result);
     true
+}
+
+pub fn register_pending_mobile_oauth_for_test(
+    expected_state: &str,
+) -> tokio::sync::oneshot::Receiver<Result<String, String>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if let Ok(mut guard) = pending_mobile_oauth_cell().lock() {
+        *guard = Some(PendingMobileOAuth {
+            expected_state: expected_state.to_string(),
+            sender: tx,
+        });
+    }
+    rx
+}
+
+pub fn clear_pending_mobile_oauth_for_test() {
+    if let Ok(mut guard) = pending_mobile_oauth_cell().lock() {
+        *guard = None;
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -645,7 +701,56 @@ pub async fn sign_in_mobile_at(
     Ok(())
 }
 
-async fn wait_for_loopback_code(
+fn html_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn sanitize_upstream_error_body(status: reqwest::StatusCode, bytes: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(bytes);
+    let trimmed = raw.trim();
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        if let Some(msg) = val
+            .get("error")
+            .and_then(|e| e.get("message").or(Some(e)))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let collapsed: String = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+            return collapsed.chars().take(256).collect();
+        }
+        if let Some(desc) = val
+            .get("error_description")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let collapsed: String = desc.split_whitespace().collect::<Vec<_>>().join(" ");
+            return collapsed.chars().take(256).collect();
+        }
+    }
+    if trimmed.starts_with('<') {
+        return format!("Upstream service unavailable (HTTP {})", status.as_u16());
+    }
+    if trimmed.is_empty() {
+        return format!("HTTP {}", status.as_u16());
+    }
+    let collapsed: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(256).collect()
+}
+
+pub async fn wait_for_loopback_code(
     listener: &TcpListener,
     expected_state: &str,
     timeout: std::time::Duration,
@@ -691,19 +796,6 @@ async fn wait_for_loopback_code(
                 .map(|(k, v)| (k.into_owned(), v.into_owned()))
                 .collect();
 
-            if let Some(err) = params.get("error").filter(|s| !s.is_empty()) {
-                let desc = params
-                    .get("error_description")
-                    .filter(|s| !s.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| err.clone());
-                let html = format!(
-                    "<!doctype html><html><body><h2>Google Drive connection cancelled</h2><p>{desc}</p></body></html>"
-                );
-                write_http_response(&mut socket, "200 OK", &html).await;
-                return Err(format!("Google OAuth error: {desc}"));
-            }
-
             if params.get("state").map(String::as_str) != Some(expected_state) {
                 write_http_response(
                     &mut socket,
@@ -711,7 +803,22 @@ async fn wait_for_loopback_code(
                     "<!doctype html><html><body><h2>Security check failed</h2><p>OAuth state mismatch.</p></body></html>",
                 )
                 .await;
-                return Err("OAuth state mismatch in callback.".to_string());
+                continue;
+            }
+
+            if let Some(err) = params.get("error").filter(|s| !s.is_empty()) {
+                let desc = params
+                    .get("error_description")
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| err.clone());
+                let safe_desc = html_escape(&desc);
+                let html = format!(
+                    "<!doctype html><html><body><h2>Google Drive connection cancelled</h2><p>{safe_desc}</p></body></html>"
+                );
+                write_http_response(&mut socket, "200 OK", &html).await;
+                let truncated: String = desc.chars().take(256).collect();
+                return Err(format!("Google OAuth error: {truncated}"));
             }
 
             let Some(code) = params.get("code").filter(|s| !s.is_empty()).cloned() else {
@@ -736,7 +843,7 @@ async fn wait_for_loopback_code(
 async fn write_http_response(socket: &mut tokio::net::TcpStream, status: &str, html: &str) {
     let body = html.as_bytes();
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nContent-Security-Policy: default-src 'none'\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = socket.write_all(header.as_bytes()).await;
@@ -823,8 +930,10 @@ async fn post_token_request(
                 return Err(format!("OAuth token exchange failed: {}", parts.join(": ")));
             }
         }
-        let text = String::from_utf8_lossy(&bytes);
-        return Err(format!("OAuth token exchange failed ({status}): {text}"));
+        return Err(format!(
+            "OAuth token exchange failed ({status}): {}",
+            sanitize_upstream_error_body(status, &bytes)
+        ));
     }
 
     serde_json::from_slice::<TokenResponse>(&bytes)
@@ -1377,7 +1486,7 @@ async fn list_app_data_files(
     if !status.is_success() {
         return Err(format!(
             "Google Drive list error ({status}): {}",
-            String::from_utf8_lossy(&bytes)
+            sanitize_upstream_error_body(status, &bytes)
         ));
     }
 
@@ -1424,7 +1533,7 @@ async fn download_remote_file(
     if !status.is_success() {
         return Err(format!(
             "Google Drive download error ({status}): {}",
-            String::from_utf8_lossy(&bytes)
+            sanitize_upstream_error_body(status, &bytes)
         ));
     }
     Ok(bytes.to_vec())
@@ -1477,7 +1586,7 @@ async fn create_remote_file(
     if !status.is_success() {
         return Err(format!(
             "Google Drive create error ({status}): {}",
-            String::from_utf8_lossy(&bytes)
+            sanitize_upstream_error_body(status, &bytes)
         ));
     }
     Ok(())
@@ -1511,7 +1620,7 @@ async fn update_remote_file(
     if !status.is_success() {
         return Err(format!(
             "Google Drive update error ({status}): {}",
-            String::from_utf8_lossy(&bytes)
+            sanitize_upstream_error_body(status, &bytes)
         ));
     }
     Ok(())

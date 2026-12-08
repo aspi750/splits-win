@@ -23,6 +23,10 @@
 -keepclasseswithmembernames,includedescriptorclasses class * {
     native <methods>;
 }
+
+-keepclassmembers class com.aspi.splits_coach.MainActivity$AndroidNotificationBridge {
+    @android.webkit.JavascriptInterface <methods>;
+}
 -keepclassmembers class com.aspi.splits_coach.MainActivity {
     native <methods>;
 }
