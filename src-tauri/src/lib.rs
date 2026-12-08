@@ -1918,6 +1918,7 @@ fn export_session_fit(
 
 #[tauri::command]
 fn save_intervals_api_key(key: String) -> Result<(), String> {
+    workout_export::clear_intervals_sport_settings_cache();
     let trimmed = key.trim();
     if trimmed.is_empty() {
         CredentialStore::delete_intervals_key().map_err(|e| e.to_string())
@@ -1935,6 +1936,7 @@ fn save_intervals_api_key(key: String) -> Result<(), String> {
 
 #[tauri::command]
 fn clear_intervals_api_key() -> Result<(), String> {
+    workout_export::clear_intervals_sport_settings_cache();
     CredentialStore::delete_intervals_key().map_err(|e| e.to_string())
 }
 
@@ -1967,6 +1969,7 @@ async fn push_session_to_intervals(
 ) -> Result<workout_export::IntervalsPushResult, String> {
     let api_key = CredentialStore::read_intervals_key()
         .ok_or_else(|| "Intervals.icu API key not configured. Add it in Settings.".to_string())?;
+    let sport_settings = workout_export::get_or_fetch_intervals_sport_settings(&api_key).await?;
     let event = {
         let store = state.load_store()?;
         let db = state.open_db()?;
@@ -1984,10 +1987,12 @@ async fn push_session_to_intervals(
             .iter()
             .find(|s| s.id == session_id)
             .ok_or_else(|| format!("Session '{session_id}' not found in plan.json."))?;
-        workout_export::build_intervals_workout_event_with_runner(
+        workout_export::build_intervals_workout_event_full(
             session,
             &config,
             user_profile.as_ref().map(|p| &p.runner_config),
+            &sport_settings,
+            plan.envelope.walk_hr_cap_bpm,
         )
     };
     workout_export::push_intervals_workouts(&[event], &api_key).await
@@ -1999,6 +2004,7 @@ async fn push_next_7d_to_intervals(
 ) -> Result<workout_export::IntervalsPushResult, String> {
     let api_key = CredentialStore::read_intervals_key()
         .ok_or_else(|| "Intervals.icu API key not configured. Add it in Settings.".to_string())?;
+    let sport_settings = workout_export::get_or_fetch_intervals_sport_settings(&api_key).await?;
     let events = {
         let store = state.load_store()?;
         let db = state.open_db()?;
@@ -2012,10 +2018,11 @@ async fn push_next_7d_to_intervals(
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "No active plan.json found.".to_string())?;
         let today = Local::now().date_naive();
-        workout_export::build_intervals_events_next_7_days_with_runner(
+        workout_export::build_intervals_events_next_7_days_full(
             &plan,
             &config,
             user_profile.as_ref().map(|p| &p.runner_config),
+            &sport_settings,
             today,
         )
     };

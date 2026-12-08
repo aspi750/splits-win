@@ -1266,9 +1266,16 @@ export interface WorkoutExportPayload {
   saved_path?: string | null;
 }
 
+export interface IntervalsSportSetting {
+  types: string[];
+  max_hr?: number | null;
+  lthr?: number | null;
+}
+
 export interface IntervalsAthleteInfo {
   id: string;
   name: string;
+  sport_settings?: IntervalsSportSetting[];
 }
 
 export interface IntervalsPushResult {

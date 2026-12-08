@@ -8846,22 +8846,66 @@ fn v0_3_2_intervals_icu_speed_series_pace_only_and_multiset_flattening() {
 }
 
 #[test]
-fn v0_3_2_intervals_icu_hr_governed_cross_training_and_sport_mapping() {
+fn v0_3_2_intervals_icu_hr_governed_cross_training_swim_and_sport_mapping() {
     use splits_win_lib::workout_export::*;
 
     let mut cfg = AthleteConfig::default();
+    cfg.specs.max_hr = Some(178);
     cfg.specs.vt1_ceiling_bpm = Some(148);
     cfg.medical.easy_hr_ceiling_bpm = Some(148);
-    cfg.availability.cross_training_profile = vec![CrossTrainingSlot {
-        modality: CrossTrainingModality::Swimming,
-        available_days: vec![3],
-        max_sessions_per_week: 1,
-        max_minutes_per_session: 45,
-        hr_offset_bpm: Some(-10),
-        impact_level: CrossTrainingImpactLevel::Zero,
-        equipment_notes: String::new(),
-    }];
+    cfg.availability.cross_training_profile = vec![
+        CrossTrainingSlot {
+            modality: CrossTrainingModality::Swimming,
+            available_days: vec![3],
+            max_sessions_per_week: 1,
+            max_minutes_per_session: 45,
+            hr_offset_bpm: Some(-10),
+            impact_level: CrossTrainingImpactLevel::Zero,
+            equipment_notes: String::new(),
+        },
+        CrossTrainingSlot {
+            modality: CrossTrainingModality::CyclingIndoor,
+            available_days: vec![2],
+            max_sessions_per_week: 2,
+            max_minutes_per_session: 45,
+            hr_offset_bpm: Some(-8),
+            impact_level: CrossTrainingImpactLevel::Zero,
+            equipment_notes: String::new(),
+        },
+    ];
 
+    let sport_settings_json = r#"
+    {
+      "id": "i12345",
+      "name": "ASPI",
+      "sportSettings": [
+        { "types": ["Run"], "max_hr": 178, "lthr": 163 },
+        { "types": ["Ride", "VirtualRide"], "max_hr": 170, "lthr": 155 }
+      ]
+    }
+    "#;
+    let athlete = parse_intervals_athlete_json(sport_settings_json).unwrap();
+    assert_eq!(athlete.name, "ASPI");
+    assert_eq!(athlete.sport_settings.len(), 2);
+    assert_eq!(
+        resolve_effective_max_hr("Run", &athlete.sport_settings, &cfg, None),
+        178
+    );
+    assert_eq!(
+        resolve_effective_max_hr("TrailRun", &athlete.sport_settings, &cfg, None),
+        178
+    );
+    assert_eq!(
+        resolve_effective_max_hr("VirtualRide", &athlete.sport_settings, &cfg, None),
+        170
+    );
+
+    let mut cfg_no_max = cfg.clone();
+    cfg_no_max.specs.max_hr = None;
+    assert_eq!(resolve_effective_max_hr("Run", &[], &cfg, None), 178);
+    assert_eq!(resolve_effective_max_hr("Run", &[], &cfg_no_max, None), 180);
+
+    // Run HR: 118-133 bpm @ 178 -> 66-75% HR (never bpm HR)
     let easy = PlanSession {
         id: "2026-12-09-easy".to_string(),
         date: "2026-12-09".to_string(),
@@ -8879,14 +8923,16 @@ fn v0_3_2_intervals_icu_hr_governed_cross_training_and_sport_mapping() {
         title: Some("Easy Z2 Run".to_string()),
         notes: None,
     };
-    let easy_event = build_intervals_workout_event(&easy, &cfg);
+    let easy_event =
+        build_intervals_workout_event_full(&easy, &cfg, None, &athlete.sport_settings, None);
     assert_eq!(easy_event.sport_type, "Run");
-    assert!(easy_event.description.contains("118-133bpm HR"));
+    assert!(easy_event.description.contains("66-75% HR"));
+    assert!(!easy_event.description.to_lowercase().contains("bpm"));
     assert!(!easy_event.description.contains("Pace"));
 
-    // Cross-training swim applies hr_offset_bpm (-10 from 148 => 138 => 123-138bpm HR)
-    let swim = PlanSession {
-        id: "2026-12-10-swim".to_string(),
+    // Cross-training VirtualRide applies hr_offset_bpm (-8 from 148 -> 140 => 125-140 @ 170 => 74-82% HR)
+    let indoor_bike = PlanSession {
+        id: "2026-12-10-bike".to_string(),
         date: "2026-12-10".to_string(),
         session_type: RunTypology::CrossTrainAerobic,
         target: PlanTargetRange {
@@ -8896,15 +8942,76 @@ fn v0_3_2_intervals_icu_hr_governed_cross_training_and_sport_mapping() {
         hr_cap_bpm: 0,
         shoe_constraints: Vec::new(),
         alternatives: Vec::new(),
+        modality: Some("cycling_indoor".to_string()),
+        purpose: None,
+        rpe_cap: None,
+        title: Some("Indoor Recovery Spin".to_string()),
+        notes: None,
+    };
+    let bike_event = build_intervals_workout_event_full(
+        &indoor_bike,
+        &cfg,
+        None,
+        &athlete.sport_settings,
+        None,
+    );
+    assert_eq!(bike_event.sport_type, "VirtualRide");
+    assert!(bike_event.description.contains("74-82% HR"));
+    assert!(!bike_event.description.to_lowercase().contains("bpm"));
+
+    // Swims: unambiguous Nm0s duration & zero HR targets
+    let swim = PlanSession {
+        id: "2026-12-10-swim".to_string(),
+        date: "2026-12-10".to_string(),
+        session_type: RunTypology::CrossTrainAerobic,
+        target: PlanTargetRange {
+            duration_min: vec![30.0],
+            distance_km: Vec::new(),
+        },
+        hr_cap_bpm: 138,
+        shoe_constraints: Vec::new(),
+        alternatives: Vec::new(),
         modality: Some("swimming".to_string()),
         purpose: None,
         rpe_cap: None,
         title: Some("Pool Aerobic Swim".to_string()),
         notes: None,
     };
-    let swim_event = build_intervals_workout_event(&swim, &cfg);
+    let swim_event =
+        build_intervals_workout_event_full(&swim, &cfg, None, &athlete.sport_settings, None);
     assert_eq!(swim_event.sport_type, "Swim");
-    assert!(swim_event.description.contains("123-138bpm HR"));
+    assert_eq!(
+        swim_event.description,
+        "Warmup\n- 5m0s intensity=warmup\n\nMain Set\n- 20m0s\n\nCooldown\n- 5m0s intensity=cooldown"
+    );
+    assert!(!swim_event.description.contains("% HR"));
+    assert!(!swim_event.description.to_lowercase().contains("bpm"));
+
+    let swim_mix = PlanSession {
+        id: "2026-12-11-swim-mix".to_string(),
+        date: "2026-12-11".to_string(),
+        session_type: RunTypology::CrossTrainAerobic,
+        target: PlanTargetRange {
+            duration_min: vec![30.0],
+            distance_km: Vec::new(),
+        },
+        hr_cap_bpm: 0,
+        shoe_constraints: Vec::new(),
+        alternatives: Vec::new(),
+        modality: Some("swimming".to_string()),
+        purpose: None,
+        rpe_cap: None,
+        title: Some("Swim Repeats".to_string()),
+        notes: Some("4x 1.5min steady / 45s rest".to_string()),
+    };
+    let swim_mix_event = build_intervals_workout_event(&swim_mix, &cfg);
+    assert!(swim_mix_event
+        .description
+        .contains("Warmup\n- 5m0s intensity=warmup"));
+    assert!(swim_mix_event
+        .description
+        .contains("- 1m30s\n- 45s intensity=rest"));
+    assert!(!swim_mix_event.description.contains("% HR"));
 
     let cases = [
         (RunTypology::TrailRun, None, "Mountain Trail", "TrailRun"),
@@ -8968,6 +9075,115 @@ fn v0_3_2_intervals_icu_hr_governed_cross_training_and_sport_mapping() {
         };
         assert_eq!(intervals_sport_type(&s), expected);
     }
+}
+
+#[test]
+fn v0_3_2_intervals_icu_walk_run_repeat_parsing_and_blank_line_spacing() {
+    use splits_win_lib::workout_export::*;
+
+    let mut cfg = AthleteConfig::default();
+    cfg.specs.max_hr = Some(178);
+    cfg.specs.vt1_ceiling_bpm = Some(133);
+    cfg.medical.easy_hr_ceiling_bpm = Some(133);
+
+    // 1. Saturday's plan.json run_walk_reentry session (no title/notes -> derived 6x 2m run / 1m walk)
+    let saturday_rw = PlanSession {
+        id: "2026-12-12-rw-4".to_string(),
+        date: "2026-12-12".to_string(),
+        session_type: RunTypology::RunWalkReentry,
+        target: PlanTargetRange {
+            duration_min: vec![22.0, 28.0],
+            distance_km: vec![2.8, 3.8],
+        },
+        hr_cap_bpm: 133,
+        shoe_constraints: vec!["Superblast 3".to_string()],
+        alternatives: vec![
+            "Walk 35 min on flat soft surface (HR <= 120 bpm)".to_string(),
+            "Core 15 min".to_string(),
+        ],
+        modality: None,
+        purpose: None,
+        rpe_cap: None,
+        title: None,
+        notes: None,
+    };
+    let saturday_event =
+        build_intervals_workout_event_full(&saturday_rw, &cfg, None, &[], Some(120));
+    assert_eq!(saturday_event.sport_type, "Run");
+    assert_eq!(
+        saturday_event.description,
+        "Warmup\n- 5m 56-67% HR intensity=warmup\n\nMain Set 6x\n- Run 2m 66-75% HR\n- Walk 1m 56-67% HR intensity=recovery\n\nCooldown\n- 5m 56-67% HR intensity=cooldown"
+    );
+
+    // 2. Explicit pattern: "6x (2m run / 1m walk)"
+    let explicit_paren = PlanSession {
+        id: "rw-explicit-1".to_string(),
+        date: "2026-12-12".to_string(),
+        session_type: RunTypology::RunWalkReentry,
+        target: PlanTargetRange {
+            duration_min: vec![28.0],
+            distance_km: Vec::new(),
+        },
+        hr_cap_bpm: 133,
+        shoe_constraints: Vec::new(),
+        alternatives: Vec::new(),
+        modality: None,
+        purpose: None,
+        rpe_cap: None,
+        title: Some("Run-Walk 6x (2m run / 1m walk)".to_string()),
+        notes: None,
+    };
+    let e1 = build_intervals_workout_event_full(&explicit_paren, &cfg, None, &[], Some(120));
+    assert!(e1.description.contains(
+        "\n\nMain Set 6x\n- Run 2m 66-75% HR\n- Walk 1m 56-67% HR intensity=recovery\n\n"
+    ));
+
+    // 3. Mixed min+sec: "4x 3m run + 1m30s walk"
+    let mixed = PlanSession {
+        id: "rw-explicit-2".to_string(),
+        date: "2026-12-12".to_string(),
+        session_type: RunTypology::RunWalkReentry,
+        target: PlanTargetRange {
+            duration_min: vec![28.0],
+            distance_km: Vec::new(),
+        },
+        hr_cap_bpm: 133,
+        shoe_constraints: Vec::new(),
+        alternatives: Vec::new(),
+        modality: None,
+        purpose: None,
+        rpe_cap: None,
+        title: None,
+        notes: Some("4x 3m run + 1m30s walk on soft path".to_string()),
+    };
+    let e2 = build_intervals_workout_event_full(&mixed, &cfg, None, &[], Some(120));
+    assert!(e2.description.contains(
+        "Main Set 4x\n- Run 3m 66-75% HR\n- Walk 1m30s 56-67% HR intensity=recovery"
+    ));
+
+    // 4. Prime notation without explicit rep count: "run 3' / walk 1'"
+    let prime = PlanSession {
+        id: "rw-explicit-3".to_string(),
+        date: "2026-12-12".to_string(),
+        session_type: RunTypology::RunWalkReentry,
+        target: PlanTargetRange {
+            duration_min: vec![26.0],
+            distance_km: Vec::new(),
+        },
+        hr_cap_bpm: 133,
+        shoe_constraints: Vec::new(),
+        alternatives: Vec::new(),
+        modality: None,
+        purpose: None,
+        rpe_cap: None,
+        title: None,
+        notes: Some("Steady run 3' / walk 1'".to_string()),
+    };
+    let e3 = build_intervals_workout_event_full(&prime, &cfg, None, &[], Some(120));
+    assert!(e3.description.contains(
+        "Main Set 4x\n- Run 3m 66-75% HR\n- Walk 1m 56-67% HR intensity=recovery"
+    ));
+    assert!(!e3.description.to_lowercase().contains("bpm"));
 }
 
 #[test]
