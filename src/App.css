@@ -1158,6 +1158,33 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bord
   background: linear-gradient(135deg, rgba(20, 184, 166, 0.08), transparent 60%), var(--card);
 }
 
+.insight-card.coach-take-tone {
+  border-left: 3px solid var(--accent-primary);
+  background: linear-gradient(135deg, var(--accent-soft-bg), transparent 60%), var(--card);
+}
+
+.card-header-meta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.updated-stamp {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.card-disclaimer {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
 .svg-chart-wrap {
   width: 100%;
   position: relative;
@@ -2458,6 +2485,16 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bord
 
   .card-header strong {
     font-size: 15px;
+  }
+
+  .card-header-meta {
+    width: 100%;
+    justify-content: space-between;
+    gap: 6px 8px;
+  }
+
+  .updated-stamp {
+    font-size: 11px;
   }
 
   .metric-val,

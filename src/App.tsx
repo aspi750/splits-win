@@ -60,6 +60,7 @@ import { OnboardingWizard } from "./components/OnboardingWizard";
 import { RecordsView } from "./components/RecordsView";
 import { SleepView } from "./components/SleepView";
 import { TrendsView } from "./components/TrendsView";
+import { UpdatedStamp } from "./components/UpdatedStamp";
 import {
   CROSS_TRAINING_IMPACT_LEVELS,
   CROSS_TRAINING_MODALITIES,
@@ -2960,14 +2961,23 @@ export default function App() {
             <div className="today-top-grid">
             <div className="card">
               <div className="card-header">
-                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "6px 10px", flexWrap: "wrap" }}>
                   <strong>Coach Readiness</strong>
                   {r && (
                     <span className="phase-badge">
                       {formatPhaseLabel(r.plan_context.mesocycle_phase)}
                     </span>
                   )}
-                  <span className="muted">{r ? r.date : "Not computed yet"}</span>
+                  <span
+                    className="muted"
+                    style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}
+                  >
+                    <span>{r ? r.date : "Not computed yet"}</span>
+                    {r && <UpdatedStamp iso={r.updated_at} prefix="· " />}
+                    {r?.telemetry_provenance?.source && (
+                      <span>· {r.telemetry_provenance.source}</span>
+                    )}
+                  </span>
                 </div>
                 <div className="readiness-actions">
                   {latestRun && (
@@ -3104,17 +3114,21 @@ export default function App() {
                     </span>
                   )}
                 </div>
-                {state.has_gemini_key && (
-                  <button
-                    className="secondary"
-                    style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 12.5, padding: "5px 10px" }}
-                    disabled={briefingBusy}
-                    onClick={() => void handleRegenerateBriefing()}
-                  >
-                    <RefreshCw size={13} />
-                    {briefingBusy ? "Updating…" : "Regenerate"}
-                  </button>
-                )}
+                <div className="card-header-meta">
+                  <UpdatedStamp iso={briefing?.updated_at} />
+                  {briefing && <span className="card-disclaimer">Can be wrong</span>}
+                  {state.has_gemini_key && (
+                    <button
+                      className="secondary"
+                      style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 12.5, padding: "5px 10px" }}
+                      disabled={briefingBusy}
+                      onClick={() => void handleRegenerateBriefing()}
+                    >
+                      <RefreshCw size={13} />
+                      {briefingBusy ? "Updating…" : "Regenerate"}
+                    </button>
+                  )}
+                </div>
               </div>
               {briefingVerdict && (
                 <div className={`briefing-verdict-strip ${briefingVerdict.tone}`}>
@@ -3748,6 +3762,7 @@ export default function App() {
           <ActivityDetailView
             detail={selectedActivity}
             hyroxEnabled={hyroxEnabled}
+            hasGeminiKey={state.has_gemini_key}
             vt1Bpm={
               state.user_profile?.runner_config.vt1_bpm ??
               selectedActivity.track?.audit.easy_hr_ceiling_bpm ??
@@ -7749,6 +7764,7 @@ function parseRatingOrZero(raw: string): number {
 function ActivityDetailView({
   detail,
   hyroxEnabled,
+  hasGeminiKey,
   vt1Bpm,
   swimHrOffsetBpm,
   reloadingFit,
@@ -7760,6 +7776,7 @@ function ActivityDetailView({
 }: {
   detail: ActivityDetailPayload;
   hyroxEnabled: boolean;
+  hasGeminiKey: boolean;
   vt1Bpm?: number | null;
   swimHrOffsetBpm?: number | null;
   reloadingFit: boolean;
@@ -7851,6 +7868,72 @@ function ActivityDetailView({
   const [contextNotice, setContextNotice] = useState<string | null>(null);
   const [metaNotice, setMetaNotice] = useState<string | null>(null);
   const [csvNotice, setCsvNotice] = useState<string | null>(null);
+  const [activityTake, setActivityTake] = useState<DailyBriefingRecord | null>(null);
+  const [activityTakeBusy, setActivityTakeBusy] = useState(false);
+  const [activityTakeError, setActivityTakeError] = useState<string | null>(null);
+  const activityTakeReqIdRef = useRef(0);
+
+  const isHistoricalTake = useMemo(() => {
+    const startMs = Date.parse(a.start_iso);
+    if (Number.isNaN(startMs)) return false;
+    return Date.now() - startMs > 7 * 86_400_000;
+  }, [a.start_iso]);
+
+  useEffect(() => {
+    const reqId = ++activityTakeReqIdRef.current;
+    let cancelled = false;
+    setActivityTake(null);
+    setActivityTakeError(null);
+    if (hasGeminiKey) {
+      setActivityTakeBusy(true);
+    }
+    void invoke<DailyBriefingRecord>("get_or_generate_activity_take", {
+      garminId: a.garmin_id,
+      forceRefresh: false,
+    })
+      .then((res) => {
+        if (!cancelled && reqId === activityTakeReqIdRef.current) {
+          setActivityTake(res);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled && reqId === activityTakeReqIdRef.current && hasGeminiKey) {
+          setActivityTakeError(err instanceof Error ? err.message : String(err));
+        }
+      })
+      .finally(() => {
+        if (!cancelled && reqId === activityTakeReqIdRef.current) {
+          setActivityTakeBusy(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [a.garmin_id, hasGeminiKey]);
+
+  async function handleRegenerateActivityTake() {
+    if (activityTakeBusy) return;
+    const reqId = ++activityTakeReqIdRef.current;
+    setActivityTakeBusy(true);
+    setActivityTakeError(null);
+    try {
+      const fresh = await invoke<DailyBriefingRecord>("get_or_generate_activity_take", {
+        garminId: a.garmin_id,
+        forceRefresh: true,
+      });
+      if (reqId === activityTakeReqIdRef.current) {
+        setActivityTake(fresh);
+      }
+    } catch (err) {
+      if (reqId === activityTakeReqIdRef.current) {
+        setActivityTakeError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (reqId === activityTakeReqIdRef.current) {
+        setActivityTakeBusy(false);
+      }
+    }
+  }
 
   useEffect(() => {
     const ctx = a.post_run_context;
@@ -8400,6 +8483,68 @@ function ActivityDetailView({
           )}
         </div>
       </div>
+
+      {(hasGeminiKey || activityTake) && (
+        <div className="insight-card coach-take-tone">
+          <div className="card-header" style={{ marginBottom: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <Sparkles size={16} color="var(--accent-primary)" />
+              <strong>Coach&apos;s take</strong>
+              {activityTake && (
+                <span className="phase-badge">{shortModelName(activityTake.model_id)}</span>
+              )}
+            </div>
+            <div className="card-header-meta">
+              <UpdatedStamp iso={activityTake?.updated_at} />
+              {activityTake && <span className="card-disclaimer">Can be wrong</span>}
+              {hasGeminiKey && (
+                <button
+                  type="button"
+                  className="secondary"
+                  style={{ padding: "4px 10px", fontSize: 12, display: "inline-flex", alignItems: "center", gap: 5 }}
+                  disabled={activityTakeBusy}
+                  onClick={() => void handleRegenerateActivityTake()}
+                >
+                  <RefreshCw size={12} />
+                  {activityTakeBusy ? "Writing…" : "Regenerate"}
+                </button>
+              )}
+            </div>
+          </div>
+          {activityTakeBusy && !activityTake && (
+            <div className="muted" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <Sparkles size={14} /> Thinking…
+            </div>
+          )}
+          {activityTake && (
+            <>
+              <div className="briefing-headline">{activityTake.headline}</div>
+              <div className="briefing-body">
+                {activityTake.body
+                  .split(/\n{2,}/)
+                  .map((p) => p.trim())
+                  .filter(Boolean)
+                  .map((para, i) => (
+                    <p key={i}>{para}</p>
+                  ))}
+              </div>
+              {activityTake.action_cue.trim() && (
+                <div className="action-cue-box" style={{ marginTop: 10 }}>
+                  <div className="action-cue-label">
+                    {isHistoricalTake ? "Takeaway" : "Action cue"}
+                  </div>
+                  <div style={{ fontSize: 13.5, fontWeight: 500 }}>{activityTake.action_cue}</div>
+                </div>
+              )}
+            </>
+          )}
+          {activityTakeError && (
+            <div className="key-status-err" style={{ marginTop: 8 }}>
+              {activityTakeError}
+            </div>
+          )}
+        </div>
+      )}
 
       {isSwimming && (
         <>

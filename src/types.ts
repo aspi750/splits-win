@@ -494,6 +494,7 @@ export interface DailyBriefingRecord {
   thinking_level: string;
   had_sleep: boolean;
   generated_at: string;
+  updated_at?: string | null;
 }
 
 export interface PlanEnvelope {

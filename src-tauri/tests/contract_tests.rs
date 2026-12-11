@@ -1998,6 +1998,7 @@ fn v0_2_4_sqlite_migration_briefing_cache_and_theme_mode() {
         thinking_level: "LOW".to_string(),
         had_sleep: true,
         generated_at: "2026-11-25T07:30:00Z".to_string(),
+        updated_at: Some("2026-11-25T07:30:00Z".to_string()),
     };
     db.upsert_daily_briefing(&briefing).unwrap();
     let cached = db.get_daily_briefing("2026-11-25").unwrap().unwrap();
@@ -2423,6 +2424,7 @@ fn v0_2_5_records_aggregation_and_scoped_sleep_hrv_takes() {
         thinking_level: "MEDIUM".to_string(),
         had_sleep: true,
         generated_at: "2026-11-25T07:00:00Z".to_string(),
+        updated_at: Some("2026-11-25T07:00:00Z".to_string()),
     };
     let sleep_take = DailyBriefingRecord {
         date: "2026-11-25".to_string(),
@@ -2433,6 +2435,7 @@ fn v0_2_5_records_aggregation_and_scoped_sleep_hrv_takes() {
         thinking_level: "MEDIUM".to_string(),
         had_sleep: true,
         generated_at: "2026-11-25T07:01:00Z".to_string(),
+        updated_at: Some("2026-11-25T07:01:00Z".to_string()),
     };
     let hrv_take = DailyBriefingRecord {
         date: "2026-11-25".to_string(),
@@ -2443,6 +2446,7 @@ fn v0_2_5_records_aggregation_and_scoped_sleep_hrv_takes() {
         thinking_level: "MEDIUM".to_string(),
         had_sleep: false,
         generated_at: "2026-11-25T07:02:00Z".to_string(),
+        updated_at: Some("2026-11-25T07:02:00Z".to_string()),
     };
 
     db.upsert_daily_briefing(&daily).unwrap();
@@ -9281,6 +9285,128 @@ fn v0_3_2_intervals_icu_auth_credentials_7d_window_and_static_prompt_stability()
     assert_eq!(s1, s2);
     assert!(!s1.to_lowercase().contains("intervals.icu"));
     assert!(!s1.contains("intervals_icu_api_key"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_briefings_updated_at_migration_and_persistence() {
+    let dir = std::env::temp_dir().join(format!(
+        "splits-win-updated-at-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("splits.sqlite");
+
+    // 1. Seed a legacy `briefings` table WITHOUT the `updated_at` column.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE briefings (
+                date TEXT PRIMARY KEY,
+                headline TEXT NOT NULL,
+                body TEXT NOT NULL,
+                action_cue TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                thinking_level TEXT NOT NULL,
+                had_sleep INTEGER NOT NULL DEFAULT 0,
+                generated_at TEXT NOT NULL
+            );
+            INSERT INTO briefings (date, headline, body, action_cue, model_id, thinking_level, had_sleep, generated_at)
+            VALUES ('2026-12-10', 'Legacy day', 'Legacy body', 'Legacy cue', 'gemini-4-hydrogen', 'MEDIUM', 1, '2026-12-10T07:00:00Z');",
+        )
+        .unwrap();
+    }
+
+    // 2. Open via Database::open twice to verify idempotent ALTER TABLE migration.
+    {
+        let db1 = Database::open(&db_path).unwrap();
+        let legacy = db1.get_daily_briefing("2026-12-10").unwrap().unwrap();
+        assert_eq!(legacy.headline, "Legacy day");
+        assert_eq!(legacy.updated_at, None);
+    }
+    let db = Database::open(&db_path).unwrap();
+    let legacy_again = db.get_daily_briefing("2026-12-10").unwrap().unwrap();
+    assert_eq!(legacy_again.updated_at, None);
+
+    let make_record = |date: &str, headline: &str, updated_at: Option<&str>| DailyBriefingRecord {
+        date: date.to_string(),
+        headline: headline.to_string(),
+        body: "Body text.".to_string(),
+        action_cue: "Action cue.".to_string(),
+        model_id: "gemini-4-hydrogen".to_string(),
+        thinking_level: "MEDIUM".to_string(),
+        had_sleep: true,
+        generated_at: "2026-12-11T08:00:00Z".to_string(),
+        updated_at: updated_at.map(str::to_string),
+    };
+
+    // 3. Upserting with updated_at: None auto-stamps a valid RFC-3339 timestamp.
+    let today_local = chrono::Local::now().format("%Y-%m-%d").to_string();
+    db.upsert_daily_briefing(&make_record(&today_local, "Your day v1", None))
+        .unwrap();
+    let yd1 = db.get_daily_briefing(&today_local).unwrap().unwrap();
+    let yd1_ts = yd1.updated_at.as_deref().expect("your_day updated_at auto-populated");
+    assert!(chrono::DateTime::parse_from_rfc3339(yd1_ts).is_ok());
+
+    // 4. Regeneration updates `updated_at` on conflict across all scopes.
+    let t1 = "2026-12-11T08:15:00Z";
+    let t2 = "2026-12-11T09:46:00Z";
+
+    db.upsert_daily_briefing(&make_record(&today_local, "Your day v2", Some(t2)))
+        .unwrap();
+    assert_eq!(
+        db.get_daily_briefing(&today_local).unwrap().unwrap().updated_at.as_deref(),
+        Some(t2)
+    );
+
+    for (scope, key) in [
+        ("sleep_take", "2026-12-11"),
+        ("hrv_take", "2026-12-11"),
+        ("activity_take_v2", "90001"),
+        ("activity_take_hist_v2", "90002"),
+    ] {
+        db.upsert_scoped_briefing(scope, &make_record(key, "v1", Some(t1)))
+            .unwrap();
+        let first = db.get_scoped_briefing(scope, key).unwrap().unwrap();
+        assert_eq!(first.updated_at.as_deref(), Some(t1));
+
+        db.upsert_scoped_briefing(scope, &make_record(key, "v2", Some(t2)))
+            .unwrap();
+        let second = db.get_scoped_briefing(scope, key).unwrap().unwrap();
+        assert_eq!(second.headline, "v2");
+        assert_eq!(second.updated_at.as_deref(), Some(t2));
+    }
+
+    // 5. Bootstrap payload exposes both daily_briefing.updated_at and readiness_state.updated_at.
+    let store = SharedStore::new(Some(dir.join("store"))).unwrap();
+    let readiness_output = ReadinessEngine::evaluate(ReadinessInput {
+        now: Utc::now(),
+        athlete_config: &AthleteConfig::default(),
+        activities: &[],
+        days: &[],
+        plan: None,
+        gear_inventory: None,
+    });
+    readiness_output.persist(store.root()).unwrap();
+
+    let bootstrap = splits_win_lib::build_bootstrap_state(
+        &store,
+        &db,
+        &splits_win_lib::storage::AppSettings::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        bootstrap["daily_briefing"]["updated_at"].as_str(),
+        Some(t2)
+    );
+    let readiness_updated_at = bootstrap["readiness_state"]["updated_at"]
+        .as_str()
+        .expect("readiness_state.updated_at present");
+    assert!(chrono::DateTime::parse_from_rfc3339(readiness_updated_at).is_ok());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

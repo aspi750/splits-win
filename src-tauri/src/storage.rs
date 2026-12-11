@@ -1885,7 +1885,8 @@ impl Database {
                 model_id TEXT NOT NULL,
                 thinking_level TEXT NOT NULL,
                 had_sleep INTEGER NOT NULL DEFAULT 0,
-                generated_at TEXT NOT NULL
+                generated_at TEXT NOT NULL,
+                updated_at TEXT
             );
             CREATE TABLE IF NOT EXISTS fit_tracks (
                 garmin_id INTEGER PRIMARY KEY,
@@ -1927,6 +1928,7 @@ impl Database {
             );",
         )?;
         let conn = self.conn.lock().unwrap();
+        let _ = conn.execute("ALTER TABLE briefings ADD COLUMN updated_at TEXT", []);
         let _ = conn.execute("ALTER TABLE chat_messages ADD COLUMN display_text TEXT", []);
         let _ = conn.execute(
             "ALTER TABLE chat_messages ADD COLUMN calendar_action_proposals_json TEXT",
@@ -2825,11 +2827,15 @@ impl Database {
         };
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT date, headline, body, action_cue, model_id, thinking_level, had_sleep, generated_at
+            "SELECT date, headline, body, action_cue, model_id, thinking_level, had_sleep, generated_at, updated_at
              FROM briefings WHERE date = ?1 LIMIT 1",
         )?;
         let mut rows = stmt.query_map(params![key], |r| {
             let had_sleep_int: i64 = r.get(6)?;
+            let raw_updated_at: Option<String> = r.get(8)?;
+            let updated_at = raw_updated_at
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             Ok(DailyBriefingRecord {
                 date: date.to_string(),
                 headline: r.get(1)?,
@@ -2839,6 +2845,7 @@ impl Database {
                 thinking_level: r.get(5)?,
                 had_sleep: had_sleep_int != 0,
                 generated_at: r.get(7)?,
+                updated_at,
             })
         })?;
         match rows.next() {
@@ -2857,10 +2864,17 @@ impl Database {
         } else {
             format!("{scope}:{}", briefing.date)
         };
+        let updated_at = briefing
+            .updated_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
         self.conn.lock().unwrap().execute(
             "INSERT INTO briefings (
-                date, headline, body, action_cue, model_id, thinking_level, had_sleep, generated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                date, headline, body, action_cue, model_id, thinking_level, had_sleep, generated_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(date) DO UPDATE SET
                 headline = excluded.headline,
                 body = excluded.body,
@@ -2868,7 +2882,8 @@ impl Database {
                 model_id = excluded.model_id,
                 thinking_level = excluded.thinking_level,
                 had_sleep = excluded.had_sleep,
-                generated_at = excluded.generated_at",
+                generated_at = excluded.generated_at,
+                updated_at = excluded.updated_at",
             params![
                 key,
                 briefing.headline,
@@ -2878,6 +2893,7 @@ impl Database {
                 briefing.thinking_level,
                 if briefing.had_sleep { 1i64 } else { 0i64 },
                 briefing.generated_at,
+                updated_at,
             ],
         )?;
         Ok(())

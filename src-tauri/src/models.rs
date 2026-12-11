@@ -2057,6 +2057,8 @@ pub struct DailyBriefingRecord {
     pub thinking_level: String,
     pub had_sleep: bool,
     pub generated_at: String,
+    #[serde(default)]
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

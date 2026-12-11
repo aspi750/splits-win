@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Activity as ActivityIcon, ChevronLeft, ChevronRight, RefreshCw, Sparkles } from "lucide-react";
 import type { ActivityRecord, DailyBriefingRecord, DayRecord, NightHrvDetail } from "../types";
 import { ExpandableChart } from "./ExpandableChart";
+import { UpdatedStamp } from "./UpdatedStamp";
 
 type HrvRange = 30 | 90 | 180 | 365;
 
@@ -331,11 +332,10 @@ export function HRVView({
                 </span>
               )}
             </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div className="card-header-meta">
+              <UpdatedStamp iso={cachedTake?.updated_at} />
               {cachedTake && (
-                <span className="muted" style={{ fontSize: 11.5 }}>
-                  Written by Gemini
-                </span>
+                <span className="card-disclaimer">Can be wrong</span>
               )}
               {hasGeminiKey && (
                 <button

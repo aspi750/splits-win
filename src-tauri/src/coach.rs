@@ -5131,6 +5131,7 @@ pub async fn generate_daily_briefing_with_weights(
     let body = without_dashes(parsed["body"].as_str().unwrap_or("").trim());
     let action_cue = without_dashes(parsed["action_cue"].as_str().unwrap_or("").trim());
 
+    let now_iso = Utc::now().to_rfc3339();
     Ok(DailyBriefingRecord {
         date: today_str,
         headline,
@@ -5139,7 +5140,8 @@ pub async fn generate_daily_briefing_with_weights(
         model_id: resolved.model_id,
         thinking_level: resolved.thinking_level.as_str().to_string(),
         had_sleep,
-        generated_at: Utc::now().to_rfc3339(),
+        generated_at: now_iso.clone(),
+        updated_at: Some(now_iso),
     })
 }
 
@@ -5801,6 +5803,7 @@ pub async fn generate_health_take(
     let body_text = without_dashes(parsed["body"].as_str().unwrap_or("").trim());
     let action_cue = without_dashes(parsed["action_cue"].as_str().unwrap_or("").trim());
 
+    let now_iso = Utc::now().to_rfc3339();
     Ok(DailyBriefingRecord {
         date: night_date.to_string(),
         headline,
@@ -5809,7 +5812,8 @@ pub async fn generate_health_take(
         model_id: resolved.model_id,
         thinking_level: resolved.thinking_level.as_str().to_string(),
         had_sleep: scope == "sleep_take",
-        generated_at: Utc::now().to_rfc3339(),
+        generated_at: now_iso.clone(),
+        updated_at: Some(now_iso),
     })
 }
 
@@ -6451,6 +6455,7 @@ pub async fn generate_activity_take(
     let body_text = without_dashes(parsed["body"].as_str().unwrap_or("").trim());
     let action_cue = without_dashes(parsed["action_cue"].as_str().unwrap_or("").trim());
 
+    let now_iso = Utc::now().to_rfc3339();
     Ok(DailyBriefingRecord {
         date: activity.garmin_id.to_string(),
         headline,
@@ -6461,7 +6466,8 @@ pub async fn generate_activity_take(
         had_sleep: morning
             .and_then(|d| d.sleep_seconds.or(d.sleep_duration_sec))
             .map_or(false, |s| s > 0),
-        generated_at: Utc::now().to_rfc3339(),
+        generated_at: now_iso.clone(),
+        updated_at: Some(now_iso),
     })
 }
 
